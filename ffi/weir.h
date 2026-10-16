@@ -80,7 +80,8 @@ typedef struct weir_config {
     uint32_t granularity_us;
     uint32_t packet_threshold;   /* packets reordered before a loss is declared */
     uint32_t time_threshold_num; /* time threshold = max(srtt, latest_rtt) * num / 8 */
-    uint32_t pto_backoff_max;    /* probe timeout doubles per expiry up to 2^this */
+    uint32_t pto_backoff_max;    /* probe timeout doubles per expiry up to 2^this; probes must keep coming
+                                    often enough that a lossy but live peer answers within peer_timeout_us */
     uint32_t peer_timeout_us;    /* WEIR_EV_TIMEOUT after this long without any datagram from the peer
                                     while data is outstanding; 0 disables */
 } weir_config;

@@ -248,7 +248,7 @@ void weir_config_default(weir_config *cfg)
     cfg->granularity_us = 1000;
     cfg->packet_threshold = 3;
     cfg->time_threshold_num = 9;
-    cfg->pto_backoff_max = 3;
+    cfg->pto_backoff_max = 1; /* low, so a live peer behind heavy loss is heard before peer_timeout_us */
     cfg->peer_timeout_us = 30000000;
 }
 

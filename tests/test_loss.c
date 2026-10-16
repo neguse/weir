@@ -293,6 +293,18 @@ int main(void)
         {"lossless", 7, {40000, 0, 0, 0, 0}},
     };
     size_t i;
+    uint64_t seed;
     for (i = 0; i < sizeof scenarios / sizeof scenarios[0]; i++) run_scenario(&scenarios[i]);
+    /* More seeds of the two hardest links: a stall that one seed hides shows up here. */
+    for (seed = 10; seed < 18; seed++) {
+        scenario sc = scenarios[0];
+        sc.name = "loss50-sweep";
+        sc.seed = seed;
+        run_scenario(&sc);
+        sc = scenarios[3];
+        sc.name = "highrtt-sweep";
+        sc.seed = seed;
+        run_scenario(&sc);
+    }
     return check_done("test_loss");
 }
