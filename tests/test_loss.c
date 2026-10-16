@@ -92,6 +92,8 @@ static void side_open(side *s, uint8_t who)
     cfg.recv_bytes = 4u * 1024u * 1024u;
     memset(cfg.local_cid, who, 8);
     memset(cfg.remote_cid, who ^ 1u, 8);
+    memset(cfg.send_key, who, 32);
+    memset(cfg.recv_key, who ^ 1u, 32);
     size = weir_conn_size(&cfg);
     memset(s, 0, sizeof *s);
     mem = alloc16(size, &s->mem);

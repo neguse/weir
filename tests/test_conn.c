@@ -33,6 +33,34 @@ static void cfg_for(weir_config *cfg, uint8_t who)
     cfg->remote_cid_len = 8;
     memset(cfg->local_cid, who, 8);
     memset(cfg->remote_cid, who ^ 1u, 8);
+    memset(cfg->send_key, who, 32);
+    memset(cfg->recv_key, who ^ 1u, 32);
+}
+
+/* Seals a hand-built packet in place as its sender would; returns the new length. */
+static size_t seal_pkt(const weir_config *sender, uint8_t *pkt, size_t hdr, size_t len, uint64_t pn)
+{
+    const weir_crypto *cr = weir_crypto_default();
+    uint8_t nonce[12] = {0};
+    uint32_t i;
+    for (i = 0; i < 8; i++) nonce[4 + i] = (uint8_t)(pn >> (8u * (7 - i)));
+    cr->seal(cr->ctx, sender->send_key, nonce, pkt, hdr, pkt + hdr, len - hdr, pkt + hdr, pkt + len);
+    return len + 16;
+}
+
+/* Opens an emitted packet with the receiver's key; returns the frame bytes in frames. */
+static size_t open_pkt(const weir_config *receiver, const uint8_t *pkt, size_t len, uint8_t *frames)
+{
+    const weir_crypto *cr = weir_crypto_default();
+    uint8_t nonce[12] = {0};
+    uint32_t pn_len = (pkt[0] & WEIR_FIRST_PN_MASK) + 1, i;
+    size_t hdr = 1u + receiver->local_cid_len + pn_len;
+    uint64_t pn = weir_pn_read(pkt + 1 + receiver->local_cid_len, pn_len);
+    for (i = 0; i < 8; i++) nonce[4 + i] = (uint8_t)(pn >> (8u * (7 - i)));
+    CHECK(len >= hdr + 16);
+    CHECK(cr->open(cr->ctx, receiver->recv_key, nonce, pkt, hdr, pkt + hdr, len - hdr - 16, pkt + len - 16, frames) ==
+          0);
+    return len - hdr - 16;
 }
 
 static void pair_open_cfg(pair *p, const weir_config *ca, const weir_config *cb)
@@ -204,7 +232,7 @@ static void test_drops(void)
 static void test_unknown_frame_is_skipped(void)
 {
     pair p;
-    uint8_t pkt[32], out[MTU];
+    uint8_t pkt[48], out[MTU], frames[MTU];
     size_t n, pos = 0;
     pair_open(&p);
     pkt[pos++] = WEIR_FIRST_SHORT; /* pn length 1 */
@@ -222,17 +250,61 @@ static void test_unknown_frame_is_skipped(void)
     pkt[pos++] = 2;
     pkt[pos++] = 0;
     pkt[pos++] = 0;
-    CHECK_EQ(weir_recv(p.b, pkt, pos, p.now), WEIR_OK);
+    n = seal_pkt(&p.cfg, pkt, 1 + 8 + 1, pos, 0);
+    CHECK_EQ(weir_recv(p.b, pkt, n, p.now), WEIR_OK);
     CHECK(weir_next_timeout(p.b) <= p.now + p.cfg.max_ack_delay_us);
     p.now += p.cfg.max_ack_delay_us;
     n = weir_emit(p.b, out, sizeof out, p.now);
-    CHECK(n > 1 + 8 + 1);
+    CHECK(n > 1 + 8 + 1 + 16);
     CHECK_EQ(out[0] & WEIR_FIRST_SHORT_MASK, WEIR_FIRST_SHORT);
-    CHECK_EQ(out[1 + 8 + (out[0] & WEIR_FIRST_PN_MASK) + 1], WEIR_FR_ACK);
+    CHECK(open_pkt(&p.cfg, out, n, frames) > 0);
+    CHECK_EQ(frames[0], WEIR_FR_ACK);
     CHECK_EQ(weir_emit(p.b, out, sizeof out, p.now), 0);
     /* a truncated frame length is malformed */
+    pkt[9] = 1; /* pn 1 */
     pkt[pos - 1] = 9;
-    CHECK_EQ(weir_recv(p.b, pkt, pos, p.now), WEIR_E_DROPPED);
+    n = seal_pkt(&p.cfg, pkt, 1 + 8 + 1, pos, 1);
+    CHECK_EQ(weir_recv(p.b, pkt, n, p.now), WEIR_E_DROPPED);
+    pair_close(&p);
+}
+
+/* Every datagram is authenticated: a wrong key, a flipped ciphertext byte, a flipped tag
+ * byte and a missing tag are all dropped without side effects. */
+static void test_aead(void)
+{
+    pair p;
+    weir_config ca, cb;
+    weir_stats st;
+    uint8_t pkt[MTU], tmp[MTU];
+    size_t n;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    cb.recv_key[5] ^= 1;
+    pair_open_cfg(&p, &ca, &cb);
+    CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "x", 1, 7), WEIR_OK);
+    n = weir_emit(p.a, pkt, sizeof pkt, p.now);
+    CHECK(n > 16);
+    CHECK_EQ(weir_recv(p.b, pkt, n, p.now), WEIR_E_DROPPED); /* wrong key */
+    memcpy(tmp, pkt, n);
+    tmp[n - 17] ^= 1;
+    CHECK_EQ(weir_recv(p.b, tmp, n, p.now), WEIR_E_DROPPED);
+    pair_close(&p);
+    pair_open(&p);
+    CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "x", 1, 7), WEIR_OK);
+    n = weir_emit(p.a, pkt, sizeof pkt, p.now);
+    memcpy(tmp, pkt, n);
+    tmp[n - 17] ^= 1; /* ciphertext */
+    CHECK_EQ(weir_recv(p.b, tmp, n, p.now), WEIR_E_DROPPED);
+    memcpy(tmp, pkt, n);
+    tmp[n - 1] ^= 1; /* tag */
+    CHECK_EQ(weir_recv(p.b, tmp, n, p.now), WEIR_E_DROPPED);
+    CHECK_EQ(weir_recv(p.b, pkt, n - 16, p.now), WEIR_E_DROPPED); /* tag cut off */
+    weir_stats_get(p.b, &st);
+    CHECK_EQ(st.packets_dropped, 3);
+    CHECK_EQ(st.packets_received, 0);
+    CHECK_EQ(count_events(p.b, WEIR_EV_MESSAGE, NULL, 0), 0);
+    CHECK_EQ(weir_recv(p.b, pkt, n, p.now), WEIR_OK); /* untouched: accepted */
+    CHECK_EQ(count_events(p.b, WEIR_EV_MESSAGE, NULL, 0), 1);
     pair_close(&p);
 }
 
@@ -642,6 +714,7 @@ int main(void)
     test_limits();
     test_drops();
     test_unknown_frame_is_skipped();
+    test_aead();
     test_reordering_semantics();
     test_loss_notify_and_pto();
     test_backpressure();

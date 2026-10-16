@@ -65,7 +65,9 @@ typedef struct weir_config {
     uint8_t remote_cid[WEIR_CID_MAX]; /* written on datagrams we send */
     uint8_t local_cid_len;
     uint8_t remote_cid_len;
-    uint16_t mtu;               /* max datagram size we emit */
+    uint8_t send_key[32]; /* AEAD key for datagrams we send; the peer's recv_key */
+    uint8_t recv_key[32]; /* AEAD key for datagrams we receive */
+    uint16_t mtu;         /* max datagram size we emit and accept, AEAD tag included */
     uint32_t send_bytes;        /* outgoing message buffer */
     uint32_t recv_bytes;        /* incoming message buffer */
     uint32_t max_messages;      /* outgoing messages alive at once, all modes */
@@ -130,6 +132,9 @@ WEIR_API size_t weir_conn_size(const weir_config *cfg);
 /* mem must be 16-byte aligned and hold weir_conn_size(cfg) bytes. The connection owns
  * nothing else and never allocates. Returns NULL if mem is too small or cfg is invalid. */
 WEIR_API weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uint64_t now_us);
+
+/* Replaces the AEAD implementation; the default is weir_crypto_default(). */
+WEIR_API void weir_conn_set_crypto(weir_conn *c, const weir_crypto *crypto);
 
 /* Queue a message. tag is handed back in WEIR_EV_ACKED / WEIR_EV_LOST. */
 WEIR_API int weir_send(weir_conn *c, uint32_t mode, const void *data, size_t len, uint64_t tag);

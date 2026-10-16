@@ -40,6 +40,11 @@ Frames: PADDING 0x00, PING 0x01, ACK 0x02 (QUIC-style ranges and ack delay; one 
 packet is processed), MSG 0x10..0x17 (bit 0 reliable, bit 1 ordered or sequenced,
 bit 2 fragmented).
 
+The frames are sealed with ChaCha20-Poly1305: the header is associated data, the nonce
+is the packet number, a 16-byte tag ends the datagram. Each direction has its own key
+(`send_key` / `recv_key`); every datagram is authenticated before anything is parsed.
+`weir_conn_set_crypto` swaps the AEAD implementation.
+
 ## Loss detection
 
 RACK/PTO as in RFC 9002, with the reordering tolerance of RFC 8985: a packet acknowledged
@@ -56,8 +61,8 @@ bounds the sequence span in flight per reliable mode; `recv_bytes` should hold a
 of messages, otherwise datagrams are refused (`packets_refused`) and their contents come
 again later.
 
-## Not in this milestone
+## Not yet
 
-Encryption, lanes, handshake and connection tokens, congestion control and the send
-budget API, byte-level flow control, keepalive, PMTUD, runtime socket drivers, Unity
-`DllImport` bindings. Windows and MSVC builds are untested.
+Lanes, handshake and connection tokens, congestion control and the send budget API,
+byte-level flow control, keepalive, PMTUD, runtime socket drivers, Unity `DllImport`
+bindings. Windows and MSVC builds are untested.

@@ -10,6 +10,25 @@ static void *mem;
 static size_t mem_len;
 static weir_config cfg;
 
+/* The AEAD is bypassed so the fuzzer reaches the frame parser; it has its own test. */
+static void null_seal(void *ctx, const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
+                      const uint8_t *pt, size_t len, uint8_t *ct, uint8_t *tag)
+{
+    (void)ctx, (void)key, (void)nonce, (void)aad, (void)aad_len;
+    memmove(ct, pt, len);
+    memset(tag, 0, 16);
+}
+
+static int null_open(void *ctx, const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
+                     const uint8_t *ct, size_t len, const uint8_t *tag, uint8_t *pt)
+{
+    (void)ctx, (void)key, (void)nonce, (void)aad, (void)aad_len, (void)tag;
+    memmove(pt, ct, len);
+    return 0;
+}
+
+static const weir_crypto null_crypto = {NULL, null_seal, null_open};
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     weir_conn *c;
@@ -34,6 +53,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     cfg.remote_cid_len = (uint8_t)((data[0] >> 4) % 9);
     pos = 1;
     c = weir_conn_init(mem, mem_len, &cfg, now);
+    weir_conn_set_crypto(c, &null_crypto);
     while (pos + 2 <= size) {
         uint8_t op = data[pos] & 7;
         size_t len = data[pos + 1];

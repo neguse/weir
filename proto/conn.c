@@ -8,6 +8,7 @@
 #define WEIR_MSG_OVERHEAD_MAX 20 /* largest MSG frame header: type, len, seq, total, count, index */
 #define WEIR_PTO_PROBES 2        /* ack-eliciting packets sent per probe timeout */
 #define WEIR_MIN_MTU 256
+#define WEIR_TAG 16 /* AEAD tag at the end of every datagram */
 #define WEIR_REFUSED_PNS 32 /* packet numbers refused for lack of space, so their duplicates are dropped */
 /* Reordering adaptation after RFC 8985 (RACK): the time threshold grows by min_rtt/4 per
  * spurious loss, the packet threshold follows the largest reordering seen, and both relax
@@ -90,6 +91,8 @@ typedef struct queue {
 
 struct weir_conn {
     weir_config cfg;
+    weir_crypto crypto;
+    uint8_t *scratch; /* decrypted frames of the datagram being received */
     uint32_t max_chunk;
     uint32_t gen_counter;
     uint32_t queued_bytes;
@@ -181,7 +184,7 @@ struct weir_conn {
 
 typedef struct layout {
     size_t total;
-    size_t sbuf, msgs, chunks, sent, refs, rbuf, rallocs, rslots0, rslots1, ev, ev_alloc;
+    size_t scratch, sbuf, msgs, chunks, sent, refs, rbuf, rallocs, rslots0, rslots1, ev, ev_alloc;
     uint32_t ev_cap;
 } layout;
 
@@ -204,6 +207,8 @@ static bool compute_layout(const weir_config *cfg, layout *L)
     if (cfg->packet_threshold == 0 || cfg->time_threshold_num < 8 || cfg->granularity_us == 0 ||
         cfg->initial_rtt_us == 0 || cfg->pto_backoff_max > 16)
         return false;
+    L->scratch = o;
+    o += ALIGN16(cfg->mtu);
     L->sbuf = o;
     o += ALIGN16(cfg->send_bytes);
     L->msgs = o;
@@ -270,7 +275,9 @@ weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uin
     memset(mem, 0, L.total);
     c = (weir_conn *)mem;
     c->cfg = *cfg;
-    c->max_chunk = cfg->mtu - header_max(cfg) - WEIR_ACK_RESERVE - WEIR_MSG_OVERHEAD_MAX;
+    c->crypto = *weir_crypto_default();
+    c->max_chunk = cfg->mtu - header_max(cfg) - WEIR_ACK_RESERVE - WEIR_MSG_OVERHEAD_MAX - WEIR_TAG;
+    c->scratch = base + L.scratch;
     c->sbuf = base + L.sbuf;
     c->sbuf_cap = cfg->send_bytes;
     c->msgs = (msg *)(base + L.msgs);
@@ -313,6 +320,21 @@ weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uin
     c->ev_cap = L.ev_cap;
     c->ev_reserved = 1; /* the timeout event always has a slot */
     return c;
+}
+
+void weir_conn_set_crypto(weir_conn *c, const weir_crypto *crypto)
+{
+    if (!c || !crypto || !crypto->seal || !crypto->open) return;
+    c->crypto = *crypto;
+}
+
+/* Nonce: the packet number, big-endian, in the low 8 bytes. Each direction has its own
+ * key and never reuses a packet number, so no per-direction IV is needed. */
+static void packet_nonce(uint8_t *nonce, uint64_t pn)
+{
+    uint32_t i;
+    memset(nonce, 0, 4);
+    for (i = 0; i < 8; i++) nonce[4 + i] = (uint8_t)(pn >> (8u * (7 - i)));
 }
 
 /* ---- byte rings: contiguous allocation; the oldest live record is the tail ---- */
@@ -904,8 +926,9 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
 {
     uint8_t *out = (uint8_t *)out_v;
     bool have_data, ack_due, ack_eliciting = false;
-    size_t pos, limit, n;
+    size_t pos, limit, n, hdr;
     uint32_t pn_len;
+    uint8_t nonce[12];
     uint64_t pn, ref_first;
     uint32_t ref_count = 0, payload = 0, chunks_written = 0;
     uint8_t q;
@@ -929,7 +952,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
     if (have_data && (!sent_make_room(c, now) || refs_full(c))) have_data = false;
     if (!have_data && !c->probes_pending && !ack_due) return 0;
 
-    limit = c->cfg.mtu;
+    limit = c->cfg.mtu - WEIR_TAG;
     pn = c->next_pn;
     pn_len = weir_pn_len(pn, c->has_acked, c->largest_acked);
     out[0] = (uint8_t)(WEIR_FIRST_SHORT | (pn_len - 1));
@@ -977,7 +1000,11 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         out[pos++] = 0;
         ack_eliciting = true;
     }
-    if (pos == 1u + c->cfg.remote_cid_len + pn_len) return 0;
+    hdr = 1u + c->cfg.remote_cid_len + pn_len;
+    if (pos == hdr) return 0;
+    packet_nonce(nonce, pn);
+    c->crypto.seal(c->crypto.ctx, c->cfg.send_key, nonce, out, hdr, out + hdr, pos - hdr, out + hdr, out + pos);
+    pos += WEIR_TAG;
 
     c->next_pn++;
     if (ack_eliciting) {
@@ -1166,27 +1193,33 @@ static int handle_msg(weir_conn *c, uint8_t type, const uint8_t *body, size_t le
 
 int weir_recv(weir_conn *c, const void *datagram, size_t len, uint64_t now)
 {
-    const uint8_t *p = (const uint8_t *)datagram;
-    const uint8_t *end;
-    uint8_t first;
+    const uint8_t *in = (const uint8_t *)datagram;
+    const uint8_t *p, *end;
+    uint8_t first, nonce[12];
     uint32_t pn_len, i;
     uint64_t pn;
+    size_t hdr;
     bool ack_eliciting = false, ack_seen = false;
     if (!c || !datagram) return WEIR_E_INVALID;
     c->st.bytes_received += len;
-    if (len < 1) goto drop;
-    first = p[0];
+    if (len < 1 || len > c->cfg.mtu) goto drop;
+    first = in[0];
     if ((first & WEIR_FIRST_SHORT_MASK) != WEIR_FIRST_SHORT || (first & WEIR_FIRST_KEY_PHASE)) goto drop;
     pn_len = (first & WEIR_FIRST_PN_MASK) + 1;
-    if (len < 1u + c->cfg.local_cid_len + pn_len) goto drop;
-    if (memcmp(p + 1, c->cfg.local_cid, c->cfg.local_cid_len) != 0) goto drop;
-    p += 1 + c->cfg.local_cid_len;
-    pn = weir_pn_decode(c->has_recv_pn, c->largest_recv_pn, weir_pn_read(p, pn_len), pn_len);
-    p += pn_len;
-    end = (const uint8_t *)datagram + len;
+    hdr = 1u + c->cfg.local_cid_len + pn_len;
+    if (len < hdr + WEIR_TAG) goto drop;
+    if (memcmp(in + 1, c->cfg.local_cid, c->cfg.local_cid_len) != 0) goto drop;
+    pn = weir_pn_decode(c->has_recv_pn, c->largest_recv_pn, weir_pn_read(in + 1 + c->cfg.local_cid_len, pn_len),
+                        pn_len);
     if (pn < c->recvd.floor || weir_rangeset_contains(&c->recvd, pn)) goto drop;
     for (i = 0; i < c->refused_n; i++)
         if (c->refused_pn[i] == pn) goto drop;
+    packet_nonce(nonce, pn);
+    if (c->crypto.open(c->crypto.ctx, c->cfg.recv_key, nonce, in, hdr, in + hdr, len - hdr - WEIR_TAG,
+                       in + len - WEIR_TAG, c->scratch) != 0)
+        goto drop;
+    p = c->scratch;
+    end = c->scratch + (len - hdr - WEIR_TAG);
 
     while (p < end) {
         uint8_t type = *p++;

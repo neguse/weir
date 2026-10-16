@@ -10,6 +10,8 @@ public unsafe struct WeirConfig
     public fixed byte RemoteCid[8];
     public byte LocalCidLen;
     public byte RemoteCidLen;
+    public fixed byte SendKey[32];
+    public fixed byte RecvKey[32];
     public ushort Mtu;
     public uint SendBytes;
     public uint RecvBytes;
@@ -41,6 +43,14 @@ public unsafe struct WeirConfig
         if (cid.Length > 8) throw new ArgumentOutOfRangeException(nameof(cid));
         fixed (byte* p = RemoteCid) cid.CopyTo(new Span<byte>(p, 8));
         RemoteCidLen = (byte)cid.Length;
+    }
+
+    /// <summary>AEAD keys (32 bytes each): send_key seals what we send, recv_key opens what we receive.</summary>
+    public void SetKeys(ReadOnlySpan<byte> sendKey, ReadOnlySpan<byte> recvKey)
+    {
+        if (sendKey.Length != 32 || recvKey.Length != 32) throw new ArgumentOutOfRangeException(nameof(sendKey));
+        fixed (byte* p = SendKey) sendKey.CopyTo(new Span<byte>(p, 32));
+        fixed (byte* p = RecvKey) recvKey.CopyTo(new Span<byte>(p, 32));
     }
 }
 

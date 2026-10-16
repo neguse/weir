@@ -27,6 +27,11 @@ static WeirConfig ConfigFor(byte who)
     Array.Fill(remote, (byte)(who ^ 1));
     cfg.SetLocalCid(local);
     cfg.SetRemoteCid(remote);
+    var sendKey = new byte[32];
+    var recvKey = new byte[32];
+    Array.Fill(sendKey, who);
+    Array.Fill(recvKey, (byte)(who ^ 1));
+    cfg.SetKeys(sendKey, recvKey);
     return cfg;
 }
 
