@@ -71,6 +71,13 @@ public sealed unsafe class Connection : IDisposable
         Native.weir_conn_close(_conn);
     }
 
+    /// <summary>After the process slept: timers restart from now and a keepalive goes out at once.</summary>
+    public void Resume(ulong nowUs)
+    {
+        ThrowIfDisposed();
+        Native.weir_conn_resume(_conn, nowUs);
+    }
+
     public Result Send(in WeirMsg msg, ReadOnlySpan<byte> data)
     {
         ThrowIfDisposed();

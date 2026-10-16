@@ -54,6 +54,8 @@ static void client_open(world *w, int i, const uint8_t *tok, uint32_t version)
     weir_client_config_default(&cfg);
     cfg.conn.mtu = MTU;
     cfg.conn.peer_timeout_us = 3000000;
+    cfg.conn.keepalive_us = 200000;
+    cfg.conn.keepalive_max_us = 2000000;
     cfg.version = version;
     n = weir_client_size(&cfg);
     CHECK(n > 0);
@@ -391,6 +393,12 @@ static void test_rebind(void)
     CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "reply"), WEIR_OK);
     run(&w, 100000);
     CHECK(got_text(weir_client_conn(w.cl[0]), "reply"));
+    {
+        weir_stats st;
+        weir_stats_get(weir_client_conn(w.cl[0]), &st);
+        CHECK_EQ(st.rebinds, 1); /* the server told the client, which shortens its keepalives */
+        CHECK(st.keepalive_interval_us < 2000000);
+    }
     world_close(&w);
 }
 

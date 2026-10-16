@@ -1164,8 +1164,129 @@ static void test_ecn(void)
     pair_close(&p);
 }
 
+static void pair_open_keepalive(pair *p, uint32_t ka, uint32_t ka_max, uint32_t timeout)
+{
+    weir_config ca, cb;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.keepalive_us = cb.keepalive_us = ka;
+    ca.keepalive_max_us = cb.keepalive_max_us = ka_max;
+    ca.peer_timeout_us = cb.peer_timeout_us = timeout;
+    pair_open_cfg(p, &ca, &cb);
+}
+
+/* An idle connection sends a PING every interval and nothing else; the peer acks it. */
+static void test_keepalive(void)
+{
+    pair p;
+    weir_stats sa, sb;
+    pair_open_keepalive(&p, 100000, 0, 1000000);
+    CHECK_EQ(weir_next_timeout(p.a), p.now + 100000);
+    run(&p, 1005000);
+    weir_stats_get(p.a, &sa);
+    weir_stats_get(p.b, &sb);
+    CHECK(sa.packets_sent >= 9 && sa.packets_sent <= 11);
+    CHECK_EQ(sa.ping_bytes_sent, sa.packets_sent * 2);
+    CHECK(sa.packets_acked >= 9);
+    CHECK(sb.packets_sent >= 9); /* acks; B's own keepalives are not needed, it sent recently */
+    CHECK_EQ(sb.ping_bytes_sent, 0);
+    CHECK_EQ(sa.keepalive_interval_us, 100000);
+    CHECK_EQ(count_events(p.a, WEIR_EV_TIMEOUT, NULL, 0), 0);
+    pair_close(&p);
+}
+
+/* With a maximum above the interval, every answered keepalive stretches it by a quarter,
+ * and a REBIND from the peer pulls it back and stops the growth. */
+static void test_keepalive_learning(void)
+{
+    pair p;
+    weir_stats sa;
+    pair_open_keepalive(&p, 100000, 1000000, 10000000);
+    run(&p, 3000000);
+    weir_stats_get(p.a, &sa);
+    CHECK(sa.keepalive_interval_us > 300000);
+    CHECK(sa.keepalive_interval_us <= 1000000);
+    CHECK(sa.packets_sent < 20); /* 30 at the base interval */
+    weir_conn_note_rebind(p.b); /* as the server does when the address changed */
+    run(&p, 2000000);
+    weir_stats_get(p.a, &sa);
+    CHECK_EQ(sa.rebinds, 1);
+    CHECK(sa.keepalive_interval_us < 1000000);
+    {
+        uint32_t after = sa.keepalive_interval_us;
+        run(&p, 3000000);
+        weir_stats_get(p.a, &sa);
+        CHECK_EQ(sa.keepalive_interval_us, after); /* locked */
+    }
+    pair_close(&p);
+}
+
+/* A silent peer times out even while nothing is in flight, after three intervals. */
+static void test_idle_timeout(void)
+{
+    pair p;
+    uint8_t buf[MTU];
+    uint64_t end;
+    pair_open_keepalive(&p, 100000, 0, 200000);
+    end = p.now + 320000;
+    while (p.now < end) {
+        p.now += 1000;
+        while (weir_emit(p.a, buf, sizeof buf, p.now) > 0) {
+        } /* B never hears, never answers */
+    }
+    CHECK_EQ(count_events(p.a, WEIR_EV_TIMEOUT, NULL, 0), 1);
+    CHECK_EQ(weir_next_timeout(p.a), WEIR_NO_TIME);
+    pair_close(&p);
+    /* without keepalives an idle connection never times out */
+    pair_open_keepalive(&p, 0, 0, 200000);
+    run(&p, 1000000);
+    CHECK_EQ(count_events(p.a, WEIR_EV_TIMEOUT, NULL, 0), 0);
+    CHECK_EQ(weir_next_timeout(p.a), WEIR_NO_TIME);
+    pair_close(&p);
+}
+
+/* A clock jump across the peer timeout is a sleep, not a dead peer: timers restart and a
+ * keepalive goes out at once. */
+static void test_sleep_resume(void)
+{
+    pair p;
+    uint8_t buf[MTU];
+    weir_stats sa;
+    pair_open_keepalive(&p, 100000, 0, 1000000);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "z", 1, 1), WEIR_OK);
+    run(&p, 50000);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1);
+    p.now += 30000000; /* asleep for 30 s */
+    CHECK(weir_emit(p.a, buf, sizeof buf, p.now) > 0); /* the keepalive */
+    CHECK_EQ(count_events(p.a, WEIR_EV_TIMEOUT, NULL, 0), 0);
+    weir_stats_get(p.a, &sa);
+    CHECK_EQ(sa.ping_bytes_sent, 2);
+    run(&p, 50000);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "y", 1, 2), WEIR_OK);
+    run(&p, 50000);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1);
+    /* the explicit form does the same with data in flight */
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "x", 1, 3), WEIR_OK);
+    CHECK(weir_emit(p.a, buf, sizeof buf, p.now) > 0); /* lost during the sleep */
+    p.now += 5000000;
+    weir_conn_resume(p.a, p.now);
+    run(&p, 1500000);
+    {
+        weir_event ev[8];
+        size_t n = weir_poll(p.a, ev, 8);
+        CHECK_EQ(n, 1);
+        CHECK_EQ(ev[0].type, WEIR_EV_ACKED);
+        CHECK_EQ(ev[0].tag, 3);
+    }
+    pair_close(&p);
+}
+
 int main(void)
 {
+    test_keepalive();
+    test_keepalive_learning();
+    test_idle_timeout();
+    test_sleep_resume();
     test_pacing();
     test_budget();
     test_probe_padding();

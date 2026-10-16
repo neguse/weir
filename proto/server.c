@@ -374,6 +374,7 @@ int weir_server_recv(weir_server *sv, const void *datagram, size_t len, const ui
         sl->addr_len = (uint8_t)addr_len; /* the NAT rebound: authenticated packets move the client */
         memcpy(sl->addr, addr, addr_len);
         sl->last_rebind = now_us;
+        weir_conn_note_rebind(sl->conn); /* so the client learns its binding lifetime */
     }
     if (weir_conn_closed(sl->conn)) finish_slot(sv, index, WEIR_DC_CLOSED);
     return r;

@@ -32,6 +32,8 @@ public unsafe struct WeirConfig
     public uint TimeThresholdNum;
     public uint PtoBackoffMax;
     public uint PeerTimeoutUs;
+    public uint KeepaliveUs;
+    public uint KeepaliveMaxUs;
     public ulong InitialRateBps;
     public ulong MinRateBps;
     public ulong MaxRateBps;
@@ -127,6 +129,8 @@ public struct WeirStats
     public ulong LatestRttUs;
     public uint PtoCount;
     public uint QueuedBytes;
+    public uint KeepaliveIntervalUs;
+    public uint Rebinds;
 }
 
 /// <summary>Mirror of weir_budget: payload bytes the application may send now.</summary>
@@ -316,6 +320,9 @@ internal static unsafe partial class Native
 
     [LibraryImport(Lib)]
     public static partial void weir_conn_close(void* c);
+
+    [LibraryImport(Lib)]
+    public static partial void weir_conn_resume(void* c, ulong nowUs);
 
     [LibraryImport(Lib)]
     public static partial int weir_recv_ecn(void* c, byte* datagram, nuint len, ulong nowUs, uint ecn);

@@ -101,6 +101,16 @@ the bounds at run time; `weir_probe` sends padding to use the probe budget.
 lost or dropped and every rate change. `weir_stats` splits bytes sent into payload,
 retransmissions, headers and tags, acks, pings and padding.
 
+## Keepalive and sleep
+
+With `keepalive_us` set, a PING goes out after that long without sending anything, so NAT
+bindings stay alive and a dead peer is noticed while idle (after three intervals, or
+`peer_timeout_us` if longer). With `keepalive_max_us` above it the interval is learned:
+each answered keepalive stretches it by a quarter, and when the server moves the client to
+a new source address it says so in a REBIND frame, which shrinks the interval and stops the
+growth. A clock jump of more than half the peer timeout between two calls, or an explicit
+`weir_conn_resume`, restarts the timers instead of declaring the peer dead.
+
 ## Loss detection
 
 RACK/PTO as in RFC 9002, with the reordering tolerance of RFC 8985: a packet acknowledged
@@ -119,5 +129,5 @@ of band. The window bounds the sequence span in flight per lane and reliable mod
 
 ## Not yet
 
-Keepalive, PMTUD, runtime socket drivers, Unity `DllImport` bindings. Windows and MSVC
-builds are untested.
+PMTUD, runtime socket drivers, Unity `DllImport` bindings. Windows and MSVC builds are
+untested.

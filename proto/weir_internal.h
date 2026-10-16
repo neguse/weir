@@ -29,6 +29,7 @@
 #define WEIR_FR_PING 0x01u
 #define WEIR_FR_ACK 0x02u
 #define WEIR_FR_CLOSE 0x03u
+#define WEIR_FR_REBIND 0x04u /* the server moved the client to a new source address */
 #define WEIR_FR_MSG 0x10u /* 0x10..0x17: low bits below */
 #define WEIR_FR_MSG_MASK 0xF8u
 #define WEIR_FR_MSG_RELIABLE 0x01u
@@ -149,5 +150,6 @@ int weir_token_open(const uint8_t *core, const uint8_t *server_key, uint8_t *pla
 /* conn hooks for the handshake layer */
 void weir_conn_set_remote_cid(weir_conn *c, const uint8_t *cid, uint8_t len);
 bool weir_conn_closed(const weir_conn *c);
+void weir_conn_note_rebind(weir_conn *c);
 
 #endif

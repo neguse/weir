@@ -112,7 +112,13 @@ typedef struct weir_config {
     uint32_t pto_backoff_max;    /* probe timeout doubles per expiry up to 2^this; probes must keep coming
                                     often enough that a lossy but live peer answers within peer_timeout_us */
     uint32_t peer_timeout_us;    /* WEIR_EV_TIMEOUT after this long without any datagram from the peer
-                                    while data is outstanding; 0 disables */
+                                    while data is outstanding, or while idle with keepalives on (then the
+                                    bound is at least three keepalive intervals); 0 disables */
+    uint32_t keepalive_us;       /* a PING goes out after this long without sending anything; 0 disables.
+                                    Keeps NAT bindings alive and lets an idle peer's death be noticed */
+    uint32_t keepalive_max_us;   /* when above keepalive_us the interval is learned: it grows by a quarter
+                                    per answered keepalive up to this, and shrinks when the server reports
+                                    that the source address changed (the NAT binding had expired) */
     /* Send rate control. The budget tracks the rate the network confirmed, between min and
      * max (0: no max). It falls with the fall time constant when queueing delay or ECN
      * marks appear, and rises with the rise one as deliveries prove more is fine. */
@@ -149,7 +155,9 @@ typedef struct weir_stats {
     uint64_t min_rtt_us;
     uint64_t latest_rtt_us;
     uint32_t pto_count;
-    uint32_t queued_bytes; /* message bytes not yet acknowledged */
+    uint32_t queued_bytes;          /* message bytes not yet acknowledged */
+    uint32_t keepalive_interval_us; /* the interval in use, after learning */
+    uint32_t rebinds;               /* times the peer reported our address changed */
 } weir_stats;
 
 typedef struct weir_conn weir_conn;
@@ -183,6 +191,11 @@ WEIR_API void weir_conn_set_crypto(weir_conn *c, const weir_crypto *crypto);
  * connection sends nothing and weir_send returns WEIR_E_CLOSED. Unacknowledged messages
  * are not reported. */
 WEIR_API void weir_conn_close(weir_conn *c);
+
+/* After the process slept (background, suspend): timers restart from now so the gap is not
+ * taken for a dead peer, and a keepalive goes out at once. A clock jump of more than half
+ * the peer timeout between two calls is treated the same way without this call. */
+WEIR_API void weir_conn_resume(weir_conn *c, uint64_t now_us);
 
 /* Queue a message; data is copied. */
 WEIR_API int weir_send(weir_conn *c, const weir_msg *m, const void *data, size_t len);
