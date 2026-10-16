@@ -99,7 +99,8 @@ or `rate_rise_us`, the two tuning constants. Two probe timeouts in a row halve i
 queue depths and whether the application was the limit. `weir_set_rate_bounds` changes
 the bounds at run time; `weir_probe` sends padding to use the probe budget.
 
-`weir_recv_ecn` takes the datagram's ECN codepoint; CE counts travel back in ACK frames.
+`weir_recv_ecn` and `weir_server_recv_ecn` take the datagram's ECN codepoint; CE counts
+travel back in ACK frames.
 `weir_conn_set_trace` installs a hook called for every packet sent, received, acked,
 lost or dropped and every rate change. `weir_stats` splits bytes sent into payload,
 retransmissions, headers and tags, acks, pings and padding.

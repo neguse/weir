@@ -345,6 +345,14 @@ static size_t handle_response(weir_server *sv, const uint8_t *d, size_t len, con
 int weir_server_recv(weir_server *sv, const void *datagram, size_t len, const uint8_t *addr, size_t addr_len,
                      uint64_t now_us, uint64_t wall_s, uint8_t *reply, size_t reply_cap, size_t *reply_len)
 {
+    return weir_server_recv_ecn(sv, datagram, len, addr, addr_len, WEIR_ECN_NONE, now_us, wall_s, reply, reply_cap,
+                                reply_len);
+}
+
+int weir_server_recv_ecn(weir_server *sv, const void *datagram, size_t len, const uint8_t *addr, size_t addr_len,
+                         uint32_t ecn, uint64_t now_us, uint64_t wall_s, uint8_t *reply, size_t reply_cap,
+                         size_t *reply_len)
+{
     const uint8_t *d = (const uint8_t *)datagram;
     uint32_t index;
     slot *sl;
@@ -367,7 +375,7 @@ int weir_server_recv(weir_server *sv, const void *datagram, size_t len, const ui
     if (index >= sv->cfg.max_clients) return WEIR_E_DROPPED;
     sl = &sv->slots[index];
     if (sl->state != SL_ACTIVE || sl->gen != weir_ld32(d + 5)) return WEIR_E_DROPPED;
-    r = weir_recv(sl->conn, datagram, len, now_us);
+    r = weir_recv_ecn(sl->conn, datagram, len, now_us, ecn);
     if (r == WEIR_E_DROPPED) return r;
     if ((sl->addr_len != addr_len || memcmp(sl->addr, addr, addr_len) != 0) &&
         now_us >= sl->last_rebind + sv->cfg.rebind_interval_us) {

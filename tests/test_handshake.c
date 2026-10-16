@@ -463,6 +463,40 @@ static void test_close_and_timeout(void)
     world_close(&w);
 }
 
+/* CE marks on what the server receives come back to the client in acks. */
+static void test_server_ecn(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE], buf[MTU], reply[MTU], addr[WEIR_ADDR_MAX];
+    weir_server_event ev = {0, 0, 0, 0, 0};
+    weir_signals sg;
+    size_t n, rn, alen;
+    uint32_t client;
+    uint64_t end;
+    world_open(&w, 4);
+    issue_token(tok, 9001, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    end = w.now + 2000000;
+    while (w.now < end) {
+        w.now += 10000;
+        if (w.now % 20000 == 0) send_text(weir_client_conn(w.cl[0]), "marked");
+        while ((n = weir_client_emit(w.cl[0], buf, sizeof buf, w.now)) > 0) {
+            CHECK_EQ(weir_server_recv_ecn(w.sv, buf, n, w.addr[0], 4, WEIR_ECN_CE, w.now, w.wall_s, reply, sizeof reply,
+                                          &rn),
+                     WEIR_OK);
+        }
+        while ((n = weir_server_emit(w.sv, buf, sizeof buf, addr, &alen, &client, w.now)) > 0)
+            weir_client_recv(w.cl[0], buf, n, w.now);
+        weir_poll(weir_server_conn(w.sv, ev.client), NULL, 0);
+    }
+    weir_signals_get(weir_client_conn(w.cl[0]), &sg);
+    CHECK(sg.ecn_ce_permille > 0);
+    CHECK(sg.rate_safe_bps < 512000);
+    world_close(&w);
+}
+
 /* Garbage, stray handshake packets and responses from the wrong address get nothing. */
 static void test_junk(void)
 {
@@ -530,6 +564,7 @@ int main(void)
     test_resume_and_replace();
     test_rebind();
     test_close_and_timeout();
+    test_server_ecn();
     test_junk();
     test_rate_limit();
     return check_done("test_handshake");

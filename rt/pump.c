@@ -23,8 +23,8 @@ size_t weir_rt_server_pump(weir_server *sv, weir_rt *t, uint64_t now_us, uint64_
     while ((n = weir_rt_recv_batch(t, in.bufs, in.lens, &in.addrs[0][0], in.addr_lens, in.ecns, WEIR_RT_BATCH)) > 0) {
         for (i = 0; i < n; i++) {
             if (in.addr_lens[i] == 0) continue;
-            weir_server_recv(sv, in.bufs + i * t->mtu, in.lens[i], in.addrs[i], in.addr_lens[i], now_us, wall_s, reply,
-                             t->mtu, &rn);
+            weir_server_recv_ecn(sv, in.bufs + i * t->mtu, in.lens[i], in.addrs[i], in.addr_lens[i], in.ecns[i], now_us,
+                                 wall_s, reply, t->mtu, &rn);
             if (rn > 0) weir_rt_send(t, reply, rn, in.addrs[i], in.addr_lens[i], WEIR_ECN_NONE);
             received++;
         }

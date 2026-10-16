@@ -393,6 +393,10 @@ WEIR_API weir_server *weir_server_init(void *mem, size_t mem_len, const weir_ser
  * conn.mtu bytes) holds a handshake answer to send to addr. */
 WEIR_API int weir_server_recv(weir_server *sv, const void *datagram, size_t len, const uint8_t *addr, size_t addr_len,
                               uint64_t now_us, uint64_t wall_s, uint8_t *reply, size_t reply_cap, size_t *reply_len);
+/* Same, with the datagram's ECN codepoint (enum weir_ecn) for the client's rate control. */
+WEIR_API int weir_server_recv_ecn(weir_server *sv, const void *datagram, size_t len, const uint8_t *addr,
+                                  size_t addr_len, uint32_t ecn, uint64_t now_us, uint64_t wall_s, uint8_t *reply,
+                                  size_t reply_cap, size_t *reply_len);
 /* Next datagram from any connection, with its destination. 0 if nothing is due. */
 WEIR_API size_t weir_server_emit(weir_server *sv, void *out, size_t cap, uint8_t *addr, size_t *addr_len,
                                  uint32_t *client, uint64_t now_us);
