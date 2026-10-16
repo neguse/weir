@@ -300,6 +300,8 @@ static int64_t pace_cap(const weir_conn *c);
 static void set_pto_timer(weir_conn *c);
 static sent *sent_at(weir_conn *c, uint32_t i);
 static bool conn_over(const weir_conn *c);
+static void chunk_release(weir_conn *c, uint32_t ci);
+static void msg_finish(weir_conn *c, uint32_t mi, uint32_t ev_type);
 
 static uint32_t header_max(const weir_config *cfg) { return 1u + cfg->remote_cid_len + 4u; }
 
@@ -677,6 +679,19 @@ void weir_conn_set_remote_cid(weir_conn *c, const uint8_t *cid, uint8_t len)
 
 /* Over for good: timed out, closed by the peer, or closed here with the CLOSE datagrams sent. */
 static bool conn_over(const weir_conn *c) { return c->timed_out || c->peer_closed; }
+
+/* The connection ended: every message not yet acknowledged is reported lost, so the
+ * application knows exactly what to send again after reconnecting. */
+static void fail_live_messages(weir_conn *c)
+{
+    while (c->msg_live_head != WEIR_NONE) {
+        uint32_t mi = c->msg_live_head, ci;
+        for (ci = 0; ci < c->chunk_cap; ci++)
+            if (c->chunks[ci].state != CH_FREE && c->chunks[ci].msg == mi) chunk_release(c, ci);
+        msg_finish(c, mi, WEIR_EV_LOST);
+    }
+    c->unsent_bytes = 0;
+}
 
 bool weir_conn_closed(const weir_conn *c) { return conn_over(c); }
 
@@ -1472,6 +1487,7 @@ static void run_timers(weir_conn *c, uint64_t now)
         c->timed_out = true;
         c->loss_timer = c->pto_timer = WEIR_NO_TIME;
         c->probes_pending = 0;
+        fail_live_messages(c);
         ev_push(c, WEIR_EV_TIMEOUT, 0, 0, 0, 0, 0, WEIR_NONE);
     }
 }
@@ -1683,7 +1699,10 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         out[hdr + 1] = 0;
         packet_nonce(nonce, pn);
         c->crypto.seal(c->crypto.ctx, c->cfg.send_key, nonce, out, hdr, out + hdr, 2, out + hdr, out + hdr + 2);
-        if (--c->close_pending == 0) c->peer_closed = true; /* same end state as a peer close */
+        if (--c->close_pending == 0) { /* same end state as a peer close */
+            c->peer_closed = true;
+            fail_live_messages(c);
+        }
         c->st.packets_sent++;
         c->st.bytes_sent += hdr + 2 + WEIR_TAG;
         c->st.header_bytes_sent += hdr + 2 + WEIR_TAG;
@@ -2187,6 +2206,7 @@ int weir_recv_ecn(weir_conn *c, const void *datagram, size_t len, uint64_t now, 
         c->close_pending = 0;
         c->loss_timer = c->pto_timer = WEIR_NO_TIME;
         c->probes_pending = 0;
+        fail_live_messages(c);
         ev_push(c, WEIR_EV_CLOSED, 0, 0, 0, 0, 0, WEIR_NONE);
     }
     return WEIR_OK;

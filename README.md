@@ -87,7 +87,8 @@ to the client in a sealed ACCEPT. Requests are rate limited per source address.
 every client datagram; authenticated datagrams from a new source address move the client
 there (NAT rebind), at most once per `rebind_interval_us`. Either side ends a connection
 with CLOSE (`weir_conn_close`, `weir_client_close`, `weir_server_disconnect`); the peer
-reports `WEIR_EV_CLOSED`.
+reports `WEIR_EV_CLOSED`. However a connection ends, every message not yet acknowledged
+is reported `WEIR_EV_LOST`, so what to send again after reconnecting is exact.
 
 ## Send budget and rate control
 
@@ -191,7 +192,8 @@ of band. The window bounds the sequence span in flight per lane and reliable mod
 Decided against or left out, with the reasons in `docs/stance.md`: WebSocket and
 WebTransport transports (TCP is the one fallback), io_uring / RIO / GSO fast paths,
 session record and replay (the simulator reproduces, pcap-ng records), offset-addressed
-fragments (chunks stay `mtu`-sized), a C# wrapper for `rt/` (C# has sockets of its own),
-and heartbeat timing driven by lane priority. Windows and MSVC builds, BSD sockets and
+fragments (chunks stay `mtu`-sized), byte-level flow control (the reliable window and
+`recv_bytes` bound the receiver instead), a C# wrapper for `rt/` (C# has sockets of its
+own), and heartbeat timing driven by lane priority. Windows and MSVC builds, BSD sockets and
 Unity players compile from the same sources but have not been run here; every constant
 is a placeholder until measured on WiFi and cellular links.

@@ -50,7 +50,8 @@ enum weir_event_type {
     WEIR_EV_MESSAGE = 1, /* payload at weir_recv_base() + offset, valid until the next weir_poll */
     WEIR_EV_ACKED = 2,   /* the message carrying tag reached the peer */
     WEIR_EV_LOST = 3,    /* an unreliable message carrying tag was declared lost; nothing is resent.
-                            A late ack can still prove it arrived (weir_stats.packets_lost_spurious) */
+                            A late ack can still prove it arrived (weir_stats.packets_lost_spurious).
+                            Also every unacknowledged message, any mode, when the connection ends */
     WEIR_EV_TIMEOUT = 4, /* nothing from the peer for peer_timeout_us while data was outstanding;
                             reported once, after which weir_emit sends nothing */
     WEIR_EV_EXPIRED = 5, /* an unreliable message was never sent: its deadline passed or a newer
@@ -200,8 +201,9 @@ WEIR_API weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config 
 WEIR_API void weir_conn_set_crypto(weir_conn *c, const weir_crypto *crypto);
 
 /* Tells the peer the connection is over: the next three datagrams carry CLOSE, then the
- * connection sends nothing and weir_send returns WEIR_E_CLOSED. Unacknowledged messages
- * are not reported. */
+ * connection sends nothing and weir_send returns WEIR_E_CLOSED. When a connection ends,
+ * by this, by the peer's CLOSE or by timeout, every message not yet acknowledged is
+ * reported WEIR_EV_LOST, so what to send again after reconnecting is exact. */
 WEIR_API void weir_conn_close(weir_conn *c);
 
 /* After the process slept (background, suspend): timers restart from now so the gap is not

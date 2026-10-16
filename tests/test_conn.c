@@ -720,13 +720,16 @@ static void test_peer_timeout(void)
     CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "r", 1, 1), WEIR_OK);
     CHECK(emit_one(p.a, buf, p.now) > 0);
     CHECK(weir_next_timeout(p.a) <= p.now + 2000000);
-    /* the peer never answers: probes stop and the timeout is reported once */
+    /* the peer never answers: probes stop, the unacknowledged message is reported lost and
+     * the timeout is reported once */
     while (p.now < 1000000 + 3000000) {
         p.now += 10000;
         weir_emit(p.a, buf, MTU, p.now);
     }
-    CHECK_EQ(weir_poll(p.a, ev, 8), 1);
-    CHECK_EQ(ev[0].type, WEIR_EV_TIMEOUT);
+    CHECK_EQ(weir_poll(p.a, ev, 8), 2);
+    CHECK_EQ(ev[0].type, WEIR_EV_LOST);
+    CHECK_EQ(ev[0].tag, 1);
+    CHECK_EQ(ev[1].type, WEIR_EV_TIMEOUT);
     CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "r", 1, 2), WEIR_E_CLOSED);
     CHECK_EQ(weir_emit(p.a, buf, MTU, p.now), 0);
     CHECK_EQ(weir_next_timeout(p.a), UINT64_MAX);
@@ -1370,6 +1373,72 @@ static void test_pmtud(void)
     CHECK_EQ(weir_conn_size(&ca), 0);
 }
 
+/* When a connection ends, what was not acknowledged is reported lost: after our CLOSE, the
+ * peer's CLOSE, and a timeout. */
+static void test_unacked_reported_at_end(void)
+{
+    pair p;
+    weir_event ev[16];
+    uint8_t buf[MTU];
+    size_t n, k, lost = 0, closed = 0;
+    pair_open(&p);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "acked", 5, 1), WEIR_OK);
+    run(&p, 20000);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "never", 5, 2), WEIR_OK);
+    CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "neither", 7, 3), WEIR_OK);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_UNORDERED, "unsent", 6, 4), WEIR_OK);
+    CHECK(weir_emit(p.a, buf, sizeof buf, p.now) > 0); /* in flight, lost */
+    weir_conn_close(p.a);
+    while ((n = weir_emit(p.a, buf, sizeof buf, p.now)) > 0) {
+    } /* CLOSE sent three times to nobody */
+    n = weir_poll(p.a, ev, 16);
+    for (k = 0; k < n; k++) lost += ev[k].type == WEIR_EV_LOST;
+    CHECK_EQ(lost, 3);
+    CHECK_EQ(n, 3);
+    pair_close(&p);
+    /* the peer's CLOSE: three datagrams, the second and third fall on a closed connection */
+    pair_open(&p);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "pending", 7, 5), WEIR_OK);
+    weir_conn_close(p.b);
+    while ((n = weir_emit(p.b, buf, sizeof buf, p.now)) > 0) weir_recv(p.a, buf, n, p.now);
+    n = weir_poll(p.a, ev, 16);
+    lost = closed = 0;
+    for (k = 0; k < n; k++) {
+        lost += ev[k].type == WEIR_EV_LOST && ev[k].tag == 5;
+        closed += ev[k].type == WEIR_EV_CLOSED;
+    }
+    CHECK_EQ(lost, 1);
+    CHECK_EQ(closed, 1);
+    pair_close(&p);
+    /* a timeout */
+    {
+        weir_config ca, cb;
+        cfg_for(&ca, 0xA0);
+        cfg_for(&cb, 0xA1);
+        ca.peer_timeout_us = cb.peer_timeout_us = 200000;
+        pair_open_cfg(&p, &ca, &cb);
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "void", 4, 6), WEIR_OK);
+        {
+            uint64_t end = p.now + 400000;
+            while (p.now < end) {
+                p.now += 1000;
+                while (weir_emit(p.a, buf, sizeof buf, p.now) > 0) {
+                }
+            }
+        }
+        n = weir_poll(p.a, ev, 16);
+        lost = closed = 0;
+        for (k = 0; k < n; k++) {
+            lost += ev[k].type == WEIR_EV_LOST && ev[k].tag == 6;
+            closed += ev[k].type == WEIR_EV_TIMEOUT;
+        }
+        CHECK_EQ(lost, 1);
+        CHECK_EQ(closed, 1);
+        pair_close(&p);
+    }
+}
+
 /* Rotating the keys moves both directions; late packets of the old key still open; a
  * second rotation waits for the first to be acknowledged; automatic rotation by count. */
 static void test_key_rotation(void)
@@ -1496,6 +1565,7 @@ static void test_send_aggregation(void)
 
 int main(void)
 {
+    test_unacked_reported_at_end();
     test_key_rotation();
     test_send_aggregation();
     test_pmtud();
