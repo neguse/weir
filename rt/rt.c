@@ -264,6 +264,7 @@ void weir_rt_close(weir_rt *t)
     free(t->in);
     free(t->out);
     free(t->scratch);
+    free(t->gso_buf);
     free(t);
 }
 

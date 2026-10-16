@@ -18,7 +18,7 @@ else()
   set(WEIR_WARNINGS -Wall -Wextra -Wconversion -Wsign-conversion -Wvla -Wshadow -Wstrict-prototypes -pedantic -Werror)
 endif()
 set(WEIR_PROTO_SOURCES proto/wire.c proto/crypto.c proto/conn.c proto/token.c proto/client.c proto/server.c)
-set(WEIR_RT_SOURCES rt/rt.c rt/udp.c rt/tcp.c rt/pump.c rt/pcap.c)
+set(WEIR_RT_SOURCES rt/rt.c rt/udp.c rt/tcp.c rt/ws.c rt/uring.c rt/pump.c rt/pcap.c rt/pcapread.c)
 set(WEIR_SYNC_SOURCES sync/sync.c)
 
 if(WEIR_SANITIZE)

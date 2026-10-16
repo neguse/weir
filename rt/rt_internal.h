@@ -62,6 +62,7 @@ struct weir_rt {
     int error;
     bool v6;  /* the socket is AF_INET6 (dual stack for UDP) */
     bool ecn; /* UDP: marks requested and read */
+    bool gso; /* UDP on Linux: equal-sized datagrams to one peer go as one segmented send */
     uint8_t dscp;
     /* TCP framing */
     uint8_t *in;
@@ -76,6 +77,7 @@ struct weir_rt {
     size_t peer_len;
     /* pump scratch: a receive batch, a send batch and one reply, mtu bytes each */
     uint8_t *scratch;
+    uint8_t *gso_buf; /* one segmented send, up to 64 KB */
 };
 
 uint8_t *weir_rt_scratch(weir_rt *t);

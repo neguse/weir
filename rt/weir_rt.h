@@ -46,6 +46,8 @@ typedef struct weir_rt_udp_config {
     uint8_t bind_len;
     uint8_t dscp;    /* 0..63, set on every datagram; WAN may strip it */
     uint8_t ecn;     /* 1: mark datagrams ECT(0) and read marks on receive */
+    uint8_t gso;     /* 1: on Linux, equal-sized datagrams to one peer in a batch go as one segmented
+                        send (UDP_SEGMENT); turned off by itself where the kernel refuses */
     uint32_t mtu;    /* largest datagram sent or received through it: the core's max_mtu. 0 for 1200 */
     uint32_t recv_buffer;
     uint32_t send_buffer;
@@ -62,6 +64,21 @@ WEIR_API size_t weir_rt_recv_batch(weir_rt *t, uint8_t *bufs, size_t *lens, uint
 WEIR_API size_t weir_rt_send_batch(weir_rt *t, const uint8_t *bufs, const size_t *lens, const uint8_t *addrs,
                                    const size_t *addr_lens, uint32_t ecn, size_t count);
 
+/* ---- io_uring (Linux) ----
+ * Receives stay posted on a ring and sends are queued to it: a batch costs one system
+ * call, or none while the ring is busy. Opens on a UDP transport; NULL where the kernel
+ * or platform has no io_uring, in which case the plain batches above still work. The
+ * ring's fd is readable when completions wait. Sends are copied, so the caller's buffers
+ * are free on return. */
+typedef struct weir_rt_uring weir_rt_uring;
+WEIR_API weir_rt_uring *weir_rt_uring_open(weir_rt *udp, uint32_t entries);
+WEIR_API void weir_rt_uring_close(weir_rt_uring *u);
+WEIR_API int weir_rt_uring_fd(const weir_rt_uring *u);
+WEIR_API size_t weir_rt_uring_recv_batch(weir_rt_uring *u, uint8_t *bufs, size_t *lens, uint8_t *addrs,
+                                         size_t *addr_lens, uint32_t *ecns, size_t count);
+WEIR_API size_t weir_rt_uring_send_batch(weir_rt_uring *u, const uint8_t *bufs, const size_t *lens,
+                                         const uint8_t *addrs, const size_t *addr_lens, size_t count);
+
 /* ---- TCP ----
  * A fallback where UDP does not pass: each datagram goes as a 2-byte big-endian length and
  * its bytes. One stream is one peer; addresses are the peer's, ECN is ignored. */
@@ -74,6 +91,15 @@ WEIR_API size_t weir_rt_listener_addr(const weir_rt_listener *l, uint8_t *addr, 
 WEIR_API void weir_rt_listener_close(weir_rt_listener *l);
 /* 1 once the stream is connected (or failed, see weir_rt_error), 0 while connecting. */
 WEIR_API int weir_rt_tcp_ready(weir_rt *t);
+
+/* ---- WebSocket ----
+ * ws:// (no TLS) binary frames on a TCP stream, for browsers and HTTP-only paths. The
+ * listener is a TCP listener (weir_rt_tcp_listen); weir_rt_ws_accept upgrades what it
+ * accepts. weir_rt_ws_ready: 1 open, 0 still connecting or upgrading, -1 failed. */
+WEIR_API weir_rt *weir_rt_ws_connect(const uint8_t *addr, size_t addr_len, const char *host, const char *path,
+                                     uint32_t mtu);
+WEIR_API weir_rt *weir_rt_ws_accept(weir_rt_listener *l);
+WEIR_API int weir_rt_ws_ready(weir_rt *t);
 
 /* ---- driving the core ----
  * One call moves everything waiting on the transport into the server and everything the
@@ -93,6 +119,21 @@ WEIR_API int weir_pcap_write(weir_pcap *p, uint64_t now_us, const void *datagram
                              size_t src_len, const uint8_t *dst, size_t dst_len);
 WEIR_API int weir_pcap_keys(weir_pcap *p, const uint8_t *send_key, const uint8_t *recv_key);
 WEIR_API void weir_pcap_close(weir_pcap *p);
+
+/* Reading a capture back. weir_pcap_next returns 1 with the next datagram, its
+ * timestamp and addresses, 0 at the end. The keys block, if the capture has one, is
+ * available once it was passed. weir_pcap_replay feeds every datagram addressed to `to`
+ * into a connection at its recorded time (the receive side runs again, decryption
+ * included, given a connection set up with the recorded keys); returns how many were
+ * fed and, through accepted, how many the connection took. */
+typedef struct weir_pcap_reader weir_pcap_reader;
+WEIR_API weir_pcap_reader *weir_pcap_open_read(const char *path);
+WEIR_API int weir_pcap_next(weir_pcap_reader *r, uint64_t *ts_us, uint8_t *out, size_t cap, size_t *len,
+                            uint8_t *src, size_t *src_len, uint8_t *dst, size_t *dst_len);
+WEIR_API int weir_pcap_reader_keys(const weir_pcap_reader *r, uint8_t *send_key, uint8_t *recv_key);
+WEIR_API void weir_pcap_close_read(weir_pcap_reader *r);
+WEIR_API size_t weir_pcap_replay(weir_pcap_reader *r, weir_conn *c, const uint8_t *to, size_t to_len,
+                                 size_t *accepted);
 
 #ifdef __cplusplus
 }

@@ -159,6 +159,31 @@ static void test_udp(void)
         }
         CHECK_EQ(got, 10);
     }
+    /* equal sizes to one peer: one segmented send on Linux, the same datagrams either way */
+    {
+        static uint8_t bufs[16][MTU];
+        size_t lens[16], addr_lens[16], got = 0, k;
+        uint8_t addrs[16][WEIR_ADDR_MAX];
+        uint32_t ecns[16];
+        for (k = 0; k < 12; k++) {
+            memset(bufs[k], (int)(0x40 + k), 500);
+            lens[k] = 500;
+            memcpy(addrs[k], aa, alen);
+            addr_lens[k] = alen;
+        }
+        lens[11] = 123; /* a shorter tail segment */
+        CHECK_EQ(weir_rt_send_batch(a, &bufs[0][0], lens, &addrs[0][0], addr_lens, WEIR_ECN_ECT0, 12), 12);
+        for (i = 0; i < 100 && got < 12; i++) {
+            size_t n = weir_rt_recv_batch(a, &bufs[0][0], lens, &addrs[0][0], addr_lens, ecns, 16);
+            for (k = 0; k < n; k++) {
+                CHECK_EQ(lens[k], got == 11 ? 123 : 500);
+                CHECK_EQ(bufs[k][0], (uint8_t)(0x40 + got));
+                got++;
+            }
+            if (n == 0) nap_ms(10);
+        }
+        CHECK_EQ(got, 12);
+    }
     CHECK_EQ(weir_rt_recv(a, buf, sizeof buf, from, &flen, &ecn), 0);
     weir_rt_close(a);
     weir_rt_close(b);
@@ -351,6 +376,209 @@ static void test_tcp(void)
     weir_rt_listener_close(l);
 }
 
+/* A WebSocket stream carries the same datagrams: upgrade, masked client frames, pings. */
+static void test_ws(void)
+{
+    endpoints e;
+    uint8_t laddr[WEIR_ADDR_MAX], saddr[WEIR_ADDR_MAX], buf[MTU], from[WEIR_ADDR_MAX];
+    size_t llen, slen, flen;
+    weir_rt_listener *l;
+    weir_rt *crt, *srt = NULL;
+    uint32_t ecn;
+    int i, r, cr = 0, sr = 0;
+    llen = weir_rt_addr_parse("127.0.0.1:0", laddr, sizeof laddr);
+    l = weir_rt_tcp_listen(laddr, llen, MTU);
+    CHECK(l != NULL);
+    slen = weir_rt_listener_addr(l, saddr, sizeof saddr);
+    crt = weir_rt_ws_connect(saddr, slen, "localhost", "/weir", MTU);
+    CHECK(crt != NULL);
+    for (i = 0; i < 200 && !(cr == 1 && sr == 1); i++) {
+        if (!srt) srt = weir_rt_ws_accept(l);
+        cr = weir_rt_ws_ready(crt);
+        if (srt) sr = weir_rt_ws_ready(srt);
+        if (cr == 0 || sr != 1) nap_ms(5);
+    }
+    CHECK_EQ(cr, 1);
+    CHECK_EQ(sr, 1);
+    CHECK_EQ(weir_rt_send(crt, "masked", 6, saddr, slen, WEIR_ECN_NONE), 0);
+    for (i = 0, r = 0; i < 100 && r == 0; i++) {
+        r = weir_rt_recv(srt, buf, sizeof buf, from, &flen, &ecn);
+        if (r == 0) nap_ms(10);
+    }
+    CHECK_EQ(r, 6);
+    CHECK_EQ(memcmp(buf, "masked", 6), 0);
+    CHECK_EQ(weir_rt_send(srt, "plain", 5, from, flen, WEIR_ECN_NONE), 0);
+    for (i = 0, r = 0; i < 100 && r == 0; i++) {
+        r = weir_rt_recv(crt, buf, sizeof buf, from, &flen, &ecn);
+        if (r == 0) nap_ms(10);
+    }
+    CHECK_EQ(r, 5);
+    CHECK_EQ(memcmp(buf, "plain", 5), 0);
+    endpoints_open(&e, MTU, weir_rt_now_us());
+    exchange(&e, srt, crt, saddr, slen, NULL);
+    endpoints_close(&e);
+    weir_rt_close(crt);
+    for (i = 0, r = 0; i < 100 && r == 0; i++) { /* the close frame ends the stream */
+        r = weir_rt_recv(srt, buf, sizeof buf, from, &flen, &ecn);
+        if (r == 0) nap_ms(10);
+    }
+    CHECK_EQ(r, (uint64_t)-1);
+    weir_rt_close(srt);
+    weir_rt_listener_close(l);
+}
+
+/* io_uring on a UDP socket (Linux): receives posted on the ring, sends queued to it. */
+static void test_uring(void)
+{
+    weir_rt *a = udp_on("127.0.0.1:0", 0), *b = udp_on("127.0.0.1:0", 0);
+    weir_rt_uring *u;
+    uint8_t aa[WEIR_ADDR_MAX], ba[WEIR_ADDR_MAX], buf[MTU], from[WEIR_ADDR_MAX];
+    static uint8_t bufs[16][MTU];
+    size_t alen, blen, flen, lens[16], addr_lens[16], got = 0, k;
+    uint8_t addrs[16][WEIR_ADDR_MAX];
+    uint32_t ecns[16], ecn;
+    int i, r;
+    CHECK(a && b);
+    alen = weir_rt_local_addr(a, aa, sizeof aa);
+    blen = weir_rt_local_addr(b, ba, sizeof ba);
+    u = weir_rt_uring_open(a, 32);
+    if (!u) { /* no io_uring here: the plain path is what there is */
+        weir_rt_close(a);
+        weir_rt_close(b);
+        return;
+    }
+    CHECK(weir_rt_uring_fd(u) >= 0);
+    for (k = 0; k < 8; k++) {
+        memset(bufs[k], (int)(0x60 + k), 200 + k);
+        lens[k] = 200 + k;
+        memcpy(addrs[k], ba, blen);
+        addr_lens[k] = blen;
+    }
+    CHECK_EQ(weir_rt_uring_send_batch(u, &bufs[0][0], lens, &addrs[0][0], addr_lens, 8), 8);
+    for (i = 0; i < 100 && got < 8; i++) {
+        r = weir_rt_recv(b, buf, sizeof buf, from, &flen, &ecn);
+        if (r > 0) {
+            CHECK_EQ(r, 200 + got);
+            CHECK_EQ(buf[0], (uint8_t)(0x60 + got));
+            got++;
+        } else {
+            nap_ms(10);
+        }
+    }
+    CHECK_EQ(got, 8);
+    for (k = 0; k < 5; k++) {
+        memset(buf, (int)(0x70 + k), 300 + k);
+        CHECK_EQ(weir_rt_send(b, buf, 300 + k, aa, alen, WEIR_ECN_NONE), 0);
+    }
+    got = 0;
+    for (i = 0; i < 100 && got < 5; i++) {
+        size_t n = weir_rt_uring_recv_batch(u, &bufs[0][0], lens, &addrs[0][0], addr_lens, ecns, 16);
+        for (k = 0; k < n; k++) {
+            CHECK_EQ(lens[k], 300 + got);
+            CHECK_EQ(bufs[k][0], (uint8_t)(0x70 + got));
+            CHECK_EQ(addr_lens[k], blen);
+            CHECK_EQ(memcmp(addrs[k], ba, blen), 0);
+            got++;
+        }
+        if (n == 0) nap_ms(10);
+    }
+    CHECK_EQ(got, 5);
+    weir_rt_uring_close(u);
+    weir_rt_close(a);
+    weir_rt_close(b);
+}
+
+/* A capture of one side's incoming datagrams replays into a fresh connection with the
+ * recorded keys: the same messages come out. */
+static void test_pcap_replay(void)
+{
+    const char *path = "test_rt_replay.pcapng";
+    weir_config ca, cb;
+    weir_conn *a, *b, *b2;
+    void *ra, *rb, *rb2;
+    size_t sa, sb;
+    uint8_t buf[MTU], aaddr[WEIR_ADDR_MAX], baddr[WEIR_ADDR_MAX];
+    size_t alen = weir_rt_addr_parse("10.1.1.1:4000", aaddr, sizeof aaddr);
+    size_t blen = weir_rt_addr_parse("10.1.1.2:4000", baddr, sizeof baddr);
+    weir_pcap *p = weir_pcap_open(path, "replay test");
+    weir_pcap_reader *rd;
+    uint64_t now = 1000000;
+    int tick, delivered = 0;
+    weir_event ev[16];
+    size_t n, k, fed, accepted;
+    CHECK(p != NULL);
+    weir_config_default(&ca);
+    weir_config_default(&cb);
+    ca.mtu = cb.mtu = MTU;
+    ca.local_cid_len = cb.remote_cid_len = 4;
+    ca.remote_cid_len = cb.local_cid_len = 4;
+    memset(ca.local_cid, 0xa, 4);
+    memset(cb.remote_cid, 0xa, 4);
+    memset(ca.remote_cid, 0xb, 4);
+    memset(cb.local_cid, 0xb, 4);
+    memset(ca.send_key, 1, 32);
+    memset(cb.recv_key, 1, 32);
+    memset(ca.recv_key, 2, 32);
+    memset(cb.send_key, 2, 32);
+    sa = weir_conn_size(&ca);
+    sb = weir_conn_size(&cb);
+    a = weir_conn_init(alloc16(sa, &ra), sa, &ca, now);
+    b = weir_conn_init(alloc16(sb, &rb), sb, &cb, now);
+    CHECK(a && b);
+    CHECK_EQ(weir_pcap_keys(p, cb.send_key, cb.recv_key), 0); /* B's view: what it sends, what it opens */
+    for (tick = 0; tick < 50; tick++) {
+        now += 10000;
+        if (tick < 10) {
+            weir_msg m;
+            memset(&m, 0, sizeof m);
+            m.mode = WEIR_RELIABLE_ORDERED;
+            m.tag = (uint64_t)tick;
+            memset(buf, tick, 100 + (size_t)tick);
+            CHECK_EQ(weir_send(a, &m, buf, 100 + (size_t)tick), WEIR_OK);
+        }
+        while ((n = weir_emit(a, buf, sizeof buf, now)) > 0) {
+            CHECK_EQ(weir_pcap_write(p, now, buf, n, aaddr, alen, baddr, blen), 0);
+            CHECK_EQ(weir_recv(b, buf, n, now), WEIR_OK);
+        }
+        while ((n = weir_emit(b, buf, sizeof buf, now)) > 0) {
+            CHECK_EQ(weir_pcap_write(p, now, buf, n, baddr, blen, aaddr, alen), 0);
+            CHECK_EQ(weir_recv(a, buf, n, now), WEIR_OK);
+        }
+        n = weir_poll(b, ev, 16);
+        for (k = 0; k < n; k++) delivered += ev[k].type == WEIR_EV_MESSAGE;
+        weir_poll(a, ev, 16);
+    }
+    CHECK_EQ(delivered, 10);
+    weir_pcap_close(p);
+    rd = weir_pcap_open_read(path);
+    CHECK(rd != NULL);
+    b2 = weir_conn_init(alloc16(sb, &rb2), sb, &cb, 1000000);
+    CHECK(b2 != NULL);
+    fed = weir_pcap_replay(rd, b2, baddr, blen, &accepted);
+    CHECK_EQ(fed, 10); /* one datagram per message; B only ever answered with acks */
+    CHECK_EQ(accepted, fed);
+    {
+        uint8_t k1[32], k2[32];
+        CHECK_EQ(weir_pcap_reader_keys(rd, k1, k2), 1);
+        CHECK_EQ(memcmp(k1, cb.send_key, 32), 0);
+        CHECK_EQ(memcmp(k2, cb.recv_key, 32), 0);
+    }
+    weir_pcap_close_read(rd);
+    delivered = 0;
+    n = weir_poll(b2, ev, 16);
+    for (k = 0; k < n; k++) {
+        if (ev[k].type != WEIR_EV_MESSAGE) continue;
+        CHECK_EQ(ev[k].length, 100 + delivered);
+        CHECK_EQ(weir_recv_base(b2)[ev[k].offset], (uint8_t)delivered);
+        delivered++;
+    }
+    CHECK_EQ(delivered, 10);
+    remove(path);
+    free(ra);
+    free(rb);
+    free(rb2);
+}
+
 static void test_pcap(void)
 {
     const char *path = "test_rt.pcapng";
@@ -392,6 +620,9 @@ int main(void)
     test_udp();
     test_udp_handshake();
     test_tcp();
+    test_ws();
+    test_uring();
+    test_pcap_replay();
     test_pcap();
     return check_done("test_rt");
 }

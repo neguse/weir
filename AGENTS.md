@@ -56,7 +56,7 @@ RTT・閾値・タイムアウト・バックオフ・予約バイトなどの�
 
 - `tests/test_conn.c`: 直結ループバックで意味論を固定する。1 テスト 1 性質、名前は性質。設定はペーシングが効かない高レートにしてあり、ペーシングと予算は専用のケースで見る
 - `tests/test_handshake.c`: クライアントとサーバーの直結。トークン・拒否・再開・リバインド・切断
-- `tests/test_rt.c`: loopback の実ソケット。UDP（dual stack・ECN・バッチ）、TCP の枠付け、両方の上でのハンドシェイクと切断、pcap-ng
+- `tests/test_rt.c`: loopback の実ソケット。UDP（dual stack・ECN・バッチ・GSO）、TCP の枠付け、WebSocket、io_uring、各運搬路の上でのハンドシェイクと切断、pcap-ng の書き出しと読み戻しとリプレイ
 - `tests/test_sync.c`: 優先度アキュムレータの順序・予算・飢餓なし・更新と削除
 - `tests/test_loss.c`: 決定論シミュレータで到達性と静穏性。seed 固定で flaky を許さない。確率的に稀な失敗は seed スイープで炙り出し、原因を直してからスイープ側にも seed を足す
 - `tests/fuzz_recv.c`: libFuzzer。パーサが全状態に到達する脚本形式

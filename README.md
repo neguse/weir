@@ -133,10 +133,17 @@ bytes (family, port, ip). `weir_rt_udp_open` gives a UDP socket, dual stack when
 and ECN marks on the IP header (marks are read back on POSIX only; the Windows path
 sends them but reports none) and `recvmmsg` / `sendmmsg` batches on Linux. `weir_rt_tcp_connect` / `weir_rt_tcp_listen` give a stream carrying
 length-framed datagrams for networks where UDP does not pass; the core runs on it
-unchanged, with the head-of-line blocking a stream brings. `weir_rt_server_pump` and
+unchanged, with the head-of-line blocking a stream brings. `weir_rt_ws_connect` /
+`weir_rt_ws_accept` do the same as WebSocket binary frames (ws://, no TLS) for browsers
+and HTTP-only paths. On Linux, equal-sized datagrams to one peer in a batch leave as one
+segmented send (UDP GSO), and `weir_rt_uring_open` puts a UDP socket's receives and
+sends on an io_uring so a batch costs one system call or none. `weir_rt_server_pump` and
 `weir_rt_client_pump` move everything between a transport and the core in one call;
 `weir_rt_wait_ms` turns the core's next timeout into a wait. `weir_pcap_open` writes a
-pcap-ng capture (datagrams inside synthetic IP + UDP headers, keys in a local block).
+pcap-ng capture (datagrams inside synthetic IP + UDP headers, keys in a local block);
+`weir_pcap_open_read` reads one back and `weir_pcap_replay` feeds one endpoint's incoming
+datagrams into a fresh connection at their recorded times, so the receive side of a
+session, decryption included, runs again.
 Linux is tested; the Windows and BSD paths compile against the same sources but are not.
 
 ## Path MTU
@@ -196,10 +203,9 @@ flight, so an input lane can detect a dead peer faster than the connection's
 
 ## Not here
 
-Decided against or left out, with the reasons in `docs/stance.md`: WebSocket and
-WebTransport transports (TCP is the one fallback), io_uring / RIO / GSO fast paths,
-session record and replay (the simulator reproduces, pcap-ng records), offset-addressed
-fragments (chunks stay `mtu`-sized) and a C# wrapper for `rt/` (C# has sockets of its
-own). Windows and MSVC builds, BSD sockets and
+Decided against or left out, with the reasons in `docs/stance.md`: a WebTransport
+transport (it needs TLS and QUIC, which the core never carries), Windows RIO (no machine
+to run it on here), replay of a session's sends (only its receives replay; the simulator
+reproduces the rest) and offset-addressed fragments (chunks stay `mtu`-sized). Windows and MSVC builds, BSD sockets and
 Unity players compile from the same sources but have not been run here; every constant
 is a placeholder until measured on WiFi and cellular links.
