@@ -395,7 +395,7 @@ probe_bytes を埋めるのは「落ちても困らない低優先データ」�
 - [ ] ハンドシェイクの再送間隔 250 ms とタイムアウト 10 s、クッキー寿命、再開トークン寿命 300 s の実機値
 - [ ] 輻輳制御の初期レート 512 kbps、下限 64 kbps、時定数 100 ms / 500 ms、閾値 5 ms、quantum 1 ms の実機値
 - [ ] keepalive の既定（無効）と学習の上限、PMTUD の再探索間隔 60 s、ブラックホール判定 6 連続の実機値
-- [ ] Windows / MSVC、BSD、Unity プレイヤーでの実行確認（ソースは同じ、ここでは未実行）
+- [x] Windows: mingw-w64 でクロスビルドし wine で test_wire / crypto / sync / conn / handshake / rt を実行（ECN の読み取りは Windows では未対応）。MSVC、BSD、Unity プレイヤーは未実行
 
 ### マイルストーン 1（完了）
 

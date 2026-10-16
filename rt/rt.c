@@ -6,8 +6,10 @@
 
 #ifdef _WIN32
 #include <bcrypt.h>
+#ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "bcrypt.lib")
+#endif
 #elif defined(__linux__)
 #include <sys/random.h>
 #endif
@@ -29,7 +31,7 @@ bool weir_rt_set_nonblocking(weir_sock fd)
 {
 #ifdef _WIN32
     u_long one = 1;
-    return ioctlsocket(fd, FIONBIO, &one) == 0;
+    return ioctlsocket(fd, (long)FIONBIO, &one) == 0;
 #else
     int flags = fcntl(fd, F_GETFL, 0);
     return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;

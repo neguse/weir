@@ -4,7 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <poll.h>
 #include <unistd.h>
 #endif
@@ -117,14 +119,18 @@ static void test_udp(void)
         if (r == 0) nap_ms(10);
     }
     CHECK_EQ(r, 2);
+#ifndef _WIN32 /* marks are not read back on Windows (no control data with recvfrom) */
     CHECK_EQ(ecn, WEIR_ECN_CE);
+#endif
     CHECK_EQ(weir_rt_send(b, "e0", 2, ba, blen, WEIR_ECN_ECT0), 0);
     for (i = 0, r = 0; i < 50 && r == 0; i++) {
         r = weir_rt_recv(b, buf, sizeof buf, from, &flen, &ecn);
         if (r == 0) nap_ms(10);
     }
     CHECK_EQ(r, 2);
+#ifndef _WIN32
     CHECK_EQ(ecn, WEIR_ECN_ECT0);
+#endif
     CHECK_EQ(flen, WEIR_RT_ADDR_V6);
     /* batches */
     {
@@ -144,7 +150,9 @@ static void test_udp(void)
             for (k = 0; k < n; k++) {
                 CHECK_EQ(lens[k], 100 + got);
                 CHECK_EQ(bufs[k][0], (uint8_t)got);
+#ifndef _WIN32
                 CHECK_EQ(ecns[k], WEIR_ECN_ECT0);
+#endif
                 got++;
             }
             if (n == 0) nap_ms(10);
