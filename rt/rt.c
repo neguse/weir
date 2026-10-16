@@ -3,6 +3,9 @@
 
 #include <stdio.h>
 #include <time.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
 
 #ifdef _WIN32
 #include <bcrypt.h>
@@ -13,6 +16,20 @@
 #elif defined(__linux__)
 #include <sys/random.h>
 #endif
+
+void *weir_rt_open_private(const char *path)
+{
+#ifdef _WIN32
+    return fopen(path, "wb");
+#else
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    FILE *f;
+    if (fd < 0) return NULL;
+    f = fdopen(fd, "wb");
+    if (!f) close(fd);
+    return f;
+#endif
+}
 
 int weir_rt_platform_init(void)
 {

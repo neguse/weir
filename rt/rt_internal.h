@@ -84,6 +84,8 @@ struct weir_rt {
 };
 
 uint8_t *weir_rt_scratch(weir_rt *t);
+/* A file for keys or captures: created readable by the owner only, never through a symlink. */
+void *weir_rt_open_private(const char *path);
 
 bool weir_rt_set_nonblocking(weir_sock fd);
 bool weir_rt_would_block(int err);

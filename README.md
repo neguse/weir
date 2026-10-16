@@ -31,6 +31,10 @@ iOS, tvOS, visionOS and WebGL players link `libweir_full.a` statically through
 `__Internal`. Trace hooks must be `[UnmanagedCallersOnly]` static methods, which IL2CPP
 supports as of that version.
 
+`tests/soak.sh` runs a server and a client over real sockets in a network namespace with
+netem profiles (WiFi, LTE, a congested link, heavy loss); it needs root and is not a
+test. The numbers it gave are in `docs/log/`.
+
 ## Build and test
 
 ```
@@ -103,7 +107,9 @@ bursts); acks, probes and CLOSE are never held.
 
 The rate is delay-based. A round is the packets sent until the one in flight at its start
 is acknowledged. At the end of a round the rate the round sent at is the estimate; the
-lowest rtt sample of the round above the path's minimum is queueing delay. Queueing delay
+lowest rtt sample of the round above the base (the lowest round minimum of the last eight
+rounds) is queueing delay, counted when it exceeds the larger of an eighth of the base,
+5 ms and twice the rtt variation. Queueing delay
 with a flat or rising trend, ECN CE marks, or losses backed by some delay cut the target
 to 7/8 of the estimate; otherwise the target is 5/4 of it, never below the current rate
 while the application was the limit. The safe rate follows the target with `rate_fall_us`

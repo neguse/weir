@@ -28,7 +28,9 @@
 #define WEIR_RATE_SAMPLES 8
 #define WEIR_TREND_SAMPLES 16
 #define WEIR_LOSS_SIGNAL_PERMILLE 100
+#define WEIR_LOSS_SIGNAL_MIN_PACKETS 16 /* a loss rate from fewer packets is noise (one loss in four is 250) */
 #define WEIR_MIN_RTT_WINDOW_US 10000000 /* the path's base rtt is forgotten after this long */
+#define WEIR_BASE_ROUNDS 8              /* the base rtt for queueing delay is the min over this many rounds */
 #define WEIR_REBIND_REPEATS 3           /* packets that carry REBIND after an address change */
 #define WEIR_PMTU_STEP 16               /* the search stops when the range is this narrow */
 #define WEIR_PMTU_RETRY_US 60000000     /* after a black hole, or to look for a larger path, probe again */
@@ -201,6 +203,8 @@ struct weir_conn {
     uint64_t round_bytes;
     uint64_t round_min_rtt; /* lowest sample this round: jitter cancels, a standing queue does not */
     uint64_t min_rtt_stamp; /* when min_rtt was last set */
+    uint64_t base_ring[WEIR_BASE_ROUNDS]; /* round minima: one lucky sample must not define the base for good */
+    uint32_t base_next;
     uint32_t round_sent;
     uint32_t round_lost;
     bool round_app_limited;
@@ -1074,13 +1078,33 @@ static void round_begin(weir_conn *c, uint64_t now)
     c->ce_round_base = c->ce_reported;
 }
 
+/* The base rtt for queueing delay: the lowest round minimum of the last few rounds. The
+ * lifetime minimum can be one lucky sample on a jittery link (seen on the netem soak:
+ * a 4 ms sample on a 40 ms path made every round look queued). */
+static uint64_t base_rtt(const weir_conn *c)
+{
+    uint64_t base = WEIR_NO_TIME;
+    uint32_t i;
+    for (i = 0; i < WEIR_BASE_ROUNDS; i++)
+        if (c->base_ring[i] && c->base_ring[i] < base) base = c->base_ring[i];
+    if (base == WEIR_NO_TIME) base = c->min_rtt == WEIR_NO_TIME ? c->srtt : c->min_rtt;
+    return base;
+}
+
 static void round_end(weir_conn *c, uint64_t now)
 {
     uint64_t dur = now > c->round_start ? now - c->round_start : 1;
-    uint64_t base = c->min_rtt == WEIR_NO_TIME ? c->srtt : c->min_rtt;
-    uint64_t low = c->round_min_rtt == WEIR_NO_TIME ? base : c->round_min_rtt;
-    uint64_t qd = low > base ? low - base : 0;
-    uint64_t thresh = umax(base / 8, WEIR_QUEUE_THRESHOLD_MIN_US);
+    uint64_t base, low, qd;
+    if (c->round_min_rtt != WEIR_NO_TIME) {
+        c->base_ring[c->base_next] = c->round_min_rtt;
+        c->base_next = (c->base_next + 1) % WEIR_BASE_ROUNDS;
+    }
+    base = base_rtt(c);
+    low = c->round_min_rtt == WEIR_NO_TIME ? base : c->round_min_rtt;
+    qd = low > base ? low - base : 0;
+    /* the threshold follows the jitter: on a link with 15 ms of it the lowest sample of
+     * a round still sits well above the lifetime minimum (seen on the netem soak) */
+    uint64_t thresh = umax(umax(base / 8, WEIR_QUEUE_THRESHOLD_MIN_US), 2 * c->rttvar);
     uint64_t ce = c->ce_reported - c->ce_round_base, target;
     bool overuse;
     if (now > c->min_rtt_stamp + WEIR_MIN_RTT_WINDOW_US && c->round_min_rtt != WEIR_NO_TIME) {
@@ -1093,7 +1117,8 @@ static void round_end(weir_conn *c, uint64_t now)
     c->ce_permille = c->round_sent ? (uint32_t)(ce * 1000 / c->round_sent) : 0;
     trend_fit(c);
     overuse = (qd > thresh && c->trend >= 0) || ce > 0 ||
-              (c->loss_permille > WEIR_LOSS_SIGNAL_PERMILLE && qd > thresh / 2);
+              (c->round_sent >= WEIR_LOSS_SIGNAL_MIN_PACKETS && c->loss_permille > WEIR_LOSS_SIGNAL_PERMILLE &&
+               qd > thresh / 2);
     if (overuse) {
         target = umin(c->rate_est, c->rate_safe) * WEIR_CUT_NUM / 8;
     } else if (c->round_app_limited) {
@@ -1152,6 +1177,9 @@ static void budget_refill(weir_conn *c, uint64_t now)
     uint64_t dt = now > c->budget_last ? now - c->budget_last : 0;
     int64_t cap_safe = (int64_t)(c->rate_safe * WEIR_BUDGET_CAP_US / 1000000);
     int64_t cap_probe = (int64_t)(c->rate_probe * WEIR_BUDGET_CAP_US / 1000000);
+    /* at low rates the window is less than a message: two datagrams can always gather,
+     * which is also the burst the pacer lets out (seen on the netem soak at 64 kbps) */
+    if (cap_safe < 2 * (int64_t)c->cfg.mtu) cap_safe = 2 * (int64_t)c->cfg.mtu;
     if (dt > WEIR_BUDGET_CAP_US) dt = WEIR_BUDGET_CAP_US;
     c->budget_last = now;
     c->budget_safe += (int64_t)(c->rate_safe * dt / 1000000);
@@ -1199,7 +1227,10 @@ void weir_signals_get(const weir_conn *c, weir_signals *out)
     memset(out, 0, sizeof *out);
     out->rtt_us = c->srtt;
     out->min_rtt_us = c->min_rtt == WEIR_NO_TIME ? 0 : c->min_rtt;
-    out->queue_delay_us = c->srtt > out->min_rtt_us ? c->srtt - out->min_rtt_us : 0;
+    {
+        uint64_t base = base_rtt(c), low = c->round_min_rtt == WEIR_NO_TIME ? base : c->round_min_rtt;
+        out->queue_delay_us = low > base ? low - base : 0;
+    }
     out->jitter_us = c->rttvar;
     out->one_way_us = c->srtt / 2;
     out->trend_us_per_s = c->trend;

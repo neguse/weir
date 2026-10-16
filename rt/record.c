@@ -41,7 +41,7 @@ weir_rec *weir_rec_open(const char *path, const weir_config *cfg, uint64_t now_u
     if (!path || !cfg) return NULL;
     r = (weir_rec *)calloc(1, sizeof *r);
     if (!r) return NULL;
-    r->f = fopen(path, "wb");
+    r->f = (FILE *)weir_rt_open_private(path); /* the configuration holds the keys */
     if (!r->f) {
         free(r);
         return NULL;
