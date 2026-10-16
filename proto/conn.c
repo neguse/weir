@@ -158,6 +158,8 @@ struct weir_conn {
     uint64_t reo_round_end;
     uint64_t reo_grow_end;
     bool timed_out;
+    bool peer_closed;
+    uint32_t close_pending; /* CLOSE datagrams still to send */
     uint64_t waiting_since; /* when inflight_ae last went from 0 to 1 */
     uint64_t last_recv_time;
 
@@ -347,6 +349,25 @@ void weir_conn_set_crypto(weir_conn *c, const weir_crypto *crypto)
 {
     if (!c || !crypto || !crypto->seal || !crypto->open) return;
     c->crypto = *crypto;
+}
+
+void weir_conn_set_remote_cid(weir_conn *c, const uint8_t *cid, uint8_t len)
+{
+    memcpy(c->cfg.remote_cid, cid, len);
+    c->cfg.remote_cid_len = len;
+}
+
+/* Over for good: timed out, closed by the peer, or closed here with the CLOSE datagrams sent. */
+static bool conn_over(const weir_conn *c) { return c->timed_out || c->peer_closed; }
+
+bool weir_conn_closed(const weir_conn *c) { return conn_over(c); }
+
+void weir_conn_close(weir_conn *c)
+{
+    if (!c || conn_over(c) || c->close_pending) return;
+    c->close_pending = 3;
+    c->loss_timer = c->pto_timer = WEIR_NO_TIME;
+    c->probes_pending = 0;
 }
 
 /* Nonce: the packet number, big-endian, in the low 8 bytes. Each direction has its own
@@ -826,7 +847,7 @@ static void forget_inflight(weir_conn *c, uint64_t now)
 
 static void run_timers(weir_conn *c, uint64_t now)
 {
-    if (c->timed_out) return;
+    if (conn_over(c) || c->close_pending) return;
     if (c->loss_timer != WEIR_NO_TIME && c->loss_timer <= now) detect_lost(c, now);
     if (c->pto_timer != WEIR_NO_TIME && c->pto_timer <= now) {
         c->pto_timer = WEIR_NO_TIME;
@@ -861,7 +882,7 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
     reliable = d->mode >= WEIR_RELIABLE_UNORDERED;
     if (reliable && (d->slot != 0 || d->deadline_us != 0)) return WEIR_E_INVALID;
     if (d->slot > c->cfg.max_slots) return WEIR_E_INVALID;
-    if (c->timed_out) return WEIR_E_CLOSED;
+    if (conn_over(c) || c->close_pending) return WEIR_E_CLOSED;
     if (len > UINT32_MAX) return WEIR_E_TOOBIG;
     if (!reliable && len32 > c->max_chunk) return WEIR_E_TOOBIG;
     nchunks = len32 == 0 ? 1 : (len32 + c->max_chunk - 1) / c->max_chunk;
@@ -1036,7 +1057,25 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
     uint32_t ref_count = 0, payload = 0, chunks_written = 0;
     if (!c || !out || cap < c->cfg.mtu) return 0;
     run_timers(c, now);
-    if (c->timed_out) return 0;
+    if (conn_over(c)) return 0;
+    if (c->close_pending) {
+        /* Only CLOSE goes out now; the third one ends the connection. */
+        pn = c->next_pn++;
+        pn_len = weir_pn_len(pn, c->has_acked, c->largest_acked);
+        out[0] = (uint8_t)(WEIR_FIRST_SHORT | (pn_len - 1));
+        memcpy(out + 1, c->cfg.remote_cid, c->cfg.remote_cid_len);
+        hdr = 1u + c->cfg.remote_cid_len;
+        weir_pn_write(out + hdr, pn, pn_len);
+        hdr += pn_len;
+        out[hdr] = WEIR_FR_CLOSE;
+        out[hdr + 1] = 0;
+        packet_nonce(nonce, pn);
+        c->crypto.seal(c->crypto.ctx, c->cfg.send_key, nonce, out, hdr, out + hdr, 2, out + hdr, out + hdr + 2);
+        if (--c->close_pending == 0) c->peer_closed = true; /* same end state as a peer close */
+        c->st.packets_sent++;
+        c->st.bytes_sent += hdr + 2 + WEIR_TAG;
+        return hdr + 2 + WEIR_TAG;
+    }
     have_data = any_data(c);
     ack_due = c->ack_pending && c->ack_timer <= now;
     if (c->probes_pending && !sent_make_room(c, now)) {
@@ -1136,8 +1175,8 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
 uint64_t weir_next_timeout(const weir_conn *c)
 {
     uint64_t t;
-    if (!c || c->timed_out) return WEIR_NO_TIME;
-    if (c->probes_pending) return 0;
+    if (!c || conn_over(c)) return WEIR_NO_TIME;
+    if (c->probes_pending || c->close_pending) return 0;
     if (any_data(c) && c->inflight_ae < c->sent_cap && !refs_full(c)) return 0;
     t = umin(c->ack_timer, umin(c->loss_timer, c->pto_timer));
     if (c->cfg.peer_timeout_us && c->inflight_ae > 0)
@@ -1319,10 +1358,10 @@ int weir_recv(weir_conn *c, const void *datagram, size_t len, uint64_t now)
     uint32_t pn_len, i;
     uint64_t pn;
     size_t hdr;
-    bool ack_eliciting = false, ack_seen = false;
+    bool ack_eliciting = false, ack_seen = false, closing = false;
     if (!c || !datagram) return WEIR_E_INVALID;
     c->st.bytes_received += len;
-    if (len < 1 || len > c->cfg.mtu) goto drop;
+    if (len < 1 || len > c->cfg.mtu || conn_over(c)) goto drop;
     first = in[0];
     if ((first & WEIR_FIRST_SHORT_MASK) != WEIR_FIRST_SHORT || (first & WEIR_FIRST_KEY_PHASE)) goto drop;
     pn_len = (first & WEIR_FIRST_PN_MASK) + 1;
@@ -1354,6 +1393,8 @@ int weir_recv(weir_conn *c, const void *datagram, size_t len, uint64_t now)
         } else if (type == WEIR_FR_ACK) {
             if (!ack_seen && process_ack(c, p, (size_t)flen, now) != 0) goto drop;
             ack_seen = true; /* one ACK frame per packet is used; more are skipped */
+        } else if (type == WEIR_FR_CLOSE) {
+            closing = true;
         } else if ((type & WEIR_FR_MSG_MASK) == WEIR_FR_MSG) {
             int r = handle_msg(c, type, p, (size_t)flen);
             if (r == -1) goto drop;
@@ -1383,6 +1424,13 @@ int weir_recv(weir_conn *c, const void *datagram, size_t len, uint64_t now)
     }
     c->last_recv_time = now;
     c->st.packets_received++;
+    if (closing) {
+        c->peer_closed = true;
+        c->close_pending = 0;
+        c->loss_timer = c->pto_timer = WEIR_NO_TIME;
+        c->probes_pending = 0;
+        ev_push(c, WEIR_EV_CLOSED, 0, 0, 0, 0, 0, WEIR_NONE);
+    }
     return WEIR_OK;
 refuse:
     /* Remembered so a duplicate does not deliver its unreliable messages twice. */

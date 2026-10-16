@@ -1,0 +1,475 @@
+/* Server side: stateless handshake (cookies carry everything the server needs between
+ * CHALLENGE and RESPONSE), a fixed pool of connections looked up by connection id, and
+ * source address updates for clients whose NAT rebound. */
+#include "weir_internal.h"
+
+#define ALIGN16(x) (((x) + (size_t)15) & ~(size_t)15)
+#define WEIR_REPLAYS 256
+#define WEIR_RATE_BUCKETS 64
+
+enum { SL_FREE = 0, SL_ACTIVE = 1, SL_DONE = 2 };
+
+typedef struct slot {
+    weir_conn *conn;
+    uint64_t client_id;
+    uint64_t last_rebind;
+    uint64_t accepted_at;
+    uint32_t gen;
+    uint32_t reason;
+    uint8_t state;
+    uint8_t addr_len;
+    uint8_t addr[WEIR_ADDR_MAX];
+    uint8_t user[WEIR_USER_DATA];
+    uint8_t s2c[32];
+    uint8_t resume[WEIR_TOKEN_SIZE];
+} slot;
+
+typedef struct replay {
+    uint64_t mac;
+    uint64_t expire_s;
+} replay;
+
+typedef struct bucket {
+    uint64_t key;
+    uint64_t window;
+    uint32_t count;
+} bucket;
+
+struct weir_server {
+    weir_server_config cfg;
+    uint8_t cookie_key[32];
+    uint8_t drbg_key[32];
+    uint64_t drbg_ctr;
+    uint64_t cookie_seq;
+    uint64_t challenge_seq;
+    uint64_t accept_seq;
+    slot *slots;
+    uint8_t *conn_base;
+    size_t conn_size;
+    uint32_t cursor;
+    uint32_t gen_counter;
+    replay replays[WEIR_REPLAYS];
+    uint32_t replay_next;
+    bucket rate[WEIR_RATE_BUCKETS];
+    weir_server_event *events;
+    uint32_t ev_cap;
+    uint64_t ev_head;
+    uint64_t ev_tail;
+};
+
+void weir_server_config_default(weir_server_config *cfg)
+{
+    memset(cfg, 0, sizeof *cfg);
+    weir_config_default(&cfg->conn);
+    cfg->max_clients = 64;
+    cfg->handshake_timeout_us = 10000000;
+    cfg->resume_lifetime_s = 300;
+    cfg->requests_per_second = 10;
+    cfg->rebind_interval_us = 1000000;
+}
+
+static void conn_template(const weir_server_config *cfg, weir_config *out)
+{
+    *out = cfg->conn;
+    out->local_cid_len = WEIR_CID_MAX; /* slot and generation */
+    out->remote_cid_len = 0;           /* a client has one connection */
+}
+
+size_t weir_server_size(const weir_server_config *cfg)
+{
+    weir_config cc;
+    size_t n, o;
+    if (!cfg || cfg->max_clients == 0 || cfg->max_clients > (1u << 20) || cfg->handshake_timeout_us == 0) return 0;
+    conn_template(cfg, &cc);
+    n = weir_conn_size(&cc);
+    if (n == 0 || cc.mtu < WEIR_HS_HEADER + WEIR_ACCEPT_BODY + 16) return 0;
+    o = ALIGN16(sizeof(struct weir_server));
+    o += ALIGN16(sizeof(slot) * cfg->max_clients);
+    o += ALIGN16(sizeof(weir_server_event) * cfg->max_clients * 4);
+    o += ALIGN16(n) * cfg->max_clients;
+    return o;
+}
+
+/* ChaCha20 keystream from the seed: deterministic, unpredictable without the seed. */
+static void server_random(weir_server *sv, uint8_t *out, size_t n)
+{
+    uint8_t nonce[12];
+    memset(out, 0, n);
+    weir_hs_nonce(nonce, 0xffffffffu, sv->drbg_ctr++);
+    weir_chacha20_xor(sv->drbg_key, nonce, 0, out, n, out);
+}
+
+weir_server *weir_server_init(void *mem, size_t mem_len, const weir_server_config *cfg, const uint8_t *seed,
+                              uint64_t now_us)
+{
+    weir_server *sv;
+    weir_config cc;
+    size_t need = weir_server_size(cfg), o;
+    (void)now_us;
+    if (!mem || need == 0 || mem_len < need || !seed) return NULL;
+    if (((uintptr_t)mem & 15u) != 0) return NULL;
+    memset(mem, 0, need);
+    sv = (weir_server *)mem;
+    sv->cfg = *cfg;
+    memcpy(sv->drbg_key, seed, 32);
+    server_random(sv, sv->cookie_key, 32);
+    o = ALIGN16(sizeof(struct weir_server));
+    sv->slots = (slot *)((uint8_t *)mem + o);
+    o += ALIGN16(sizeof(slot) * cfg->max_clients);
+    sv->events = (weir_server_event *)((uint8_t *)mem + o);
+    sv->ev_cap = cfg->max_clients * 4;
+    o += ALIGN16(sizeof(weir_server_event) * sv->ev_cap);
+    sv->conn_base = (uint8_t *)mem + o;
+    conn_template(cfg, &cc);
+    sv->conn_size = ALIGN16(weir_conn_size(&cc));
+    return sv;
+}
+
+static void push_event(weir_server *sv, uint32_t type, uint32_t client, uint64_t client_id, uint32_t reason)
+{
+    weir_server_event *e;
+    if (sv->ev_head - sv->ev_tail >= sv->ev_cap) sv->ev_tail++; /* the application stopped polling */
+    e = &sv->events[sv->ev_head % sv->ev_cap];
+    e->type = type;
+    e->client = client;
+    e->client_id = client_id;
+    e->reason = reason;
+    e->reserved = 0;
+    sv->ev_head++;
+}
+
+static uint64_t addr_hash(const uint8_t *addr, size_t len)
+{
+    uint64_t h = 1469598103934665603ull;
+    size_t i;
+    for (i = 0; i < len; i++) h = (h ^ addr[i]) * 1099511628211ull;
+    return h ^ len;
+}
+
+static bool rate_allow(weir_server *sv, const uint8_t *addr, size_t addr_len, uint64_t now)
+{
+    uint64_t key = addr_hash(addr, addr_len) | 1u;
+    bucket *b = &sv->rate[key % WEIR_RATE_BUCKETS];
+    uint64_t window = now / 1000000;
+    if (b->key != key || b->window != window) {
+        b->key = key;
+        b->window = window;
+        b->count = 0;
+    }
+    return ++b->count <= sv->cfg.requests_per_second;
+}
+
+static bool replay_seen(const weir_server *sv, uint64_t mac, uint64_t wall_s)
+{
+    uint32_t i;
+    for (i = 0; i < WEIR_REPLAYS; i++)
+        if (sv->replays[i].mac == mac && sv->replays[i].expire_s >= wall_s) return true;
+    return false;
+}
+
+static void replay_insert(weir_server *sv, uint64_t mac, uint64_t expire_s)
+{
+    sv->replays[sv->replay_next].mac = mac;
+    sv->replays[sv->replay_next].expire_s = expire_s;
+    sv->replay_next = (sv->replay_next + 1) % WEIR_REPLAYS;
+}
+
+static uint32_t find_client(const weir_server *sv, uint64_t client_id)
+{
+    uint32_t i;
+    for (i = 0; i < sv->cfg.max_clients; i++)
+        if (sv->slots[i].state == SL_ACTIVE && sv->slots[i].client_id == client_id) return i;
+    return WEIR_NONE;
+}
+
+static void slot_cid(const slot *sl, uint32_t index, uint8_t *cid)
+{
+    weir_st32(cid, index);
+    weir_st32(cid + 4, sl->gen);
+}
+
+/* ACCEPT: status, server version, cid, resume token; sealed with the client's receive key. */
+static size_t write_accept(weir_server *sv, uint8_t *out, size_t cap, const uint8_t *s2c, uint32_t status,
+                           uint32_t client)
+{
+    uint8_t body[WEIR_ACCEPT_BODY], nonce[12];
+    size_t n = WEIR_HS_HEADER + sizeof body + 16;
+    if (cap < n) return 0;
+    memset(body, 0, sizeof body);
+    body[0] = (uint8_t)status;
+    weir_st32(body + 1, sv->cfg.version);
+    if (status == 0) {
+        slot *sl = &sv->slots[client];
+        body[5] = WEIR_CID_MAX;
+        slot_cid(sl, client, body + 6);
+        body[14] = (uint8_t)WEIR_TOKEN_SIZE;
+        body[15] = (uint8_t)(WEIR_TOKEN_SIZE >> 8);
+        memcpy(body + 16, sl->resume, WEIR_TOKEN_SIZE);
+    }
+    out[0] = WEIR_HS_ACCEPT;
+    weir_st32(out + 1, sv->cfg.version);
+    weir_st64(out + 5, sv->accept_seq);
+    weir_hs_nonce(nonce, WEIR_NONCE_ACCEPT, sv->accept_seq++);
+    weir_crypto_default()->seal(NULL, s2c, nonce, out, WEIR_HS_HEADER, body, sizeof body, out + WEIR_HS_HEADER,
+                                out + WEIR_HS_HEADER + sizeof body);
+    return n;
+}
+
+static void finish_slot(weir_server *sv, uint32_t i, uint32_t reason)
+{
+    slot *sl = &sv->slots[i];
+    if (sl->state != SL_ACTIVE) return;
+    sl->state = SL_DONE;
+    push_event(sv, WEIR_SV_DISCONNECTED, i, sl->client_id, reason);
+}
+
+/* A verified client: give it a connection, a resume token and an ACCEPT. */
+static size_t accept_client(weir_server *sv, uint64_t client_id, const uint8_t *c2s, const uint8_t *s2c,
+                            const uint8_t *user, const uint8_t *addr, size_t addr_len, uint64_t token_mac,
+                            uint64_t token_expire_s, uint64_t now, uint64_t wall_s, uint8_t *reply, size_t cap)
+{
+    uint32_t i = find_client(sv, client_id), free_slot = WEIR_NONE;
+    weir_config cc;
+    slot *sl;
+    uint8_t random[88];
+    if (i != WEIR_NONE) {
+        sl = &sv->slots[i];
+        if (sl->addr_len == addr_len && memcmp(sl->addr, addr, addr_len) == 0 &&
+            now < sl->accepted_at + sv->cfg.handshake_timeout_us)
+            return write_accept(sv, reply, cap, sl->s2c, 0, i); /* our ACCEPT was lost */
+        sl->reason = WEIR_DC_REPLACED;
+        weir_conn_close(sl->conn);
+        finish_slot(sv, i, WEIR_DC_REPLACED);
+    }
+    for (i = 0; i < sv->cfg.max_clients; i++)
+        if (sv->slots[i].state == SL_FREE) {
+            free_slot = i;
+            break;
+        }
+    if (free_slot == WEIR_NONE || sv->ev_head - sv->ev_tail + 2 > sv->ev_cap)
+        return write_accept(sv, reply, cap, s2c, WEIR_DENY_FULL, 0);
+    replay_insert(sv, token_mac, token_expire_s);
+    sl = &sv->slots[free_slot];
+    memset(sl, 0, sizeof *sl);
+    sl->state = SL_ACTIVE;
+    sl->gen = ++sv->gen_counter;
+    sl->client_id = client_id;
+    sl->accepted_at = now;
+    sl->last_rebind = now;
+    sl->addr_len = (uint8_t)addr_len;
+    memcpy(sl->addr, addr, addr_len);
+    memcpy(sl->user, user, WEIR_USER_DATA);
+    memcpy(sl->s2c, s2c, 32);
+    conn_template(&sv->cfg, &cc);
+    slot_cid(sl, free_slot, cc.local_cid);
+    memcpy(cc.send_key, s2c, 32);
+    memcpy(cc.recv_key, c2s, 32);
+    sl->conn = weir_conn_init(sv->conn_base + sv->conn_size * free_slot, sv->conn_size, &cc, now);
+    server_random(sv, random, sizeof random);
+    weir_token_build(sl->resume, sv->cfg.server_key, sv->cfg.version, 1, wall_s + sv->cfg.resume_lifetime_s, client_id,
+                     user, random);
+    memset(random, 0, sizeof random);
+    push_event(sv, WEIR_SV_CONNECTED, free_slot, client_id, 0);
+    return write_accept(sv, reply, cap, s2c, 0, free_slot);
+}
+
+static size_t handle_request(weir_server *sv, const uint8_t *d, size_t len, const uint8_t *addr, size_t addr_len,
+                             uint64_t now, uint64_t wall_s, uint8_t *reply, size_t cap)
+{
+    const uint8_t *core = d + 5;
+    uint8_t plain[WEIR_TOKEN_PRIVATE], cookie[WEIR_COOKIE_PLAIN], nonce[12];
+    uint64_t expire_s, mac, client_id;
+    uint32_t version = weir_ld32(d + 1);
+    size_t n;
+    if (len != WEIR_REQUEST_SIZE || !rate_allow(sv, addr, addr_len, now)) return 0;
+    if (weir_token_open(core, sv->cfg.server_key, plain) != 0) return 0;
+    expire_s = weir_ld64(core + 1);
+    mac = weir_ld64(core + WEIR_TOKEN_CORE - 8);
+    client_id = weir_ld64(plain + 4);
+    if (version != sv->cfg.version || weir_ld32(plain) != sv->cfg.version)
+        return write_accept(sv, reply, cap, plain + 44, WEIR_DENY_VERSION, 0);
+    if (wall_s > expire_s || replay_seen(sv, mac, wall_s))
+        return write_accept(sv, reply, cap, plain + 44, WEIR_DENY_TOKEN, 0);
+    if (core[0] == 1) /* resume token: issued here, short-lived, single use: no challenge */
+        return accept_client(sv, client_id, plain + 12, plain + 44, plain + 76, addr, addr_len, mac, expire_s, now,
+                             wall_s, reply, cap);
+    /* CHALLENGE: a cookie holding the token's content, bound to the source address */
+    if (cap < WEIR_HS_HEADER + WEIR_COOKIE_SIZE + 16) return 0;
+    weir_st64(cookie, client_id);
+    memcpy(cookie + 8, plain + 12, 64);
+    memcpy(cookie + 72, plain + 76, WEIR_USER_DATA);
+    cookie[136] = (uint8_t)addr_len;
+    memset(cookie + 137, 0, WEIR_ADDR_MAX);
+    memcpy(cookie + 137, addr, addr_len);
+    weir_st64(cookie + 169, now);
+    weir_st64(cookie + 177, mac);
+    weir_st64(cookie + 185, expire_s);
+    reply[0] = WEIR_HS_CHALLENGE;
+    weir_st32(reply + 1, sv->cfg.version);
+    weir_st64(reply + 5, sv->challenge_seq);
+    n = WEIR_HS_HEADER;
+    weir_st64(reply + n, sv->cookie_seq);
+    weir_hs_nonce(nonce, WEIR_NONCE_COOKIE, sv->cookie_seq++);
+    weir_crypto_default()->seal(NULL, sv->cookie_key, nonce, NULL, 0, cookie, WEIR_COOKIE_PLAIN, reply + n + 8,
+                                reply + n + 8 + WEIR_COOKIE_PLAIN);
+    weir_hs_nonce(nonce, WEIR_NONCE_CHALLENGE, sv->challenge_seq++);
+    weir_crypto_default()->seal(NULL, plain + 44, nonce, reply, WEIR_HS_HEADER, reply + n, WEIR_COOKIE_SIZE, reply + n,
+                                reply + n + WEIR_COOKIE_SIZE);
+    memset(plain, 0, sizeof plain);
+    memset(cookie, 0, sizeof cookie);
+    return WEIR_HS_HEADER + WEIR_COOKIE_SIZE + 16;
+}
+
+static size_t handle_response(weir_server *sv, const uint8_t *d, size_t len, const uint8_t *addr, size_t addr_len,
+                              uint64_t now, uint64_t wall_s, uint8_t *reply, size_t cap)
+{
+    const uint8_t *cookie = d + WEIR_HS_HEADER;
+    uint8_t plain[WEIR_COOKIE_PLAIN], nonce[12];
+    size_t sealed_at = WEIR_HS_HEADER + WEIR_COOKIE_SIZE;
+    uint64_t issued;
+    if (len != WEIR_RESPONSE_SIZE || weir_ld32(d + 1) != sv->cfg.version) return 0;
+    weir_hs_nonce(nonce, WEIR_NONCE_COOKIE, weir_ld64(cookie));
+    if (weir_crypto_default()->open(NULL, sv->cookie_key, nonce, NULL, 0, cookie + 8, WEIR_COOKIE_PLAIN,
+                                    cookie + 8 + WEIR_COOKIE_PLAIN, plain) != 0)
+        return 0;
+    if (plain[136] != addr_len || memcmp(plain + 137, addr, addr_len) != 0) return 0;
+    issued = weir_ld64(plain + 169);
+    if (now < issued || now - issued > sv->cfg.handshake_timeout_us) return 0;
+    weir_hs_nonce(nonce, WEIR_NONCE_RESPONSE, weir_ld64(d + 5));
+    if (weir_crypto_default()->open(NULL, plain + 8, nonce, d, sealed_at, d + sealed_at, 0, d + sealed_at, reply) != 0)
+        return 0;
+    return accept_client(sv, weir_ld64(plain), plain + 8, plain + 40, plain + 72, addr, addr_len, weir_ld64(plain + 177),
+                         weir_ld64(plain + 185), now, wall_s, reply, cap);
+}
+
+int weir_server_recv(weir_server *sv, const void *datagram, size_t len, const uint8_t *addr, size_t addr_len,
+                     uint64_t now_us, uint64_t wall_s, uint8_t *reply, size_t reply_cap, size_t *reply_len)
+{
+    const uint8_t *d = (const uint8_t *)datagram;
+    uint32_t index;
+    slot *sl;
+    int r;
+    if (!sv || !datagram || !addr || addr_len == 0 || addr_len > WEIR_ADDR_MAX || !reply || !reply_len ||
+        reply_cap < sv->cfg.conn.mtu)
+        return WEIR_E_INVALID;
+    *reply_len = 0;
+    if (len == 0) return WEIR_E_DROPPED;
+    if ((d[0] & WEIR_FIRST_LONG_MASK) == WEIR_FIRST_LONG) {
+        if (len < WEIR_HS_HEADER) return WEIR_E_DROPPED;
+        if (d[0] == WEIR_HS_REQUEST)
+            *reply_len = handle_request(sv, d, len, addr, addr_len, now_us, wall_s, reply, reply_cap);
+        else if (d[0] == WEIR_HS_RESPONSE)
+            *reply_len = handle_response(sv, d, len, addr, addr_len, now_us, wall_s, reply, reply_cap);
+        return WEIR_OK;
+    }
+    if ((d[0] & WEIR_FIRST_SHORT_MASK) != WEIR_FIRST_SHORT || len < 1 + WEIR_CID_MAX) return WEIR_E_DROPPED;
+    index = weir_ld32(d + 1);
+    if (index >= sv->cfg.max_clients) return WEIR_E_DROPPED;
+    sl = &sv->slots[index];
+    if (sl->state != SL_ACTIVE || sl->gen != weir_ld32(d + 5)) return WEIR_E_DROPPED;
+    r = weir_recv(sl->conn, datagram, len, now_us);
+    if (r == WEIR_E_DROPPED) return r;
+    if ((sl->addr_len != addr_len || memcmp(sl->addr, addr, addr_len) != 0) &&
+        now_us >= sl->last_rebind + sv->cfg.rebind_interval_us) {
+        sl->addr_len = (uint8_t)addr_len; /* the NAT rebound: authenticated packets move the client */
+        memcpy(sl->addr, addr, addr_len);
+        sl->last_rebind = now_us;
+    }
+    if (weir_conn_closed(sl->conn)) finish_slot(sv, index, WEIR_DC_CLOSED);
+    return r;
+}
+
+size_t weir_server_emit(weir_server *sv, void *out, size_t cap, uint8_t *addr, size_t *addr_len, uint32_t *client,
+                        uint64_t now_us)
+{
+    uint32_t k;
+    if (!sv || !out || !addr || !addr_len) return 0;
+    for (k = 0; k < sv->cfg.max_clients; k++) {
+        uint32_t i = (sv->cursor + k) % sv->cfg.max_clients;
+        slot *sl = &sv->slots[i];
+        size_t n;
+        if (sl->state != SL_ACTIVE) continue;
+        n = weir_emit(sl->conn, out, cap, now_us);
+        if (weir_conn_closed(sl->conn)) finish_slot(sv, i, sl->reason ? sl->reason : WEIR_DC_TIMEOUT);
+        if (n == 0) continue;
+        sv->cursor = i + 1;
+        memcpy(addr, sl->addr, sl->addr_len);
+        *addr_len = sl->addr_len;
+        if (client) *client = i;
+        return n;
+    }
+    return 0;
+}
+
+uint64_t weir_server_next_timeout(const weir_server *sv)
+{
+    uint64_t t = WEIR_NO_TIME;
+    uint32_t i;
+    if (!sv) return t;
+    for (i = 0; i < sv->cfg.max_clients; i++) {
+        const slot *sl = &sv->slots[i];
+        if (sl->state != SL_ACTIVE) continue;
+        {
+            uint64_t u = weir_next_timeout(sl->conn);
+            if (u < t) t = u;
+        }
+    }
+    return t;
+}
+
+size_t weir_server_poll(weir_server *sv, weir_server_event *out, size_t cap)
+{
+    size_t n = 0;
+    if (!sv || !out) return 0;
+    while (n < cap && sv->ev_tail < sv->ev_head) out[n++] = sv->events[sv->ev_tail++ % sv->ev_cap];
+    return n;
+}
+
+static slot *slot_in_use(const weir_server *sv, uint32_t client)
+{
+    if (!sv || client >= sv->cfg.max_clients || sv->slots[client].state == SL_FREE) return NULL;
+    return &sv->slots[client];
+}
+
+weir_conn *weir_server_conn(weir_server *sv, uint32_t client)
+{
+    slot *sl = slot_in_use(sv, client);
+    return sl ? sl->conn : NULL;
+}
+
+const uint8_t *weir_server_user_data(const weir_server *sv, uint32_t client)
+{
+    slot *sl = slot_in_use(sv, client);
+    return sl ? sl->user : NULL;
+}
+
+uint64_t weir_server_client_id(const weir_server *sv, uint32_t client)
+{
+    slot *sl = slot_in_use(sv, client);
+    return sl ? sl->client_id : 0;
+}
+
+const uint8_t *weir_server_client_addr(const weir_server *sv, uint32_t client, size_t *addr_len)
+{
+    slot *sl = slot_in_use(sv, client);
+    if (!sl) return NULL;
+    if (addr_len) *addr_len = sl->addr_len;
+    return sl->addr;
+}
+
+void weir_server_disconnect(weir_server *sv, uint32_t client)
+{
+    slot *sl = slot_in_use(sv, client);
+    if (!sl || sl->state != SL_ACTIVE) return;
+    sl->reason = WEIR_DC_LOCAL;
+    weir_conn_close(sl->conn); /* the CLOSE datagrams go out through weir_server_emit */
+}
+
+void weir_server_release(weir_server *sv, uint32_t client)
+{
+    slot *sl = slot_in_use(sv, client);
+    if (!sl || sl->state != SL_DONE) return;
+    sl->state = SL_FREE;
+}
+
+uint32_t weir_server_max_clients(const weir_server *sv) { return sv ? sv->cfg.max_clients : 0; }

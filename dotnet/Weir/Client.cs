@@ -1,0 +1,159 @@
+using System.Runtime.InteropServices;
+
+namespace Weir;
+
+/// <summary>Connect tokens, written by the backend that shares the server key with the server.</summary>
+public static unsafe class Token
+{
+    public const int Size = Native.TokenSize;
+
+    /// <summary>random is 88 bytes the issuer drew: two keys and a nonce.</summary>
+    public static byte[] Write(ReadOnlySpan<byte> serverKey, uint version, ulong expireS, ulong clientId,
+                               ReadOnlySpan<byte> userData, ReadOnlySpan<byte> random)
+    {
+        if (serverKey.Length != 32 || userData.Length != Native.UserData || random.Length != 88)
+            throw new ArgumentOutOfRangeException(nameof(random));
+        var token = new byte[Size];
+        fixed (byte* t = token, k = serverKey, u = userData, r = random)
+        {
+            if (Native.weir_token_write(t, (nuint)token.Length, k, version, expireS, clientId, u, r) == 0)
+                throw new InvalidOperationException("weir_token_write failed");
+        }
+        return token;
+    }
+}
+
+/// <summary>
+/// A client: runs the handshake with its token, then drives the connection. Not thread-safe.
+/// </summary>
+public sealed unsafe class Client : IDisposable
+{
+    private void* _mem;
+    private void* _client;
+    private readonly Connection _connection;
+
+    public static WeirClientConfig DefaultConfig()
+    {
+        WeirClientConfig cfg;
+        Native.weir_client_config_default(&cfg);
+        return cfg;
+    }
+
+    public Client(in WeirClientConfig config, ReadOnlySpan<byte> token, ulong nowUs)
+    {
+        WeirClientConfig cfg = config;
+        nuint size = Native.weir_client_size(&cfg);
+        if (size == 0) throw new ArgumentException("invalid configuration", nameof(config));
+        _mem = NativeMemory.AlignedAlloc(size, 16);
+        fixed (byte* t = token)
+        {
+            _client = Native.weir_client_init(_mem, size, &cfg, t, (nuint)token.Length, nowUs);
+        }
+        if (_client == null)
+        {
+            NativeMemory.AlignedFree(_mem);
+            throw new ArgumentException("weir_client_init failed", nameof(token));
+        }
+        _connection = new Connection(Native.weir_client_conn(_client));
+    }
+
+    /// <summary>The connection; accepts Send from the start, delivers once connected.</summary>
+    public Connection Connection
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _connection;
+        }
+    }
+
+    public Result Receive(ReadOnlySpan<byte> datagram, ulong nowUs)
+    {
+        ThrowIfDisposed();
+        fixed (byte* p = datagram)
+        {
+            return (Result)Native.weir_client_recv(_client, p, (nuint)datagram.Length, nowUs);
+        }
+    }
+
+    public int Emit(Span<byte> buffer, ulong nowUs)
+    {
+        ThrowIfDisposed();
+        fixed (byte* p = buffer)
+        {
+            return (int)Native.weir_client_emit(_client, p, (nuint)buffer.Length, nowUs);
+        }
+    }
+
+    public ulong NextTimeoutUs
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return Native.weir_client_next_timeout(_client);
+        }
+    }
+
+    public ClientState State
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return (ClientState)Native.weir_client_state(_client);
+        }
+    }
+
+    public DenyReason DenyReason
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return (DenyReason)Native.weir_client_deny_reason(_client);
+        }
+    }
+
+    public uint ServerVersion
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return Native.weir_client_server_version(_client);
+        }
+    }
+
+    /// <summary>The resume token the server issued, or empty until connected.</summary>
+    public byte[] ResumeToken
+    {
+        get
+        {
+            ThrowIfDisposed();
+            var buf = new byte[Token.Size];
+            nuint n;
+            fixed (byte* p = buf) n = Native.weir_client_resume_token(_client, p, (nuint)buf.Length);
+            return n == 0 ? Array.Empty<byte>() : buf;
+        }
+    }
+
+    public void Close()
+    {
+        ThrowIfDisposed();
+        Native.weir_client_close(_client);
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (_client == null) throw new ObjectDisposedException(nameof(Client));
+    }
+
+    public void Dispose()
+    {
+        if (_client == null) return;
+        _connection.Dispose();
+        NativeMemory.AlignedFree(_mem);
+        _mem = null;
+        _client = null;
+        GC.SuppressFinalize(this);
+    }
+
+    ~Client() => Dispose();
+}

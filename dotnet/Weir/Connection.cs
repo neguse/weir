@@ -54,6 +54,23 @@ public sealed unsafe class Connection : IDisposable
         _recvBase = Native.weir_recv_base(_conn);
     }
 
+    /// <summary>A view of a connection owned by a Client or Server; its memory stays theirs.</summary>
+    internal Connection(void* conn)
+    {
+        _mem = null;
+        _conn = conn;
+        _eventCapacity = checked((int)Native.weir_event_capacity(_conn));
+        _events = (WeirEvent*)NativeMemory.Alloc((nuint)_eventCapacity * (nuint)sizeof(WeirEvent));
+        _recvBase = Native.weir_recv_base(_conn);
+    }
+
+    /// <summary>Tells the peer the connection is over; after three CLOSE datagrams it sends nothing.</summary>
+    public void Close()
+    {
+        ThrowIfDisposed();
+        Native.weir_conn_close(_conn);
+    }
+
     public Result Send(in WeirMsg msg, ReadOnlySpan<byte> data)
     {
         ThrowIfDisposed();
@@ -139,7 +156,7 @@ public sealed unsafe class Connection : IDisposable
     {
         if (_conn == null) return;
         NativeMemory.Free(_events);
-        NativeMemory.AlignedFree(_mem);
+        if (_mem != null) NativeMemory.AlignedFree(_mem);
         _events = null;
         _mem = null;
         _conn = null;

@@ -25,6 +25,9 @@ extern "C" {
 #define WEIR_CID_MAX 8
 #define WEIR_MAX_FRAGMENTS 128
 #define WEIR_LANES_MAX 16
+#define WEIR_ADDR_MAX 32  /* opaque transport address: bytes the runtime understands */
+#define WEIR_USER_DATA 64 /* bytes the token issuer hands to the server with each client */
+#define WEIR_TOKEN_SIZE 265
 
 enum weir_mode {
     WEIR_UNRELIABLE = 0,
@@ -50,8 +53,10 @@ enum weir_event_type {
                             A late ack can still prove it arrived (weir_stats.packets_lost_spurious) */
     WEIR_EV_TIMEOUT = 4, /* nothing from the peer for peer_timeout_us while data was outstanding;
                             reported once, after which weir_emit sends nothing */
-    WEIR_EV_EXPIRED = 5  /* an unreliable message was never sent: its deadline passed or a newer
+    WEIR_EV_EXPIRED = 5, /* an unreliable message was never sent: its deadline passed or a newer
                             message took its slot */
+    WEIR_EV_CLOSED = 6   /* the peer closed the connection; reported once, after which weir_emit
+                            sends nothing */
 };
 
 /* All structs are blittable: fixed-width fields, no pointers. */
@@ -158,6 +163,11 @@ WEIR_API weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config 
 /* Replaces the AEAD implementation; the default is weir_crypto_default(). */
 WEIR_API void weir_conn_set_crypto(weir_conn *c, const weir_crypto *crypto);
 
+/* Tells the peer the connection is over: the next three datagrams carry CLOSE, then the
+ * connection sends nothing and weir_send returns WEIR_E_CLOSED. Unacknowledged messages
+ * are not reported. */
+WEIR_API void weir_conn_close(weir_conn *c);
+
 /* Queue a message; data is copied. */
 WEIR_API int weir_send(weir_conn *c, const weir_msg *m, const void *data, size_t len);
 
@@ -184,6 +194,117 @@ WEIR_API size_t weir_event_capacity(const weir_conn *c);
 WEIR_API const uint8_t *weir_recv_base(const weir_conn *c);
 
 WEIR_API void weir_stats_get(const weir_conn *c, weir_stats *out);
+
+/* ---- connect tokens ----
+ * The token issuer (a backend the server trusts) and the server share server_key. A token
+ * carries fresh keys for one connection; the private part only the server can read. The
+ * client hands the whole token to weir_client_init. random is 88 bytes: two keys and a
+ * nonce, drawn by the issuer. Returns WEIR_TOKEN_SIZE, or 0 if out is too small. */
+WEIR_API size_t weir_token_write(uint8_t *out, size_t cap, const uint8_t *server_key, uint32_t version,
+                                 uint64_t expire_s, uint64_t client_id, const uint8_t *user_data,
+                                 const uint8_t *random);
+
+/* ---- client ----
+ * Runs the handshake, then drives its connection. Before WEIR_CLIENT_CONNECTED the
+ * connection accepts weir_send and queues; nothing goes out until the server accepted. */
+enum weir_client_state {
+    WEIR_CLIENT_CONNECTING = 0,
+    WEIR_CLIENT_CONNECTED = 1,
+    WEIR_CLIENT_DENIED = 2,  /* see weir_client_deny_reason */
+    WEIR_CLIENT_FAILED = 3,  /* no answer within handshake_timeout_us */
+    WEIR_CLIENT_CLOSED = 4   /* the connection timed out or was closed by either side */
+};
+
+enum weir_deny_reason {
+    WEIR_DENY_VERSION = 1, /* weir_client_server_version tells what the server runs */
+    WEIR_DENY_FULL = 2,
+    WEIR_DENY_TOKEN = 3    /* expired or already used */
+};
+
+typedef struct weir_client_config {
+    weir_config conn; /* cids and keys are taken from the token */
+    uint32_t version;
+    uint32_t handshake_timeout_us;
+    uint32_t retry_interval_us;
+} weir_client_config;
+
+typedef struct weir_client weir_client;
+
+WEIR_API void weir_client_config_default(weir_client_config *cfg);
+WEIR_API size_t weir_client_size(const weir_client_config *cfg);
+WEIR_API weir_client *weir_client_init(void *mem, size_t mem_len, const weir_client_config *cfg, const uint8_t *token,
+                                       size_t token_len, uint64_t now_us);
+WEIR_API int weir_client_recv(weir_client *cl, const void *datagram, size_t len, uint64_t now_us);
+WEIR_API size_t weir_client_emit(weir_client *cl, void *out, size_t cap, uint64_t now_us);
+WEIR_API uint64_t weir_client_next_timeout(const weir_client *cl);
+WEIR_API uint32_t weir_client_state(const weir_client *cl);
+WEIR_API uint32_t weir_client_deny_reason(const weir_client *cl);
+WEIR_API uint32_t weir_client_server_version(const weir_client *cl);
+WEIR_API weir_conn *weir_client_conn(weir_client *cl);
+/* The resume token the server issued: a connect token good for reconnecting in one round
+ * trip without the issuer. 0 bytes until connected. */
+WEIR_API size_t weir_client_resume_token(const weir_client *cl, uint8_t *out, size_t cap);
+WEIR_API void weir_client_close(weir_client *cl);
+
+/* ---- server ----
+ * One socket, many connections, fixed memory. Handshake replies come back from
+ * weir_server_recv; data goes out through weir_server_emit. Addresses are opaque bytes
+ * the runtime understands (up to WEIR_ADDR_MAX). wall_s is Unix time, for token expiry. */
+enum weir_server_event_type {
+    WEIR_SV_CONNECTED = 1,   /* client, client_id; user data via weir_server_user_data */
+    WEIR_SV_DISCONNECTED = 2 /* reason below; the slot stays until weir_server_release */
+};
+
+enum weir_disconnect_reason {
+    WEIR_DC_TIMEOUT = 1,
+    WEIR_DC_CLOSED = 2,  /* the client sent CLOSE */
+    WEIR_DC_LOCAL = 3,   /* weir_server_disconnect */
+    WEIR_DC_REPLACED = 4 /* the same client_id connected again */
+};
+
+typedef struct weir_server_event {
+    uint32_t type;
+    uint32_t client;
+    uint64_t client_id;
+    uint32_t reason;
+    uint32_t reserved;
+} weir_server_event;
+
+typedef struct weir_server_config {
+    weir_config conn; /* template for every connection; cids and keys are assigned */
+    uint32_t version;
+    uint32_t max_clients;
+    uint8_t server_key[32];        /* shared with the token issuer */
+    uint32_t handshake_timeout_us; /* how long a challenge cookie stays valid */
+    uint32_t resume_lifetime_s;    /* validity of the resume token issued on connect */
+    uint32_t requests_per_second;  /* connection requests answered per source address */
+    uint32_t rebind_interval_us;   /* least time between source address updates of a client */
+} weir_server_config;
+
+typedef struct weir_server weir_server;
+
+WEIR_API void weir_server_config_default(weir_server_config *cfg);
+WEIR_API size_t weir_server_size(const weir_server_config *cfg);
+/* seed: 32 random bytes for cookie keys and resume tokens. */
+WEIR_API weir_server *weir_server_init(void *mem, size_t mem_len, const weir_server_config *cfg, const uint8_t *seed,
+                                       uint64_t now_us);
+/* Feeds one datagram from addr. When *reply_len comes back nonzero, reply (at least
+ * conn.mtu bytes) holds a handshake answer to send to addr. */
+WEIR_API int weir_server_recv(weir_server *sv, const void *datagram, size_t len, const uint8_t *addr, size_t addr_len,
+                              uint64_t now_us, uint64_t wall_s, uint8_t *reply, size_t reply_cap, size_t *reply_len);
+/* Next datagram from any connection, with its destination. 0 if nothing is due. */
+WEIR_API size_t weir_server_emit(weir_server *sv, void *out, size_t cap, uint8_t *addr, size_t *addr_len,
+                                 uint32_t *client, uint64_t now_us);
+WEIR_API uint64_t weir_server_next_timeout(const weir_server *sv);
+WEIR_API size_t weir_server_poll(weir_server *sv, weir_server_event *out, size_t cap);
+WEIR_API weir_conn *weir_server_conn(weir_server *sv, uint32_t client);
+WEIR_API const uint8_t *weir_server_user_data(const weir_server *sv, uint32_t client);
+WEIR_API uint64_t weir_server_client_id(const weir_server *sv, uint32_t client);
+WEIR_API const uint8_t *weir_server_client_addr(const weir_server *sv, uint32_t client, size_t *addr_len);
+WEIR_API void weir_server_disconnect(weir_server *sv, uint32_t client);
+/* Frees a slot reported WEIR_SV_DISCONNECTED once its connection has been polled dry. */
+WEIR_API void weir_server_release(weir_server *sv, uint32_t client);
+WEIR_API uint32_t weir_server_max_clients(const weir_server *sv);
 
 #ifdef __cplusplus
 }

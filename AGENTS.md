@@ -11,7 +11,7 @@
 
 ## レイヤ
 
-- `proto/`: コア。標準ヘッダと `ffi/weir.h` 以外を include しない
+- `proto/`: コア。標準ヘッダと `ffi/weir.h` 以外を include しない。`wire.c`（ワイヤ）、`crypto.c`（AEAD）、`conn.c`（接続）、`token.c`・`client.c`・`server.c`（ハンドシェイク）
 - `sim/`: 決定論ネットシミュレータ。テスト専用
 - `ffi/`: 公開ヘッダ一枚
 - `dotnet/`: C# ラッパーとループバックテスト
@@ -25,10 +25,10 @@
 cmake -S . -B build -G Ninja -DWEIR_SANITIZE=ON && cmake --build build && ctest --test-dir build --output-on-failure
 cmake -S . -B build-clang -G Ninja -DCMAKE_C_COMPILER=clang -DWEIR_SANITIZE=ON && cmake --build build-clang && ctest --test-dir build-clang
 cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DWEIR_DOTNET=ON && cmake --build build-release && ctest --test-dir build-release
-cmake -S . -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DWEIR_FUZZ=ON && cmake --build build-fuzz && ./build-fuzz/fuzz_recv -max_total_time=60 -max_len=4096
+cmake -S . -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DWEIR_FUZZ=ON && cmake --build build-fuzz && ./build-fuzz/fuzz_recv -max_total_time=60 -max_len=4096 && ./build-fuzz/fuzz_server -max_total_time=60 -max_len=4096
 ```
 
-- 完了条件は 3 つのビルドで ctest 全通過。`weir_recv` に届く経路を触ったら fuzz 60 s も通す
+- 完了条件は 3 つのビルドで ctest 全通過。`weir_recv` に届く経路を触ったら `fuzz_recv`、ハンドシェイクを触ったら `fuzz_server` も 60 s 通す
 - `freestanding` テストの出力に memcpy / memmove / memset / memcmp 以外が出たら失敗
 - 損失検出・タイマー・ウィンドウを触ったら、test_loss の統計（完了時間、spurious、refused）を変更前後で比べて報告する
 - 完了報告にはコマンドと結果を書く。未検証のものはそう書く
@@ -51,6 +51,7 @@ RTT・閾値・タイムアウト・バックオフ・予約バイトなどの�
 ## テスト規約
 
 - `tests/test_conn.c`: 直結ループバックで意味論を固定する。1 テスト 1 性質、名前は性質
+- `tests/test_handshake.c`: クライアントとサーバーの直結。トークン・拒否・再開・リバインド・切断
 - `tests/test_loss.c`: 決定論シミュレータで到達性と静穏性。seed 固定で flaky を許さない。確率的に稀な失敗は seed スイープで炙り出し、原因を直してからスイープ側にも seed を足す
 - `tests/fuzz_recv.c`: libFuzzer。パーサが全状態に到達する脚本形式
 - 新しい性質を足したら、それを壊す変更で落ちることを確認する

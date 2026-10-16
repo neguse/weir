@@ -275,6 +275,61 @@ static void aead_tag(const uint8_t *key, const uint8_t *nonce, const uint8_t *aa
     poly_finish(&p, tag);
 }
 
+/* HChaCha20 (draft-irtf-cfrg-xchacha): a 32-byte subkey from key and 16 bytes of nonce. */
+static void hchacha20(const uint8_t *key, const uint8_t *in16, uint8_t *out)
+{
+    uint32_t x[16];
+    uint32_t i;
+    x[0] = 0x61707865u;
+    x[1] = 0x3320646eu;
+    x[2] = 0x79622d32u;
+    x[3] = 0x6b206574u;
+    for (i = 0; i < 8; i++) x[4 + i] = ld32(key + 4 * i);
+    for (i = 0; i < 4; i++) x[12 + i] = ld32(in16 + 4 * i);
+    for (i = 0; i < 10; i++) {
+        QR(x[0], x[4], x[8], x[12]);
+        QR(x[1], x[5], x[9], x[13]);
+        QR(x[2], x[6], x[10], x[14]);
+        QR(x[3], x[7], x[11], x[15]);
+        QR(x[0], x[5], x[10], x[15]);
+        QR(x[1], x[6], x[11], x[12]);
+        QR(x[2], x[7], x[8], x[13]);
+        QR(x[3], x[4], x[9], x[14]);
+    }
+    for (i = 0; i < 4; i++) st32(out + 4 * i, x[i]);
+    for (i = 0; i < 4; i++) st32(out + 16 + 4 * i, x[12 + i]);
+    memset(x, 0, sizeof x);
+}
+
+/* XChaCha20-Poly1305: 24-byte nonces, safe to draw at random. Used for tokens. */
+void weir_xaead_seal(const uint8_t *key, const uint8_t *nonce24, const uint8_t *aad, size_t aad_len,
+                     const uint8_t *pt, size_t len, uint8_t *ct, uint8_t *tag)
+{
+    uint8_t sub[32], nonce[12];
+    hchacha20(key, nonce24, sub);
+    memset(nonce, 0, 4);
+    memcpy(nonce + 4, nonce24 + 16, 8);
+    weir_chacha20_xor(sub, nonce, 1, pt, len, ct);
+    aead_tag(sub, nonce, aad, aad_len, ct, len, tag);
+    memset(sub, 0, sizeof sub);
+}
+
+int weir_xaead_open(const uint8_t *key, const uint8_t *nonce24, const uint8_t *aad, size_t aad_len, const uint8_t *ct,
+                    size_t len, const uint8_t *tag, uint8_t *pt)
+{
+    uint8_t sub[32], nonce[12], want[16];
+    uint32_t diff = 0;
+    size_t i;
+    hchacha20(key, nonce24, sub);
+    memset(nonce, 0, 4);
+    memcpy(nonce + 4, nonce24 + 16, 8);
+    aead_tag(sub, nonce, aad, aad_len, ct, len, want);
+    for (i = 0; i < 16; i++) diff |= (uint32_t)(want[i] ^ tag[i]);
+    if (diff == 0) weir_chacha20_xor(sub, nonce, 1, ct, len, pt);
+    memset(sub, 0, sizeof sub);
+    return diff == 0 ? 0 : -1;
+}
+
 static void default_seal(void *ctx, const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
                          const uint8_t *pt, size_t len, uint8_t *ct, uint8_t *tag)
 {

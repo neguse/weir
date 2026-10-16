@@ -118,6 +118,98 @@ Check(a.Send(DeliveryMode.Unreliable, new byte[Mtu], 0) == Result.TooBig, "overs
 Console.WriteLine($"dotnet loopback: ordered={nextExpected}/{Ordered} unreliable={resolved}/{Unreliable} " +
                   $"sent={stats.PacketsSent} acked={stats.PacketsAcked} lost={stats.PacketsLost} " +
                   $"srtt={stats.SmoothedRttUs / 1000}ms");
+// Handshake: a server and a client in one process, datagrams handed over directly.
+{
+    var serverKey = new byte[32];
+    var seed = new byte[32];
+    var user = new byte[64];
+    var random = new byte[88];
+    for (int i = 0; i < 32; i++) { serverKey[i] = (byte)(i * 3); seed[i] = (byte)(i + 9); }
+    for (int i = 0; i < 64; i++) user[i] = (byte)(200 - i);
+    for (int i = 0; i < 88; i++) random[i] = (byte)(i * 13 + 1);
+    var token = Token.Write(serverKey, version: 3, expireS: 2_000_000, clientId: 4242, user, random);
+
+    var scfg = Server.DefaultConfig();
+    scfg.Conn.Mtu = Mtu;
+    scfg.Version = 3;
+    scfg.MaxClients = 4;
+    scfg.SetServerKey(serverKey);
+    using var server = new Server(scfg, seed, now);
+    var ccfg = Client.DefaultConfig();
+    ccfg.Conn.Mtu = Mtu;
+    ccfg.Version = 3;
+    using var client = new Client(ccfg, token, now);
+    var clientAddr = new byte[] { 10, 0, 0, 1 };
+    var addr = new byte[Server.AddressMax];
+    var reply = new byte[Mtu];
+    uint serverSide = uint.MaxValue;
+
+    void PumpHandshake()
+    {
+        int n;
+        while ((n = client.Emit(buffer, now)) > 0)
+        {
+            var r = server.Receive(buffer.AsSpan(0, n), clientAddr, now, 1_000_000, reply, out int rn);
+            Check(r == Result.Ok, $"server receive returned {r}");
+            if (rn > 0) client.Receive(reply.AsSpan(0, rn), now);
+        }
+        while ((n = server.Emit(buffer, addr, out int alen, out uint cl, now)) > 0)
+        {
+            Check(alen == 4 && addr.AsSpan(0, 4).SequenceEqual(clientAddr), "datagram addressed to the client");
+            client.Receive(buffer.AsSpan(0, n), now);
+        }
+        foreach (ref readonly var e in server.Poll())
+        {
+            if (e.Type == ServerEventType.Connected)
+            {
+                serverSide = e.Client;
+                Check(e.ClientId == 4242, $"client id {e.ClientId}");
+                Check(server.UserData(e.Client)[1] == 199, "user data reaches the server");
+            }
+        }
+    }
+
+    client.Connection.Send(DeliveryMode.ReliableOrdered, "early"u8, 1);
+    for (int tick = 0; tick < 500 && client.State == ClientState.Connecting; tick++)
+    {
+        now += 10_000;
+        PumpHandshake();
+    }
+    Check(client.State == ClientState.Connected, $"client state {client.State}");
+    Check(serverSide != uint.MaxValue, "server reported the connection");
+    Check(client.ResumeToken.Length == Token.Size, "resume token issued");
+    var sconn = server.ConnectionOf(serverSide);
+    Check(sconn != null, "server connection exists");
+    sconn!.Send(DeliveryMode.ReliableOrdered, "world"u8, 2);
+    bool gotEarly = false, gotWorld = false;
+    for (int tick = 0; tick < 100 && !(gotEarly && gotWorld); tick++)
+    {
+        now += 10_000;
+        PumpHandshake();
+        foreach (ref readonly var e in sconn.Poll())
+            if (e.Type == EventType.Message && sconn.Payload(e).SequenceEqual("early"u8)) gotEarly = true;
+        foreach (ref readonly var e in client.Connection.Poll())
+            if (e.Type == EventType.Message && client.Connection.Payload(e).SequenceEqual("world"u8)) gotWorld = true;
+    }
+    Check(gotEarly && gotWorld, "messages crossed after the handshake");
+    client.Close();
+    bool disconnected = false;
+    for (int tick = 0; tick < 100 && !disconnected; tick++)
+    {
+        now += 10_000;
+        int n;
+        while ((n = client.Emit(buffer, now)) > 0)
+            server.Receive(buffer.AsSpan(0, n), clientAddr, now, 1_000_000, reply, out _);
+        foreach (ref readonly var e in server.Poll())
+            if (e.Type == ServerEventType.Disconnected && e.Reason == DisconnectReason.Closed) disconnected = true;
+    }
+    Check(disconnected, "server saw the close");
+    Check(client.State == ClientState.Closed, $"client state after close {client.State}");
+    server.Release(serverSide);
+    Check(server.ConnectionOf(serverSide) == null, "slot released");
+    Console.WriteLine("dotnet handshake: ok");
+}
+
 if (failures > 0)
 {
     Console.Error.WriteLine($"{failures} failure(s)");

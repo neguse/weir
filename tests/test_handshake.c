@@ -1,0 +1,528 @@
+/* Handshake, tokens, resume, rebind and close between weir_client and weir_server over a
+ * direct link whose datagrams can be dropped one at a time. */
+#include <stdlib.h>
+#include <string.h>
+
+#include "../proto/weir_internal.h"
+#include "check.h"
+
+#define MTU 1200
+#define VERSION 7
+
+static void *alloc16(size_t size, void **raw)
+{
+    uint8_t *p = (uint8_t *)malloc(size + 16);
+    *raw = p;
+    return p ? (void *)(((uintptr_t)p + 15u) & ~(uintptr_t)15u) : NULL;
+}
+
+static const uint8_t server_key[32] = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 9, 8, 7, 6, 5, 4,
+                                       3, 2, 1, 0, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 9, 8};
+static const uint8_t seed[32] = {42};
+
+typedef struct world {
+    weir_server *sv;
+    void *sv_raw;
+    weir_client *cl[3];
+    void *cl_raw[3];
+    uint8_t addr[3][4];
+    uint64_t now;
+    uint64_t wall_s;
+    /* link control */
+    uint32_t drop_type;     /* first byte of the next datagram to drop, 0 for none */
+    uint32_t drop_left;     /* how many of them to drop */
+    uint64_t bytes_c2s[3];  /* before the client is connected */
+    uint64_t bytes_s2c[3];
+    uint32_t hs_s2c[3];     /* handshake datagrams server -> client */
+} world;
+
+static void issue_token(uint8_t *tok, uint64_t client_id, uint64_t expire_s, uint32_t version, uint8_t salt)
+{
+    uint8_t user[WEIR_USER_DATA], random[88];
+    size_t i;
+    for (i = 0; i < sizeof user; i++) user[i] = (uint8_t)(client_id + i);
+    for (i = 0; i < sizeof random; i++) random[i] = (uint8_t)(i * 7 + salt + client_id);
+    CHECK_EQ(weir_token_write(tok, WEIR_TOKEN_SIZE, server_key, version, expire_s, client_id, user, random),
+             WEIR_TOKEN_SIZE);
+}
+
+static void client_open(world *w, int i, const uint8_t *tok, uint32_t version)
+{
+    weir_client_config cfg;
+    size_t n;
+    void *mem;
+    weir_client_config_default(&cfg);
+    cfg.conn.mtu = MTU;
+    cfg.conn.peer_timeout_us = 3000000;
+    cfg.version = version;
+    n = weir_client_size(&cfg);
+    CHECK(n > 0);
+    mem = alloc16(n, &w->cl_raw[i]);
+    w->cl[i] = weir_client_init(mem, n, &cfg, tok, WEIR_TOKEN_SIZE, w->now);
+    CHECK(w->cl[i] != NULL);
+    memset(w->addr[i], (uint8_t)(0x10 + i), 4);
+    w->bytes_c2s[i] = w->bytes_s2c[i] = 0;
+    w->hs_s2c[i] = 0;
+}
+
+static void client_close_mem(world *w, int i)
+{
+    free(w->cl_raw[i]);
+    w->cl[i] = NULL;
+}
+
+static void world_open(world *w, uint32_t max_clients)
+{
+    weir_server_config cfg;
+    size_t n;
+    void *mem;
+    memset(w, 0, sizeof *w);
+    w->now = 1000000;
+    w->wall_s = 1700000000;
+    weir_server_config_default(&cfg);
+    cfg.conn.mtu = MTU;
+    cfg.conn.peer_timeout_us = 3000000;
+    cfg.version = VERSION;
+    cfg.max_clients = max_clients;
+    cfg.requests_per_second = 100;
+    memcpy(cfg.server_key, server_key, 32);
+    n = weir_server_size(&cfg);
+    CHECK(n > 0);
+    mem = alloc16(n, &w->sv_raw);
+    w->sv = weir_server_init(mem, n, &cfg, seed, w->now);
+    CHECK(w->sv != NULL);
+}
+
+static void world_close(world *w)
+{
+    int i;
+    for (i = 0; i < 3; i++)
+        if (w->cl[i]) client_close_mem(w, i);
+    free(w->sv_raw);
+}
+
+static bool dropped(world *w, const uint8_t *d)
+{
+    if (w->drop_left && d[0] == w->drop_type) {
+        w->drop_left--;
+        return true;
+    }
+    return false;
+}
+
+/* One pass: every client's datagrams to the server (with replies back), then the server's. */
+static void pump(world *w)
+{
+    uint8_t buf[MTU], reply[MTU], addr[WEIR_ADDR_MAX];
+    size_t n, rn, alen;
+    uint32_t client;
+    int i;
+    for (i = 0; i < 3; i++) {
+        if (!w->cl[i]) continue;
+        while ((n = weir_client_emit(w->cl[i], buf, sizeof buf, w->now)) > 0) {
+            if (weir_client_state(w->cl[i]) != WEIR_CLIENT_CONNECTED) w->bytes_c2s[i] += n;
+            if (dropped(w, buf)) continue;
+            CHECK(weir_server_recv(w->sv, buf, n, w->addr[i], 4, w->now, w->wall_s, reply, sizeof reply, &rn) >= -4);
+            if (rn > 0) {
+                w->bytes_s2c[i] += rn;
+                w->hs_s2c[i]++;
+                if (!dropped(w, reply)) weir_client_recv(w->cl[i], reply, rn, w->now);
+            }
+        }
+    }
+    while ((n = weir_server_emit(w->sv, buf, sizeof buf, addr, &alen, &client, w->now)) > 0) {
+        if (dropped(w, buf)) continue;
+        for (i = 0; i < 3; i++)
+            if (w->cl[i] && alen == 4 && memcmp(addr, w->addr[i], 4) == 0) weir_client_recv(w->cl[i], buf, n, w->now);
+    }
+}
+
+static void run(world *w, uint64_t duration_us)
+{
+    uint64_t end = w->now + duration_us;
+    while (w->now < end) {
+        w->now += 10000;
+        if (w->now / 1000000 != (w->now - 10000) / 1000000) w->wall_s++;
+        pump(w);
+    }
+}
+
+static int connect_within(world *w, int i, uint64_t duration_us)
+{
+    uint64_t end = w->now + duration_us;
+    while (w->now < end && weir_client_state(w->cl[i]) == WEIR_CLIENT_CONNECTING) {
+        w->now += 10000;
+        pump(w);
+    }
+    return weir_client_state(w->cl[i]) == WEIR_CLIENT_CONNECTED;
+}
+
+static int sv_events(world *w, uint32_t type, weir_server_event *out)
+{
+    weir_server_event ev[16];
+    size_t n, k;
+    int count = 0;
+    n = weir_server_poll(w->sv, ev, 16);
+    for (k = 0; k < n; k++)
+        if (ev[k].type == type) {
+            if (out) *out = ev[k];
+            count++;
+        }
+    return count;
+}
+
+static int send_text(weir_conn *c, const char *s)
+{
+    weir_msg m;
+    memset(&m, 0, sizeof m);
+    m.mode = WEIR_RELIABLE_ORDERED;
+    return weir_send(c, &m, s, strlen(s));
+}
+
+static int got_text(weir_conn *c, const char *s)
+{
+    weir_event ev[16];
+    size_t n = weir_poll(c, ev, 16), k;
+    for (k = 0; k < n; k++)
+        if (ev[k].type == WEIR_EV_MESSAGE && ev[k].length == strlen(s) &&
+            memcmp(weir_recv_base(c) + ev[k].offset, s, ev[k].length) == 0)
+            return 1;
+    return 0;
+}
+
+/* Connect, exchange a message each way, check the token's user data and amplification. */
+static void test_connect(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE];
+    weir_server_event ev = {0, 0, 0, 0, 0};
+    weir_conn *sc;
+    world_open(&w, 4);
+    issue_token(tok, 1001, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    CHECK_EQ(weir_client_next_timeout(w.cl[0]), w.now);
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(w.hs_s2c[0], 2); /* challenge, accept: two round trips */
+    CHECK(w.bytes_s2c[0] * 1 <= w.bytes_c2s[0] * 3);
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    CHECK_EQ(ev.client_id, 1001);
+    CHECK_EQ(weir_server_client_id(w.sv, ev.client), 1001);
+    CHECK_EQ(weir_server_user_data(w.sv, ev.client)[3], (uint8_t)(1001 + 3));
+    sc = weir_server_conn(w.sv, ev.client);
+    CHECK(sc != NULL);
+    CHECK_EQ(send_text(weir_client_conn(w.cl[0]), "hello"), WEIR_OK);
+    CHECK_EQ(send_text(sc, "world"), WEIR_OK);
+    run(&w, 100000);
+    CHECK(got_text(sc, "hello"));
+    CHECK(got_text(weir_client_conn(w.cl[0]), "world"));
+    {
+        uint8_t resume[WEIR_TOKEN_SIZE];
+        CHECK_EQ(weir_client_resume_token(w.cl[0], resume, sizeof resume), WEIR_TOKEN_SIZE);
+        CHECK_EQ(resume[WEIR_TOK_KIND], 1);
+    }
+    world_close(&w);
+}
+
+/* Messages queued before the handshake completes go out after it. */
+static void test_send_before_connected(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE];
+    weir_server_event ev = {0, 0, 0, 0, 0};
+    world_open(&w, 4);
+    issue_token(tok, 1002, w.wall_s + 30, VERSION, 2);
+    client_open(&w, 0, tok, VERSION);
+    CHECK_EQ(send_text(weir_client_conn(w.cl[0]), "early"), WEIR_OK);
+    CHECK(connect_within(&w, 0, 1000000));
+    run(&w, 100000);
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    CHECK(got_text(weir_server_conn(w.sv, ev.client), "early"));
+    world_close(&w);
+}
+
+/* Each handshake datagram lost once: retries carry the handshake through. */
+static void test_lossy_handshake(void)
+{
+    static const uint32_t types[4] = {WEIR_HS_REQUEST, WEIR_HS_CHALLENGE, WEIR_HS_RESPONSE, WEIR_HS_ACCEPT};
+    int t;
+    for (t = 0; t < 4; t++) {
+        world w;
+        uint8_t tok[WEIR_TOKEN_SIZE];
+        weir_server_event ev = {0, 0, 0, 0, 0};
+        world_open(&w, 4);
+        issue_token(tok, 2000 + (uint64_t)t, w.wall_s + 30, VERSION, (uint8_t)t);
+        client_open(&w, 0, tok, VERSION);
+        w.drop_type = types[t];
+        w.drop_left = 2;
+        CHECK(connect_within(&w, 0, 3000000));
+        CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1); /* a resent RESPONSE does not connect twice */
+        CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "after"), WEIR_OK);
+        run(&w, 100000);
+        CHECK(got_text(weir_client_conn(w.cl[0]), "after"));
+        world_close(&w);
+    }
+}
+
+static void test_denials(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE];
+    world_open(&w, 1);
+    /* version */
+    issue_token(tok, 3001, w.wall_s + 30, VERSION + 1, 1);
+    client_open(&w, 0, tok, VERSION + 1);
+    CHECK(!connect_within(&w, 0, 1000000));
+    CHECK_EQ(weir_client_state(w.cl[0]), WEIR_CLIENT_DENIED);
+    CHECK_EQ(weir_client_deny_reason(w.cl[0]), WEIR_DENY_VERSION);
+    CHECK_EQ(weir_client_server_version(w.cl[0]), VERSION);
+    client_close_mem(&w, 0);
+    /* expired */
+    issue_token(tok, 3002, w.wall_s - 1, VERSION, 2);
+    client_open(&w, 0, tok, VERSION);
+    CHECK(!connect_within(&w, 0, 1000000));
+    CHECK_EQ(weir_client_deny_reason(w.cl[0]), WEIR_DENY_TOKEN);
+    client_close_mem(&w, 0);
+    /* a token for another server never gets an answer */
+    {
+        uint8_t other[32], user[WEIR_USER_DATA] = {0}, random[88] = {1};
+        memset(other, 0xee, 32);
+        CHECK_EQ(weir_token_write(tok, WEIR_TOKEN_SIZE, other, VERSION, w.wall_s + 30, 3003, user, random),
+                 WEIR_TOKEN_SIZE);
+        client_open(&w, 0, tok, VERSION);
+        CHECK(!connect_within(&w, 0, 500000));
+        CHECK_EQ(weir_client_state(w.cl[0]), WEIR_CLIENT_CONNECTING);
+        CHECK_EQ(w.hs_s2c[0], 0);
+        client_close_mem(&w, 0);
+    }
+    /* full, then replay of the token that connected */
+    issue_token(tok, 3004, w.wall_s + 30, VERSION, 4);
+    client_open(&w, 0, tok, VERSION);
+    CHECK(connect_within(&w, 0, 1000000));
+    client_open(&w, 1, tok, VERSION); /* same token again, from another address */
+    CHECK(!connect_within(&w, 1, 1000000));
+    CHECK_EQ(weir_client_deny_reason(w.cl[1]), WEIR_DENY_TOKEN);
+    client_close_mem(&w, 1);
+    issue_token(tok, 3005, w.wall_s + 30, VERSION, 5);
+    client_open(&w, 1, tok, VERSION);
+    CHECK(!connect_within(&w, 1, 1000000));
+    CHECK_EQ(weir_client_deny_reason(w.cl[1]), WEIR_DENY_FULL);
+    /* the handshake timeout gives up on a silent server */
+    {
+        weir_client_config cfg;
+        size_t n;
+        void *mem, *raw;
+        weir_client *cl;
+        uint8_t buf[MTU];
+        uint64_t now = 0;
+        weir_client_config_default(&cfg);
+        cfg.conn.mtu = MTU;
+        cfg.version = VERSION;
+        cfg.handshake_timeout_us = 2000000;
+        n = weir_client_size(&cfg);
+        mem = alloc16(n, &raw);
+        cl = weir_client_init(mem, n, &cfg, tok, WEIR_TOKEN_SIZE, now);
+        CHECK(cl != NULL);
+        for (; now < 3000000; now += 50000) weir_client_emit(cl, buf, sizeof buf, now);
+        CHECK_EQ(weir_client_state(cl), WEIR_CLIENT_FAILED);
+        free(raw);
+    }
+    world_close(&w);
+}
+
+/* Reconnecting with the resume token takes one round trip and replaces the old connection. */
+static void test_resume_and_replace(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE], resume[WEIR_TOKEN_SIZE];
+    weir_server_event ev = {0, 0, 0, 0, 0};
+    world_open(&w, 4);
+    issue_token(tok, 4001, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    CHECK_EQ(weir_client_resume_token(w.cl[0], resume, sizeof resume), WEIR_TOKEN_SIZE);
+    client_close_mem(&w, 0); /* the process died; the server still holds the connection */
+    client_open(&w, 1, resume, VERSION);
+    CHECK(connect_within(&w, 1, 1000000));
+    CHECK_EQ(w.hs_s2c[1], 1); /* accept only */
+    {
+        weir_server_event evs[8];
+        size_t n = weir_server_poll(w.sv, evs, 8);
+        CHECK_EQ(n, 2);
+        CHECK_EQ(evs[0].type, WEIR_SV_DISCONNECTED);
+        CHECK_EQ(evs[0].reason, WEIR_DC_REPLACED);
+        CHECK_EQ(evs[0].client, ev.client);
+        CHECK_EQ(evs[1].type, WEIR_SV_CONNECTED);
+        CHECK_EQ(evs[1].client_id, 4001);
+        CHECK(evs[1].client != ev.client);
+        weir_server_release(w.sv, evs[0].client);
+        CHECK(weir_server_conn(w.sv, evs[0].client) == NULL);
+        CHECK_EQ(send_text(weir_server_conn(w.sv, evs[1].client), "back"), WEIR_OK);
+        run(&w, 100000);
+        CHECK(got_text(weir_client_conn(w.cl[1]), "back"));
+    }
+    /* the resume token is single use too */
+    client_open(&w, 2, resume, VERSION);
+    CHECK(!connect_within(&w, 2, 1000000));
+    CHECK_EQ(weir_client_deny_reason(w.cl[2]), WEIR_DENY_TOKEN);
+    world_close(&w);
+}
+
+/* Authenticated datagrams from a new source move the client there, at most once per interval. */
+static void test_rebind(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE];
+    weir_server_event ev = {0, 0, 0, 0, 0};
+    const uint8_t *a;
+    size_t alen;
+    world_open(&w, 4);
+    issue_token(tok, 5001, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    run(&w, 1100000); /* past the rebind interval since accept */
+    memset(w.addr[0], 0x77, 4); /* the NAT rebound */
+    CHECK_EQ(send_text(weir_client_conn(w.cl[0]), "moved"), WEIR_OK);
+    run(&w, 100000);
+    a = weir_server_client_addr(w.sv, ev.client, &alen);
+    CHECK(a != NULL && alen == 4 && a[0] == 0x77);
+    CHECK(got_text(weir_server_conn(w.sv, ev.client), "moved"));
+    CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "reply"), WEIR_OK);
+    run(&w, 100000);
+    CHECK(got_text(weir_client_conn(w.cl[0]), "reply"));
+    world_close(&w);
+}
+
+/* CLOSE from either side ends the connection for both; silence ends it by timeout. */
+static void test_close_and_timeout(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE];
+    weir_server_event ev = {0, 0, 0, 0, 0};
+    world_open(&w, 4);
+    issue_token(tok, 6001, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    weir_client_close(w.cl[0]);
+    CHECK_EQ(send_text(weir_client_conn(w.cl[0]), "x"), WEIR_E_CLOSED);
+    run(&w, 100000);
+    CHECK_EQ(weir_client_state(w.cl[0]), WEIR_CLIENT_CLOSED);
+    {
+        weir_server_event d;
+        CHECK_EQ(sv_events(&w, WEIR_SV_DISCONNECTED, &d), 1);
+        CHECK_EQ(d.reason, WEIR_DC_CLOSED);
+        CHECK_EQ(d.client, ev.client);
+        {
+            weir_event evs[4];
+            size_t n = weir_poll(weir_server_conn(w.sv, d.client), evs, 4);
+            CHECK_EQ(n, 1);
+            CHECK_EQ(evs[0].type, WEIR_EV_CLOSED);
+        }
+        weir_server_release(w.sv, d.client);
+    }
+    client_close_mem(&w, 0);
+    /* server side close */
+    issue_token(tok, 6002, w.wall_s + 30, VERSION, 2);
+    client_open(&w, 0, tok, VERSION);
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    weir_server_disconnect(w.sv, ev.client);
+    run(&w, 100000);
+    CHECK_EQ(weir_client_state(w.cl[0]), WEIR_CLIENT_CLOSED);
+    {
+        weir_server_event d;
+        CHECK_EQ(sv_events(&w, WEIR_SV_DISCONNECTED, &d), 1);
+        CHECK_EQ(d.reason, WEIR_DC_LOCAL);
+        weir_server_release(w.sv, d.client);
+    }
+    client_close_mem(&w, 0);
+    /* timeout: the client vanishes while the server has data for it */
+    issue_token(tok, 6003, w.wall_s + 30, VERSION, 3);
+    client_open(&w, 0, tok, VERSION);
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    client_close_mem(&w, 0);
+    CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "anyone"), WEIR_OK);
+    run(&w, 4000000);
+    {
+        weir_server_event d;
+        CHECK_EQ(sv_events(&w, WEIR_SV_DISCONNECTED, &d), 1);
+        CHECK_EQ(d.reason, WEIR_DC_TIMEOUT);
+        CHECK_EQ(weir_server_next_timeout(w.sv), WEIR_NO_TIME);
+    }
+    world_close(&w);
+}
+
+/* Garbage, stray handshake packets and responses from the wrong address get nothing. */
+static void test_junk(void)
+{
+    world w;
+    uint8_t buf[MTU], reply[MTU], tok[WEIR_TOKEN_SIZE];
+    size_t rn, n, i;
+    world_open(&w, 4);
+    for (i = 0; i < 300; i++) {
+        size_t len = (i * 37) % MTU + 1;
+        size_t k;
+        for (k = 0; k < len; k++) buf[k] = (uint8_t)(i * 31 + k * 7);
+        buf[0] = (uint8_t)(i % 16); /* every first byte class */
+        CHECK(weir_server_recv(w.sv, buf, len, w.addr[0], 4, w.now, w.wall_s, reply, sizeof reply, &rn) != WEIR_OK ||
+              rn == 0);
+    }
+    /* a genuine request padded short */
+    issue_token(tok, 7001, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    n = weir_client_emit(w.cl[0], buf, sizeof buf, w.now);
+    CHECK_EQ(n, WEIR_REQUEST_SIZE);
+    CHECK_EQ(weir_server_recv(w.sv, buf, n - 1, w.addr[0], 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
+    CHECK_EQ(rn, 0);
+    /* the challenge answered from another address is ignored */
+    CHECK_EQ(weir_server_recv(w.sv, buf, n, w.addr[0], 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
+    CHECK(rn > 0 && reply[0] == WEIR_HS_CHALLENGE);
+    CHECK_EQ(weir_client_recv(w.cl[0], reply, rn, w.now), WEIR_OK);
+    w.now += 300000;
+    n = weir_client_emit(w.cl[0], buf, sizeof buf, w.now);
+    CHECK_EQ(n, WEIR_RESPONSE_SIZE);
+    CHECK_EQ(weir_server_recv(w.sv, buf, n, w.addr[1], 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
+    CHECK_EQ(rn, 0);
+    CHECK_EQ(weir_server_recv(w.sv, buf, n, w.addr[0], 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
+    CHECK(rn > 0 && reply[0] == WEIR_HS_ACCEPT);
+    world_close(&w);
+}
+
+/* More requests than requests_per_second from one address are not answered. */
+static void test_rate_limit(void)
+{
+    world w;
+    uint8_t buf[MTU], reply[MTU], tok[WEIR_TOKEN_SIZE];
+    size_t rn, n;
+    int answered = 0, i;
+    world_open(&w, 4);
+    issue_token(tok, 8001, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    n = weir_client_emit(w.cl[0], buf, sizeof buf, w.now);
+    for (i = 0; i < 150; i++) {
+        CHECK_EQ(weir_server_recv(w.sv, buf, n, w.addr[0], 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
+        answered += rn > 0;
+    }
+    CHECK_EQ(answered, 100);
+    w.now += 1000000;
+    CHECK_EQ(weir_server_recv(w.sv, buf, n, w.addr[0], 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
+    CHECK(rn > 0);
+    world_close(&w);
+}
+
+int main(void)
+{
+    test_connect();
+    test_send_before_connected();
+    test_lossy_handshake();
+    test_denials();
+    test_resume_and_replace();
+    test_rebind();
+    test_close_and_timeout();
+    test_junk();
+    test_rate_limit();
+    return check_done("test_handshake");
+}

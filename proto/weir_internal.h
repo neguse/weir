@@ -28,6 +28,7 @@
 #define WEIR_FR_PADDING 0x00u
 #define WEIR_FR_PING 0x01u
 #define WEIR_FR_ACK 0x02u
+#define WEIR_FR_CLOSE 0x03u
 #define WEIR_FR_MSG 0x10u /* 0x10..0x17: low bits below */
 #define WEIR_FR_MSG_MASK 0xF8u
 #define WEIR_FR_MSG_RELIABLE 0x01u
@@ -80,5 +81,68 @@ void weir_rangeset_insert(weir_rangeset *s, uint64_t pn);
 void weir_chacha20_xor(const uint8_t *key, const uint8_t *nonce, uint32_t counter, const uint8_t *in, size_t len,
                        uint8_t *out);
 void weir_poly1305(const uint8_t *key, const uint8_t *m, size_t len, uint8_t *tag);
+void weir_xaead_seal(const uint8_t *key, const uint8_t *nonce24, const uint8_t *aad, size_t aad_len,
+                     const uint8_t *pt, size_t len, uint8_t *ct, uint8_t *tag);
+int weir_xaead_open(const uint8_t *key, const uint8_t *nonce24, const uint8_t *aad, size_t aad_len, const uint8_t *ct,
+                    size_t len, const uint8_t *tag, uint8_t *pt);
+
+/* Little-endian field access for tokens and handshake packets. */
+static inline uint32_t weir_ld32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline uint64_t weir_ld64(const uint8_t *p) { return (uint64_t)weir_ld32(p) | ((uint64_t)weir_ld32(p + 4) << 32); }
+static inline void weir_st32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+static inline void weir_st64(uint8_t *p, uint64_t v)
+{
+    weir_st32(p, (uint32_t)v);
+    weir_st32(p + 4, (uint32_t)(v >> 32));
+}
+
+/* Handshake packets (first byte 0b0000_01tt) and the nonce prefixes that keep their
+ * AEAD nonces apart from data packet numbers. */
+#define WEIR_HS_REQUEST 0x04u
+#define WEIR_HS_CHALLENGE 0x05u
+#define WEIR_HS_RESPONSE 0x06u
+#define WEIR_HS_ACCEPT 0x07u
+#define WEIR_HS_HEADER 13 /* first byte, version u32, sequence u64 */
+#define WEIR_NONCE_DATA 0u
+#define WEIR_NONCE_CHALLENGE 1u
+#define WEIR_NONCE_RESPONSE 2u
+#define WEIR_NONCE_ACCEPT 3u
+#define WEIR_NONCE_COOKIE 4u
+#define WEIR_REQUEST_SIZE 1024  /* requests are padded so a reply never amplifies */
+#define WEIR_RESPONSE_SIZE 512
+#define WEIR_TOKEN_PRIVATE 140 /* version, client_id, two keys, user data */
+#define WEIR_TOKEN_SEALED (WEIR_TOKEN_PRIVATE + 16)
+#define WEIR_TOKEN_CORE (1 + 8 + 24 + WEIR_TOKEN_SEALED) /* kind, expiry, nonce, sealed part: what a request carries */
+/* Token layout: version u32 | kind u8 | expire_s u64 | client_id u64 | c2s 32 | s2c 32 | nonce 24 | sealed */
+#define WEIR_TOK_KIND 4
+#define WEIR_TOK_EXPIRE 5
+#define WEIR_TOK_CLIENT 13
+#define WEIR_TOK_C2S 21
+#define WEIR_TOK_S2C 53
+#define WEIR_TOK_NONCE 85
+#define WEIR_TOK_SEALED 109
+/* Cookie: client_id, c2s, s2c, user data, addr_len, addr, issued_us, token_mac, token_expire_s */
+#define WEIR_COOKIE_PLAIN (8 + 32 + 32 + WEIR_USER_DATA + 1 + WEIR_ADDR_MAX + 8 + 8 + 8)
+#define WEIR_ACCEPT_BODY (1 + 4 + 1 + WEIR_CID_MAX + 2 + WEIR_TOKEN_SIZE)
+#define WEIR_COOKIE_SIZE (8 + WEIR_COOKIE_PLAIN + 16)
+
+void weir_hs_nonce(uint8_t *nonce, uint32_t kind, uint64_t seq);
+void weir_token_seal(uint8_t *out, const uint8_t *server_key, const uint8_t *plain);
+void weir_token_build(uint8_t *out, const uint8_t *server_key, uint32_t version, uint8_t kind, uint64_t expire_s,
+                      uint64_t client_id, const uint8_t *user_data, const uint8_t *random);
+int weir_token_open(const uint8_t *core, const uint8_t *server_key, uint8_t *plain);
+
+/* conn hooks for the handshake layer */
+void weir_conn_set_remote_cid(weir_conn *c, const uint8_t *cid, uint8_t len);
+bool weir_conn_closed(const weir_conn *c);
 
 #endif

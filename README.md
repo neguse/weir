@@ -6,11 +6,12 @@ datagrams and time in, pulls datagrams and events out.
 
 ```
 ffi/weir.h   public header; the whole API
-proto/       C99 freestanding core: wire format, ack ranges, RACK/PTO loss detection,
-             fragmentation, four delivery modes, tagged ack/loss notification
+proto/       C99 freestanding core: wire format, AEAD, ack ranges, RACK/PTO loss detection,
+             lanes, fragmentation, four delivery modes, tagged ack/loss notification,
+             connect tokens, client and server handshake
 sim/         deterministic network simulator (delay, jitter, loss, bandwidth queue)
-tests/       unit tests, loss-50% milestone test, libFuzzer harness
-dotnet/      C# wrapper (LibraryImport) and its loopback test
+tests/       unit tests, loss-50% milestone test, libFuzzer harnesses
+dotnet/      C# wrapper (LibraryImport) and its loopback tests
 ```
 
 Design choices with their rationale and what would overturn them are in `docs/stance.md`
@@ -23,8 +24,9 @@ cmake -S . -B build -G Ninja -DWEIR_SANITIZE=ON
 cmake --build build && ctest --test-dir build --output-on-failure
 ```
 
-Options: `WEIR_SANITIZE` (ASan + UBSan), `WEIR_FUZZ` (clang libFuzzer target
-`fuzz_recv`), `WEIR_DOTNET` (runs `dotnet/Weir.Tests` against the shared library).
+Options: `WEIR_SANITIZE` (ASan + UBSan), `WEIR_FUZZ` (clang libFuzzer targets
+`fuzz_recv` and `fuzz_server`), `WEIR_DOTNET` (runs `dotnet/Weir.Tests` against the
+shared library).
 The `freestanding` test fails if `proto/` needs any symbol beyond memcpy, memmove,
 memset and memcmp.
 
@@ -56,6 +58,24 @@ receive window and buffers are per lane. A slot is a latest-value channel: a new
 message expires the unsent one it finds there (`WEIR_EV_EXPIRED`), while a message
 already on the wire is left alone. A deadline expires a message not yet on the wire.
 
+## Connecting
+
+A backend that shares `server_key` with the server issues a connect token
+(`weir_token_write`): fresh keys for one connection, the client id and 64 bytes of user
+data, the private part sealed for the server. `weir_client` sends it in a REQUEST padded
+to 1024 bytes; the server answers with a CHALLENGE whose cookie carries everything it will
+need, bound to the source address, so it keeps no state until the client's RESPONSE proves
+it holds the token's key. ACCEPT assigns the connection id and a resume token: a connect
+token issued by the server itself, accepted in one round trip without a challenge. Tokens
+are single use and expire; version mismatches, full servers and bad tokens are reported
+to the client in a sealed ACCEPT. Requests are rate limited per source address.
+
+`weir_server` keeps a fixed pool of connections looked up by the 8-byte connection id on
+every client datagram; authenticated datagrams from a new source address move the client
+there (NAT rebind), at most once per `rebind_interval_us`. Either side ends a connection
+with CLOSE (`weir_conn_close`, `weir_client_close`, `weir_server_disconnect`); the peer
+reports `WEIR_EV_CLOSED`.
+
 ## Loss detection
 
 RACK/PTO as in RFC 9002, with the reordering tolerance of RFC 8985: a packet acknowledged
@@ -74,6 +94,5 @@ of band. The window bounds the sequence span in flight per lane and reliable mod
 
 ## Not yet
 
-Handshake and connection tokens, congestion control and the send budget API,
-byte-level flow control, keepalive, PMTUD, runtime socket drivers, Unity `DllImport`
-bindings. Windows and MSVC builds are untested.
+Congestion control and the send budget API, keepalive, PMTUD, runtime socket drivers,
+Unity `DllImport` bindings. Windows and MSVC builds are untested.

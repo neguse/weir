@@ -132,6 +132,80 @@ public enum EventType : uint
     Lost = 3,
     Timeout = 4,
     Expired = 5,
+    Closed = 6,
+}
+
+public enum ClientState : uint
+{
+    Connecting = 0,
+    Connected = 1,
+    Denied = 2,
+    Failed = 3,
+    Closed = 4,
+}
+
+public enum DenyReason : uint
+{
+    None = 0,
+    Version = 1,
+    Full = 2,
+    Token = 3,
+}
+
+public enum ServerEventType : uint
+{
+    Connected = 1,
+    Disconnected = 2,
+}
+
+public enum DisconnectReason : uint
+{
+    None = 0,
+    Timeout = 1,
+    Closed = 2,
+    Local = 3,
+    Replaced = 4,
+}
+
+/// <summary>Mirror of weir_client_config. Blittable.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct WeirClientConfig
+{
+    public WeirConfig Conn;
+    public uint Version;
+    public uint HandshakeTimeoutUs;
+    public uint RetryIntervalUs;
+}
+
+/// <summary>Mirror of weir_server_config. Blittable.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct WeirServerConfig
+{
+    public WeirConfig Conn;
+    public uint Version;
+    public uint MaxClients;
+    public fixed byte ServerKey[32];
+    public uint HandshakeTimeoutUs;
+    public uint ResumeLifetimeS;
+    public uint RequestsPerSecond;
+    public uint RebindIntervalUs;
+
+    public void SetServerKey(ReadOnlySpan<byte> key)
+    {
+        if (key.Length != 32) throw new ArgumentOutOfRangeException(nameof(key));
+        fixed (byte* p = ServerKey) key.CopyTo(new Span<byte>(p, 32));
+    }
+}
+
+/// <summary>Mirror of weir_server_event. Blittable.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct WeirServerEvent
+{
+    public ServerEventType Type;
+    public uint Client;
+    public ulong ClientId;
+    public DisconnectReason Reason;
+    public uint Reserved;
 }
 
 public enum Result
@@ -180,4 +254,96 @@ internal static unsafe partial class Native
 
     [LibraryImport(Lib)]
     public static partial void weir_stats_get(void* c, WeirStats* output);
+
+    [LibraryImport(Lib)]
+    public static partial void weir_conn_close(void* c);
+
+    public const int TokenSize = 265;
+    public const int AddrMax = 32;
+    public const int UserData = 64;
+
+    [LibraryImport(Lib)]
+    public static partial nuint weir_token_write(byte* output, nuint cap, byte* serverKey, uint version, ulong expireS,
+                                                 ulong clientId, byte* userData, byte* random);
+
+    [LibraryImport(Lib)]
+    public static partial void weir_client_config_default(WeirClientConfig* cfg);
+
+    [LibraryImport(Lib)]
+    public static partial nuint weir_client_size(WeirClientConfig* cfg);
+
+    [LibraryImport(Lib)]
+    public static partial void* weir_client_init(void* mem, nuint memLen, WeirClientConfig* cfg, byte* token,
+                                                 nuint tokenLen, ulong nowUs);
+
+    [LibraryImport(Lib)]
+    public static partial int weir_client_recv(void* cl, byte* datagram, nuint len, ulong nowUs);
+
+    [LibraryImport(Lib)]
+    public static partial nuint weir_client_emit(void* cl, byte* output, nuint cap, ulong nowUs);
+
+    [LibraryImport(Lib)]
+    public static partial ulong weir_client_next_timeout(void* cl);
+
+    [LibraryImport(Lib)]
+    public static partial uint weir_client_state(void* cl);
+
+    [LibraryImport(Lib)]
+    public static partial uint weir_client_deny_reason(void* cl);
+
+    [LibraryImport(Lib)]
+    public static partial uint weir_client_server_version(void* cl);
+
+    [LibraryImport(Lib)]
+    public static partial void* weir_client_conn(void* cl);
+
+    [LibraryImport(Lib)]
+    public static partial nuint weir_client_resume_token(void* cl, byte* output, nuint cap);
+
+    [LibraryImport(Lib)]
+    public static partial void weir_client_close(void* cl);
+
+    [LibraryImport(Lib)]
+    public static partial void weir_server_config_default(WeirServerConfig* cfg);
+
+    [LibraryImport(Lib)]
+    public static partial nuint weir_server_size(WeirServerConfig* cfg);
+
+    [LibraryImport(Lib)]
+    public static partial void* weir_server_init(void* mem, nuint memLen, WeirServerConfig* cfg, byte* seed, ulong nowUs);
+
+    [LibraryImport(Lib)]
+    public static partial int weir_server_recv(void* sv, byte* datagram, nuint len, byte* addr, nuint addrLen,
+                                               ulong nowUs, ulong wallS, byte* reply, nuint replyCap, nuint* replyLen);
+
+    [LibraryImport(Lib)]
+    public static partial nuint weir_server_emit(void* sv, byte* output, nuint cap, byte* addr, nuint* addrLen,
+                                                 uint* client, ulong nowUs);
+
+    [LibraryImport(Lib)]
+    public static partial ulong weir_server_next_timeout(void* sv);
+
+    [LibraryImport(Lib)]
+    public static partial nuint weir_server_poll(void* sv, WeirServerEvent* output, nuint cap);
+
+    [LibraryImport(Lib)]
+    public static partial void* weir_server_conn(void* sv, uint client);
+
+    [LibraryImport(Lib)]
+    public static partial byte* weir_server_user_data(void* sv, uint client);
+
+    [LibraryImport(Lib)]
+    public static partial ulong weir_server_client_id(void* sv, uint client);
+
+    [LibraryImport(Lib)]
+    public static partial byte* weir_server_client_addr(void* sv, uint client, nuint* addrLen);
+
+    [LibraryImport(Lib)]
+    public static partial void weir_server_disconnect(void* sv, uint client);
+
+    [LibraryImport(Lib)]
+    public static partial void weir_server_release(void* sv, uint client);
+
+    [LibraryImport(Lib)]
+    public static partial uint weir_server_max_clients(void* sv);
 }

@@ -1,0 +1,102 @@
+/* libFuzzer harness for the handshake: a server and a client fed a script of datagrams,
+ * some genuine (moved between them), most arbitrary. */
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../ffi/weir.h"
+
+static void *sv_mem, *cl_mem;
+static size_t sv_len, cl_len;
+static weir_server_config scfg;
+static weir_client_config ccfg;
+static uint8_t token[WEIR_TOKEN_SIZE];
+
+static void *alloc16(size_t n) { return (void *)(((uintptr_t)malloc(n + 16) + 15u) & ~(uintptr_t)15u); }
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    weir_server *sv;
+    weir_client *cl;
+    uint64_t now = 1, wall = 1000;
+    size_t pos = 0, n, rn, alen;
+    uint8_t out[1200], reply[1200], addr[WEIR_ADDR_MAX], caddr[4] = {1, 2, 3, 4};
+    uint32_t client;
+    weir_server_event sev[8];
+    weir_event ev[32];
+    if (!sv_mem) {
+        uint8_t key[32] = {1}, seed[32] = {2}, user[WEIR_USER_DATA] = {3}, random[88] = {4};
+        weir_server_config_default(&scfg);
+        scfg.max_clients = 2;
+        scfg.conn.send_bytes = scfg.conn.recv_bytes = 16384;
+        scfg.conn.max_messages = 16;
+        scfg.conn.max_chunks = 32;
+        scfg.conn.max_sent_packets = 16;
+        scfg.conn.max_sent_refs = 64;
+        scfg.conn.max_recv_messages = 32;
+        scfg.conn.reliable_window = 16;
+        memcpy(scfg.server_key, key, 32);
+        sv_len = weir_server_size(&scfg);
+        sv_mem = alloc16(sv_len);
+        weir_client_config_default(&ccfg);
+        ccfg.conn = scfg.conn;
+        cl_len = weir_client_size(&ccfg);
+        cl_mem = alloc16(cl_len);
+        weir_token_write(token, sizeof token, key, 0, 2000, 77, user, random);
+        (void)seed;
+    }
+    {
+        uint8_t seed[32] = {2};
+        sv = weir_server_init(sv_mem, sv_len, &scfg, seed, now);
+    }
+    cl = weir_client_init(cl_mem, cl_len, &ccfg, token, sizeof token, now);
+    while (pos + 2 <= size) {
+        uint8_t op = data[pos] & 7;
+        size_t len = data[pos + 1];
+        pos += 2;
+        if (len > size - pos) len = size - pos;
+        switch (op) {
+        case 0:
+        case 1:
+            weir_server_recv(sv, data + pos, len, caddr, 4, now, wall, reply, sizeof reply, &rn);
+            break;
+        case 2:
+            weir_client_recv(cl, data + pos, len, now);
+            break;
+        case 3: /* genuine exchange */
+            while ((n = weir_client_emit(cl, out, sizeof out, now)) > 0) {
+                if (weir_server_recv(sv, out, n, caddr, 4, now, wall, reply, sizeof reply, &rn) == WEIR_OK && rn > 0)
+                    weir_client_recv(cl, reply, rn, now);
+            }
+            while ((n = weir_server_emit(sv, out, sizeof out, addr, &alen, &client, now)) > 0)
+                weir_client_recv(cl, out, n, now);
+            break;
+        case 4:
+            now += (uint64_t)len * 10000;
+            wall += len / 100;
+            break;
+        case 5: {
+            weir_msg m;
+            memset(&m, 0, sizeof m);
+            m.mode = len & 3;
+            weir_send(weir_client_conn(cl), &m, data + pos, len);
+            if (weir_server_conn(sv, 0)) weir_send(weir_server_conn(sv, 0), &m, data + pos, len);
+            break;
+        }
+        case 6: {
+            size_t k = weir_server_poll(sv, sev, 8), i;
+            for (i = 0; i < k; i++)
+                if (sev[i].type == WEIR_SV_DISCONNECTED) weir_server_release(sv, sev[i].client);
+            weir_poll(weir_client_conn(cl), ev, 32);
+            if (weir_server_conn(sv, 0)) weir_poll(weir_server_conn(sv, 0), ev, 32);
+            break;
+        }
+        default:
+            if (len & 1) weir_client_close(cl);
+            else weir_server_disconnect(sv, len & 2 ? 0 : 1);
+            break;
+        }
+        pos += len;
+    }
+    return 0;
+}
