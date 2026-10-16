@@ -1,0 +1,138 @@
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+namespace Weir;
+
+/// <summary>
+/// One Weir connection. The native state lives in memory this object owns; nothing is
+/// allocated after construction. Events are polled into a native array and exposed as a
+/// span, so a frame costs a handful of native calls regardless of message count.
+/// </summary>
+public sealed unsafe class Connection : IDisposable
+{
+    private void* _mem;
+    private void* _conn;
+    private WeirEvent* _events;
+    private readonly int _eventCapacity;
+    private readonly byte* _recvBase;
+
+    static Connection()
+    {
+        NativeLibrary.SetDllImportResolver(typeof(Connection).Assembly, Resolve);
+    }
+
+    /// <summary>Honors WEIR_NATIVE_LIB so tests can point at a build directory.</summary>
+    private static IntPtr Resolve(string name, Assembly assembly, DllImportSearchPath? path)
+    {
+        if (name != Native.Lib) return IntPtr.Zero;
+        var explicitPath = Environment.GetEnvironmentVariable("WEIR_NATIVE_LIB");
+        return string.IsNullOrEmpty(explicitPath) ? IntPtr.Zero : NativeLibrary.Load(explicitPath);
+    }
+
+    public static WeirConfig DefaultConfig()
+    {
+        WeirConfig cfg;
+        Native.weir_config_default(&cfg);
+        return cfg;
+    }
+
+    public Connection(in WeirConfig config, ulong nowUs)
+    {
+        WeirConfig cfg = config;
+        nuint size = Native.weir_conn_size(&cfg);
+        if (size == 0) throw new ArgumentException("invalid configuration", nameof(config));
+        _mem = NativeMemory.AlignedAlloc(size, 16);
+        _conn = Native.weir_conn_init(_mem, size, &cfg, nowUs);
+        if (_conn == null)
+        {
+            NativeMemory.AlignedFree(_mem);
+            throw new ArgumentException("weir_conn_init failed", nameof(config));
+        }
+        _eventCapacity = checked((int)(cfg.MaxMessages + cfg.MaxRecvMessages));
+        _events = (WeirEvent*)NativeMemory.Alloc((nuint)_eventCapacity * (nuint)sizeof(WeirEvent));
+        _recvBase = Native.weir_recv_base(_conn);
+    }
+
+    public Result Send(DeliveryMode mode, ReadOnlySpan<byte> data, ulong tag = 0)
+    {
+        ThrowIfDisposed();
+        fixed (byte* p = data)
+        {
+            return (Result)Native.weir_send(_conn, (uint)mode, p, (nuint)data.Length, tag);
+        }
+    }
+
+    public Result Receive(ReadOnlySpan<byte> datagram, ulong nowUs)
+    {
+        ThrowIfDisposed();
+        fixed (byte* p = datagram)
+        {
+            return (Result)Native.weir_recv(_conn, p, (nuint)datagram.Length, nowUs);
+        }
+    }
+
+    /// <summary>Builds the next datagram into buffer. Returns 0 when there is nothing to send.</summary>
+    public int Emit(Span<byte> buffer, ulong nowUs)
+    {
+        ThrowIfDisposed();
+        fixed (byte* p = buffer)
+        {
+            return (int)Native.weir_emit(_conn, p, (nuint)buffer.Length, nowUs);
+        }
+    }
+
+    /// <summary>When to call Emit next: 0 for now, ulong.MaxValue when idle.</summary>
+    public ulong NextTimeoutUs
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return Native.weir_next_timeout(_conn);
+        }
+    }
+
+    /// <summary>
+    /// Drains pending events. The span and every message payload from the previous
+    /// Poll are invalid once this is called again.
+    /// </summary>
+    public ReadOnlySpan<WeirEvent> Poll()
+    {
+        ThrowIfDisposed();
+        nuint n = Native.weir_poll(_conn, _events, (nuint)_eventCapacity);
+        return new ReadOnlySpan<WeirEvent>(_events, (int)n);
+    }
+
+    /// <summary>Payload of a Message event, valid until the next Poll.</summary>
+    public ReadOnlySpan<byte> Payload(in WeirEvent e)
+    {
+        ThrowIfDisposed();
+        if (e.Type != EventType.Message) throw new ArgumentException("not a message event", nameof(e));
+        return new ReadOnlySpan<byte>(_recvBase + e.Offset, (int)e.Length);
+    }
+
+    public WeirStats Stats
+    {
+        get
+        {
+            ThrowIfDisposed();
+            WeirStats s;
+            Native.weir_stats_get(_conn, &s);
+            return s;
+        }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (_conn == null) throw new ObjectDisposedException(nameof(Connection));
+    }
+
+    public void Dispose()
+    {
+        if (_conn == null) return;
+        NativeMemory.Free(_events);
+        NativeMemory.AlignedFree(_mem);
+        _events = null;
+        _mem = null;
+        _conn = null;
+    }
+}

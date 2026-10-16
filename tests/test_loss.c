@@ -1,0 +1,286 @@
+/* Milestone test: every reliable message arrives, in order where ordered, with the
+ * link dropping half of all packets in both directions, plus reordering and a
+ * bandwidth-limited queue in some scenarios. Fully deterministic. */
+#include <stdlib.h>
+#include <string.h>
+
+#include "../ffi/weir.h"
+#include "../sim/sim.h"
+#include "check.h"
+
+#define MTU 1200
+
+/* C99 has no aligned_alloc; over-allocate and keep the original pointer for free(). */
+static void *alloc16(size_t size, void **raw)
+{
+    uint8_t *p = (uint8_t *)malloc(size + 16);
+    *raw = p;
+    return p ? (void *)(((uintptr_t)p + 15u) & ~(uintptr_t)15u) : NULL;
+}
+#define N_ORDERED 2000   /* A -> B reliable ordered, sizes up to 3000 bytes (fragmented) */
+#define N_UNORDERED 1000 /* B -> A reliable unordered */
+#define N_UNREL 1500     /* A -> B unreliable, tagged, every tag resolves exactly once */
+#define N_USEQ 1500      /* A -> B unreliable sequenced, delivered strictly increasing */
+#define TICK_US 10000
+#define MAX_TIME_US 600000000
+
+typedef struct scenario {
+    const char *name;
+    uint64_t seed;
+    sim_link_config link;
+} scenario;
+
+static sim_link link_ab, link_ba;
+
+static uint32_t msg_len(uint32_t mode, uint32_t idx)
+{
+    uint64_t s = idx * 0x9E3779B97F4A7C15ull + mode;
+    uint32_t h = (uint32_t)(s >> 33);
+    if (mode == WEIR_RELIABLE_ORDERED) return 4 + h % 3000;
+    if (mode == WEIR_RELIABLE_UNORDERED) return 4 + h % 1500;
+    return 4 + h % 900;
+}
+
+static void msg_fill(uint8_t *buf, uint32_t mode, uint32_t idx)
+{
+    uint32_t len = msg_len(mode, idx), i;
+    buf[0] = (uint8_t)idx;
+    buf[1] = (uint8_t)(idx >> 8);
+    buf[2] = (uint8_t)(idx >> 16);
+    buf[3] = (uint8_t)(idx >> 24);
+    for (i = 4; i < len; i++) buf[i] = (uint8_t)(idx * 31 + i * 7 + mode);
+}
+
+static uint32_t msg_idx(const uint8_t *b) { return b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24); }
+
+static int msg_check(const uint8_t *buf, uint32_t len, uint32_t mode, uint32_t idx)
+{
+    static uint8_t expect[4096];
+    if (len != msg_len(mode, idx)) return 0;
+    msg_fill(expect, mode, idx);
+    return memcmp(buf, expect, len) == 0;
+}
+
+typedef struct side {
+    weir_conn *c;
+    void *mem;
+    uint32_t sent[4];
+    uint32_t delivered[4];
+    uint32_t next_ordered; /* expected index for reliable ordered */
+    uint32_t last_useq;
+    int has_useq;
+    uint8_t seen_unordered[N_UNORDERED];
+    uint8_t unrel_resolved[N_UNREL];
+    uint8_t useq_resolved[N_USEQ];
+    uint32_t acked_reliable;
+    uint32_t errors;
+    uint32_t nospace; /* datagrams refused for lack of receive buffer */
+} side;
+
+static void side_open(side *s, uint8_t who)
+{
+    weir_config cfg;
+    size_t size;
+    void *mem;
+    weir_config_default(&cfg);
+    cfg.mtu = MTU;
+    /* A is the server: its id travels on every client packet; the server -> client
+     * direction uses a zero-length id. */
+    cfg.local_cid_len = who == 0 ? 8 : 0;
+    cfg.remote_cid_len = who == 0 ? 0 : 8;
+    memset(cfg.local_cid, who, 8);
+    memset(cfg.remote_cid, who ^ 1u, 8);
+    size = weir_conn_size(&cfg);
+    memset(s, 0, sizeof *s);
+    mem = alloc16(size, &s->mem);
+    s->c = weir_conn_init(mem, size, &cfg, 0);
+    CHECK(s->c != NULL);
+}
+
+static void side_poll(side *s, uint32_t who)
+{
+    weir_event ev[256];
+    size_t n, i;
+    const uint8_t *base = weir_recv_base(s->c);
+    n = weir_poll(s->c, ev, 256);
+    for (i = 0; i < n; i++) {
+        const weir_event *e = &ev[i];
+        if (e->type == WEIR_EV_MESSAGE) {
+            const uint8_t *d = base + e->offset;
+            uint32_t idx = e->length >= 4 ? msg_idx(d) : 0xffffffffu;
+            if (!msg_check(d, e->length, e->mode, idx)) {
+                s->errors++;
+                continue;
+            }
+            s->delivered[e->mode]++;
+            switch (e->mode) {
+            case WEIR_RELIABLE_ORDERED:
+                if (idx != s->next_ordered) s->errors++;
+                s->next_ordered = idx + 1;
+                break;
+            case WEIR_RELIABLE_UNORDERED:
+                if (idx >= N_UNORDERED || s->seen_unordered[idx]) s->errors++;
+                else s->seen_unordered[idx] = 1;
+                break;
+            case WEIR_UNRELIABLE_SEQUENCED:
+                if (s->has_useq && idx <= s->last_useq) s->errors++;
+                s->has_useq = 1;
+                s->last_useq = idx;
+                break;
+            default:
+                break;
+            }
+        } else if (e->type == WEIR_EV_ACKED || e->type == WEIR_EV_LOST) {
+            if (e->mode == WEIR_UNRELIABLE) {
+                if (e->tag >= N_UNREL || s->unrel_resolved[e->tag]) s->errors++;
+                else s->unrel_resolved[e->tag] = 1;
+            } else if (e->mode == WEIR_UNRELIABLE_SEQUENCED) {
+                if (e->tag >= N_USEQ || s->useq_resolved[e->tag]) s->errors++;
+                else s->useq_resolved[e->tag] = 1;
+            } else if (e->mode >= WEIR_RELIABLE_UNORDERED) {
+                if (e->type != WEIR_EV_ACKED) s->errors++;
+                s->acked_reliable++;
+            }
+        }
+    }
+    (void)who;
+}
+
+static void try_send(side *s, uint32_t mode, uint32_t limit, uint32_t per_tick)
+{
+    static uint8_t buf[4096];
+    uint32_t k;
+    for (k = 0; k < per_tick && s->sent[mode] < limit; k++) {
+        uint32_t idx = s->sent[mode];
+        msg_fill(buf, mode, idx);
+        if (weir_send(s->c, mode, buf, msg_len(mode, idx), idx) != WEIR_OK) break;
+        s->sent[mode]++;
+    }
+}
+
+static void pump(side *from, sim_link *link, uint64_t now)
+{
+    uint8_t buf[MTU];
+    size_t n;
+    while ((n = weir_emit(from->c, buf, sizeof buf, now)) > 0) CHECK(sim_link_push(link, now, buf, n) >= 0);
+}
+
+static void deliver(sim_link *link, side *to, uint64_t now)
+{
+    uint8_t buf[SIM_PACKET_MAX];
+    size_t n;
+    while ((n = sim_link_pop(link, now, buf, sizeof buf)) > 0)
+        if (weir_recv(to->c, buf, n, now) == WEIR_E_NOSPACE) to->nospace++;
+}
+
+static int run_scenario(const scenario *sc)
+{
+    side a, b;
+    uint64_t now = 0;
+    uint32_t i, done = 0;
+    weir_stats sa, sb;
+    int before = check_failures;
+    int progress = getenv("WEIR_TEST_PROGRESS") != NULL;
+    side_open(&a, 0);
+    side_open(&b, 1);
+    sim_link_init(&link_ab, &sc->link, sc->seed);
+    sim_link_init(&link_ba, &sc->link, sc->seed ^ 0xABCDEFull);
+    while (now < MAX_TIME_US) {
+        now += TICK_US;
+        try_send(&a, WEIR_RELIABLE_ORDERED, N_ORDERED, 4);
+        try_send(&a, WEIR_UNRELIABLE, N_UNREL, 2);
+        try_send(&a, WEIR_UNRELIABLE_SEQUENCED, N_USEQ, 2);
+        try_send(&b, WEIR_RELIABLE_UNORDERED, N_UNORDERED, 2);
+        pump(&a, &link_ab, now);
+        pump(&b, &link_ba, now);
+        deliver(&link_ab, &b, now);
+        deliver(&link_ba, &a, now);
+        side_poll(&a, 0);
+        side_poll(&b, 1);
+        done = b.delivered[WEIR_RELIABLE_ORDERED] == N_ORDERED && a.delivered[WEIR_RELIABLE_UNORDERED] == N_UNORDERED &&
+               a.acked_reliable == N_ORDERED && b.acked_reliable == N_UNORDERED;
+        if (done) {
+            uint32_t resolved = 0;
+            for (i = 0; i < N_UNREL; i++) resolved += a.unrel_resolved[i];
+            for (i = 0; i < N_USEQ; i++) resolved += a.useq_resolved[i];
+            if (resolved == N_UNREL + N_USEQ) break;
+        }
+        if (progress && now % 10000000 == 0) {
+            weir_stats_get(a.c, &sa);
+            printf("  %s t=%3llus ordered=%u unordered=%u sent=%llu acked=%llu lost=%llu queued=%u\n", sc->name,
+                   (unsigned long long)(now / 1000000), b.delivered[WEIR_RELIABLE_ORDERED],
+                   a.delivered[WEIR_RELIABLE_UNORDERED], (unsigned long long)sa.packets_sent,
+                   (unsigned long long)sa.packets_acked, (unsigned long long)sa.packets_lost, sa.queued_bytes);
+        }
+    }
+    weir_stats_get(a.c, &sa);
+    weir_stats_get(b.c, &sb);
+    printf("%-16s t=%6.1fs  A: sent=%llu acked=%llu lost=%llu payload=%llu srtt=%llums  B: ordered=%u/%u "
+           "nospace=%u  A: unordered=%u/%u  link loss=%llu/%llu qdrop=%llu\n",
+           sc->name, (double)now / 1e6, (unsigned long long)sa.packets_sent, (unsigned long long)sa.packets_acked,
+           (unsigned long long)sa.packets_lost, (unsigned long long)sa.payload_bytes_sent,
+           (unsigned long long)sa.smoothed_rtt_us / 1000, b.delivered[WEIR_RELIABLE_ORDERED], N_ORDERED, b.nospace,
+           a.delivered[WEIR_RELIABLE_UNORDERED], N_UNORDERED, (unsigned long long)link_ab.lost,
+           (unsigned long long)link_ab.pushed, (unsigned long long)link_ab.queue_dropped);
+    CHECK(done);
+    CHECK_EQ(a.errors, 0);
+    CHECK_EQ(b.errors, 0);
+    CHECK_EQ(b.delivered[WEIR_RELIABLE_ORDERED], N_ORDERED);
+    CHECK_EQ(b.next_ordered, N_ORDERED);
+    CHECK_EQ(a.delivered[WEIR_RELIABLE_UNORDERED], N_UNORDERED);
+    CHECK_EQ(sa.queued_bytes, 0);
+    CHECK_EQ(sb.queued_bytes, 0);
+    CHECK(b.delivered[WEIR_UNRELIABLE] <= N_UNREL);
+    CHECK(b.delivered[WEIR_UNRELIABLE_SEQUENCED] <= N_USEQ);
+    if (sc->link.loss_permille == 0 && sc->link.bandwidth_bps == 0) {
+        CHECK_EQ(b.delivered[WEIR_UNRELIABLE], N_UNREL);
+        if (sc->link.jitter_us == 0) { /* reordering drops stale sequenced messages and may look like loss */
+            CHECK_EQ(b.delivered[WEIR_UNRELIABLE_SEQUENCED], N_USEQ);
+            CHECK_EQ(sa.packets_lost, 0);
+        }
+    } else {
+        CHECK(sa.packets_lost > 0);
+    }
+    /* Once the trailing probes for lost acks are done the link goes quiet: no ack
+     * ping-pong, no keepalive traffic. Probe backoff can stretch over several seconds. */
+    {
+        uint64_t end = now + 13000000, quiet_start = now + 10000000;
+        uint64_t sent_a = 0, sent_b = 0;
+        while (now < end) {
+            now += TICK_US;
+            if (now == quiet_start) {
+                weir_stats_get(a.c, &sa);
+                weir_stats_get(b.c, &sb);
+                sent_a = sa.packets_sent;
+                sent_b = sb.packets_sent;
+            }
+            pump(&a, &link_ab, now);
+            pump(&b, &link_ba, now);
+            deliver(&link_ab, &b, now);
+            deliver(&link_ba, &a, now);
+        }
+        weir_stats_get(a.c, &sa);
+        weir_stats_get(b.c, &sb);
+        CHECK_EQ(sa.packets_sent, sent_a);
+        CHECK_EQ(sb.packets_sent, sent_b);
+    }
+    free(a.mem);
+    free(b.mem);
+    return check_failures - before;
+}
+
+int main(void)
+{
+    static const scenario scenarios[] = {
+        {"loss50", 1, {40000, 20000, 500, 0, 0}},
+        {"loss50-seed2", 2, {40000, 20000, 500, 0, 0}},
+        {"loss50-lan", 3, {1000, 500, 500, 0, 0}},
+        {"loss50-highrtt", 4, {150000, 50000, 500, 0, 0}},
+        {"loss30-bw2m", 5, {30000, 5000, 300, 2000000, 20000}},
+        {"reorder-only", 6, {40000, 20000, 0, 0, 0}},
+        {"lossless", 7, {40000, 0, 0, 0, 0}},
+    };
+    size_t i;
+    for (i = 0; i < sizeof scenarios / sizeof scenarios[0]; i++) run_scenario(&scenarios[i]);
+    return check_done("test_loss");
+}

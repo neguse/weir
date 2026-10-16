@@ -1,0 +1,1053 @@
+/* Connection state machine: send queues, packet tracking, ack ranges,
+ * RACK/PTO loss detection, reassembly and ordered delivery.
+ * Freestanding C99: no allocation after init, no floating point, no recursion. */
+#include "weir_internal.h"
+
+#define ALIGN16(x) (((x) + (size_t)15) & ~(size_t)15)
+#define WEIR_ACK_RESERVE 128     /* ACK bytes kept in every data packet */
+#define WEIR_MSG_OVERHEAD_MAX 20 /* largest MSG frame header: type, len, seq, total, count, index */
+#define WEIR_PTO_PROBES 2        /* ack-eliciting packets sent per probe timeout */
+#define WEIR_MIN_MTU 256
+
+enum { CH_FREE = 0, CH_QUEUED = 1, CH_INFLIGHT = 2 };
+enum { Q_NONE = 0, Q_RESEND = 1, Q_FRESH = 2 };
+enum { PK_EMPTY = 0, PK_INFLIGHT = 1, PK_ACKED = 2 };
+enum { RA_FREE = 0, RA_LIVE = 1, RA_HANDED = 2 };
+enum { RS_EMPTY = 0, RS_PARTIAL = 1, RS_COMPLETE = 2, RS_DELIVERED = 3 };
+
+typedef struct chunk {
+    uint64_t last_pn;
+    uint64_t serial; /* send order; resends go out oldest first */
+    uint32_t msg;
+    uint32_t gen;
+    uint32_t off;
+    uint32_t len;
+    uint32_t prev; /* send queue, or free list through next */
+    uint32_t next;
+    uint8_t state;
+    uint8_t queue;
+} chunk;
+
+typedef struct msg {
+    uint64_t tag;
+    uint64_t seq;
+    uint32_t buf_off;
+    uint32_t len;
+    uint32_t frag_size;
+    uint32_t chunks_total;
+    uint32_t chunks_done;
+    uint32_t prev; /* live list in allocation order, or free list through next */
+    uint32_t next;
+    uint8_t mode;
+    uint8_t live;
+} msg;
+
+typedef struct sent {
+    uint64_t pn;
+    uint64_t time_sent;
+    uint64_t ref_first;
+    uint32_t ref_count;
+    uint16_t size;
+    uint8_t state;
+} sent;
+
+typedef struct ref {
+    uint32_t chunk;
+    uint32_t gen;
+} ref;
+
+typedef struct ralloc {
+    uint32_t off;
+    uint32_t len;
+    uint32_t prev; /* live list in allocation order, or free list through next */
+    uint32_t next;
+    uint8_t state;
+} ralloc;
+
+typedef struct rslot {
+    uint32_t alloc;
+    uint32_t len;
+    uint16_t frag_count;
+    uint16_t frag_done;
+    uint8_t state;
+    uint8_t bitmap[WEIR_MAX_FRAGMENTS / 8];
+} rslot;
+
+typedef struct queue {
+    uint32_t head;
+    uint32_t tail;
+} queue;
+
+struct weir_conn {
+    weir_config cfg;
+    uint32_t max_chunk;
+    uint32_t gen_counter;
+    uint32_t queued_bytes;
+    uint64_t serial_counter;
+
+    uint8_t *sbuf;
+    uint32_t sbuf_cap;
+    uint32_t sbuf_head;
+    msg *msgs;
+    uint32_t msg_cap;
+    uint32_t msg_free;
+    uint32_t msg_live_head;
+    uint32_t msg_live_tail;
+    chunk *chunks;
+    uint32_t chunk_cap;
+    uint32_t chunk_free;
+    uint32_t chunk_free_count;
+    queue q_resend;
+    queue q_fresh;
+    sent *sent;
+    uint32_t sent_cap;
+    uint64_t sent_tail;
+    uint64_t next_pn;
+    ref *refs;
+    uint32_t ref_cap;
+    uint64_t ref_head;
+    uint64_t ref_tail;
+    uint64_t next_seq[4];
+
+    bool has_acked;
+    uint64_t largest_acked;
+    bool has_rtt;
+    uint64_t srtt;
+    uint64_t rttvar;
+    uint64_t min_rtt;
+    uint64_t latest_rtt;
+    uint64_t loss_timer;
+    uint64_t pto_timer;
+    uint64_t last_ae_sent;
+    uint32_t pto_count;
+    uint32_t inflight_ae;
+    uint32_t probes_pending;
+
+    uint8_t *rbuf;
+    uint32_t rbuf_cap;
+    uint32_t rbuf_head;
+    ralloc *rallocs;
+    uint32_t ralloc_cap;
+    uint32_t ralloc_free;
+    uint32_t ralloc_live_head;
+    uint32_t ralloc_live_tail;
+    rslot *rslots[2];
+    uint64_t rwin_base[2];
+    uint32_t rwin;
+    bool has_useq;
+    uint64_t last_useq;
+    weir_rangeset recvd;
+    bool has_recv_pn;
+    uint64_t largest_recv_pn;
+    uint64_t largest_recv_time;
+    bool ack_pending;
+    uint64_t ack_timer;
+    uint32_t ae_unacked;
+
+    weir_event *ev;
+    uint32_t *ev_alloc;
+    uint32_t ev_cap;
+    uint64_t ev_head;
+    uint64_t ev_tail;
+    uint32_t ev_reserved;
+
+    weir_stats st;
+};
+
+typedef struct layout {
+    size_t total;
+    size_t sbuf, msgs, chunks, sent, refs, rbuf, rallocs, rslots0, rslots1, ev, ev_alloc;
+    uint32_t ev_cap;
+} layout;
+
+static uint64_t umax(uint64_t a, uint64_t b) { return a > b ? a : b; }
+static uint64_t umin(uint64_t a, uint64_t b) { return a < b ? a : b; }
+
+static uint32_t header_max(const weir_config *cfg) { return 1u + cfg->remote_cid_len + 4u; }
+
+static bool compute_layout(const weir_config *cfg, layout *L)
+{
+    size_t o = ALIGN16(sizeof(struct weir_conn));
+    if (cfg->local_cid_len > WEIR_CID_MAX || cfg->remote_cid_len > WEIR_CID_MAX) return false;
+    if (cfg->mtu < WEIR_MIN_MTU) return false;
+    if (cfg->send_bytes == 0 || cfg->recv_bytes == 0 || cfg->max_messages == 0 || cfg->max_chunks == 0 ||
+        cfg->max_sent_packets < 2 || cfg->max_sent_refs == 0 || cfg->max_recv_messages == 0)
+        return false;
+    if (cfg->max_messages > (1u << 24) || cfg->max_recv_messages > (1u << 24) || cfg->max_chunks > (1u << 24) ||
+        cfg->max_sent_packets > (1u << 24) || cfg->max_sent_refs > (1u << 24))
+        return false;
+    if (cfg->packet_threshold == 0 || cfg->time_threshold_num < 8 || cfg->granularity_us == 0 ||
+        cfg->initial_rtt_us == 0 || cfg->pto_backoff_max > 16)
+        return false;
+    L->sbuf = o;
+    o += ALIGN16(cfg->send_bytes);
+    L->msgs = o;
+    o += ALIGN16(sizeof(msg) * cfg->max_messages);
+    L->chunks = o;
+    o += ALIGN16(sizeof(chunk) * cfg->max_chunks);
+    L->sent = o;
+    o += ALIGN16(sizeof(sent) * cfg->max_sent_packets);
+    L->refs = o;
+    o += ALIGN16(sizeof(ref) * cfg->max_sent_refs);
+    L->rbuf = o;
+    o += ALIGN16(cfg->recv_bytes);
+    L->rallocs = o;
+    o += ALIGN16(sizeof(ralloc) * cfg->max_recv_messages);
+    L->rslots0 = o;
+    o += ALIGN16(sizeof(rslot) * cfg->max_messages);
+    L->rslots1 = o;
+    o += ALIGN16(sizeof(rslot) * cfg->max_messages);
+    L->ev_cap = cfg->max_messages + cfg->max_recv_messages;
+    L->ev = o;
+    o += ALIGN16(sizeof(weir_event) * L->ev_cap);
+    L->ev_alloc = o;
+    o += ALIGN16(sizeof(uint32_t) * L->ev_cap);
+    L->total = o;
+    return true;
+}
+
+void weir_config_default(weir_config *cfg)
+{
+    memset(cfg, 0, sizeof *cfg);
+    cfg->mtu = 1200;
+    cfg->send_bytes = 256u * 1024u;
+    cfg->recv_bytes = 256u * 1024u;
+    cfg->max_messages = 1024;
+    cfg->max_chunks = 2048;
+    cfg->max_sent_packets = 1024;
+    cfg->max_sent_refs = 4096;
+    cfg->max_recv_messages = 2048;
+    cfg->initial_rtt_us = 100000;
+    cfg->max_ack_delay_us = 10000;
+    cfg->granularity_us = 1000;
+    cfg->packet_threshold = 3;
+    cfg->time_threshold_num = 9;
+    cfg->pto_backoff_max = 3;
+}
+
+size_t weir_conn_size(const weir_config *cfg)
+{
+    layout L;
+    if (!cfg || !compute_layout(cfg, &L)) return 0;
+    return L.total;
+}
+
+weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uint64_t now_us)
+{
+    layout L;
+    weir_conn *c;
+    uint32_t i;
+    uint8_t *base = (uint8_t *)mem;
+    if (!mem || !cfg || !compute_layout(cfg, &L) || mem_len < L.total) return NULL;
+    if (((uintptr_t)mem & 15u) != 0) return NULL;
+    memset(mem, 0, L.total);
+    c = (weir_conn *)mem;
+    c->cfg = *cfg;
+    c->max_chunk = cfg->mtu - header_max(cfg) - WEIR_ACK_RESERVE - WEIR_MSG_OVERHEAD_MAX;
+    c->sbuf = base + L.sbuf;
+    c->sbuf_cap = cfg->send_bytes;
+    c->msgs = (msg *)(base + L.msgs);
+    c->msg_cap = cfg->max_messages;
+    for (i = 0; i < c->msg_cap; i++) c->msgs[i].next = i + 1 < c->msg_cap ? i + 1 : WEIR_NONE;
+    c->msg_free = 0;
+    c->msg_live_head = c->msg_live_tail = WEIR_NONE;
+    c->chunks = (chunk *)(base + L.chunks);
+    c->chunk_cap = cfg->max_chunks;
+    for (i = 0; i < c->chunk_cap; i++) c->chunks[i].next = i + 1 < c->chunk_cap ? i + 1 : WEIR_NONE;
+    c->chunk_free = 0;
+    c->chunk_free_count = c->chunk_cap;
+    c->q_resend.head = c->q_resend.tail = WEIR_NONE;
+    c->q_fresh.head = c->q_fresh.tail = WEIR_NONE;
+    c->sent = (sent *)(base + L.sent);
+    c->sent_cap = cfg->max_sent_packets;
+    c->refs = (ref *)(base + L.refs);
+    c->ref_cap = cfg->max_sent_refs;
+    c->srtt = cfg->initial_rtt_us;
+    c->rttvar = cfg->initial_rtt_us / 2;
+    c->min_rtt = WEIR_NO_TIME;
+    c->loss_timer = WEIR_NO_TIME;
+    c->pto_timer = WEIR_NO_TIME;
+    c->last_ae_sent = now_us;
+    c->rbuf = base + L.rbuf;
+    c->rbuf_cap = cfg->recv_bytes;
+    c->rallocs = (ralloc *)(base + L.rallocs);
+    c->ralloc_cap = cfg->max_recv_messages;
+    for (i = 0; i < c->ralloc_cap; i++) c->rallocs[i].next = i + 1 < c->ralloc_cap ? i + 1 : WEIR_NONE;
+    c->ralloc_free = 0;
+    c->ralloc_live_head = c->ralloc_live_tail = WEIR_NONE;
+    c->rslots[0] = (rslot *)(base + L.rslots0);
+    c->rslots[1] = (rslot *)(base + L.rslots1);
+    c->rwin = cfg->max_messages;
+    c->ack_timer = WEIR_NO_TIME;
+    c->ev = (weir_event *)(base + L.ev);
+    c->ev_alloc = (uint32_t *)(base + L.ev_alloc);
+    c->ev_cap = L.ev_cap;
+    return c;
+}
+
+/* ---- byte rings: contiguous allocation; the oldest live record is the tail ---- */
+
+static bool ring_alloc(uint32_t cap, uint32_t head, uint32_t tail, bool empty, uint32_t len, uint32_t *off,
+                       uint32_t *new_head)
+{
+    if (empty) {
+        if (len > cap) return false;
+        *off = 0;
+        *new_head = len;
+        return true;
+    }
+    if (head >= tail) {
+        if (cap - head >= len) {
+            *off = head;
+            *new_head = head + len;
+            return true;
+        }
+        if (tail > len) {
+            *off = 0;
+            *new_head = len;
+            return true;
+        }
+        return false;
+    }
+    if (tail - head > len) {
+        *off = head;
+        *new_head = head + len;
+        return true;
+    }
+    return false;
+}
+
+/* ---- events ---- */
+
+static bool ev_reserve(weir_conn *c)
+{
+    if ((c->ev_head - c->ev_tail) + c->ev_reserved >= c->ev_cap) return false;
+    c->ev_reserved++;
+    return true;
+}
+
+static void ev_push(weir_conn *c, uint32_t type, uint32_t mode, uint64_t tag, uint32_t off, uint32_t len,
+                    uint32_t alloc)
+{
+    weir_event *e = &c->ev[c->ev_head % c->ev_cap];
+    e->type = type;
+    e->mode = mode;
+    e->tag = tag;
+    e->offset = off;
+    e->length = len;
+    c->ev_alloc[c->ev_head % c->ev_cap] = alloc;
+    c->ev_head++;
+    c->ev_reserved--;
+}
+
+/* ---- send side bookkeeping ---- */
+
+static queue *queue_of(weir_conn *c, uint8_t q) { return q == Q_RESEND ? &c->q_resend : &c->q_fresh; }
+
+static void queue_push(weir_conn *c, uint8_t q, uint32_t idx)
+{
+    queue *Q = queue_of(c, q);
+    chunk *ch = &c->chunks[idx];
+    ch->queue = q;
+    ch->next = WEIR_NONE;
+    ch->prev = Q->tail;
+    if (Q->tail != WEIR_NONE) c->chunks[Q->tail].next = idx;
+    else Q->head = idx;
+    Q->tail = idx;
+}
+
+/* Inserts by serial so the chunk the receiver is waiting for goes out first. Lost
+ * chunks are detected roughly in send order, so the walk from the tail is short. */
+static void queue_push_sorted(weir_conn *c, uint8_t q, uint32_t idx)
+{
+    queue *Q = queue_of(c, q);
+    chunk *ch = &c->chunks[idx];
+    uint32_t at = Q->tail;
+    while (at != WEIR_NONE && c->chunks[at].serial > ch->serial) at = c->chunks[at].prev;
+    if (at == Q->tail) {
+        queue_push(c, q, idx);
+        return;
+    }
+    ch->queue = q;
+    ch->prev = at;
+    if (at == WEIR_NONE) {
+        ch->next = Q->head;
+        Q->head = idx;
+    } else {
+        ch->next = c->chunks[at].next;
+        c->chunks[at].next = idx;
+    }
+    c->chunks[ch->next].prev = idx;
+}
+
+static void queue_remove(weir_conn *c, uint32_t idx)
+{
+    chunk *ch = &c->chunks[idx];
+    queue *Q;
+    if (ch->queue == Q_NONE) return;
+    Q = queue_of(c, ch->queue);
+    if (ch->prev != WEIR_NONE) c->chunks[ch->prev].next = ch->next;
+    else Q->head = ch->next;
+    if (ch->next != WEIR_NONE) c->chunks[ch->next].prev = ch->prev;
+    else Q->tail = ch->prev;
+    ch->queue = Q_NONE;
+    ch->prev = ch->next = WEIR_NONE;
+}
+
+static void chunk_release(weir_conn *c, uint32_t ci)
+{
+    chunk *ch = &c->chunks[ci];
+    queue_remove(c, ci);
+    ch->state = CH_FREE;
+    ch->next = c->chunk_free;
+    c->chunk_free = ci;
+    c->chunk_free_count++;
+}
+
+static void msg_finish(weir_conn *c, uint32_t mi, uint32_t ev_type)
+{
+    msg *m = &c->msgs[mi];
+    m->live = 0;
+    c->queued_bytes -= m->len;
+    ev_push(c, ev_type, m->mode, m->tag, 0, 0, WEIR_NONE);
+    if (m->prev != WEIR_NONE) c->msgs[m->prev].next = m->next;
+    else c->msg_live_head = m->next;
+    if (m->next != WEIR_NONE) c->msgs[m->next].prev = m->prev;
+    else c->msg_live_tail = m->prev;
+    m->next = c->msg_free;
+    c->msg_free = mi;
+    if (c->msg_live_head == WEIR_NONE) c->sbuf_head = 0;
+}
+
+static void chunk_acked(weir_conn *c, uint32_t ci)
+{
+    chunk *ch = &c->chunks[ci];
+    uint32_t mi = ch->msg;
+    msg *m = &c->msgs[mi];
+    if (ch->state == CH_FREE) return;
+    chunk_release(c, ci);
+    m->chunks_done++;
+    if (m->chunks_done == m->chunks_total) msg_finish(c, mi, WEIR_EV_ACKED);
+}
+
+static void chunk_lost(weir_conn *c, uint32_t ci, uint64_t pn)
+{
+    chunk *ch = &c->chunks[ci];
+    uint32_t mi = ch->msg;
+    if (ch->state != CH_INFLIGHT || ch->last_pn != pn) return;
+    if (c->msgs[mi].mode >= WEIR_RELIABLE_UNORDERED) {
+        ch->state = CH_QUEUED;
+        queue_push_sorted(c, Q_RESEND, ci);
+    } else {
+        chunk_release(c, ci);
+        msg_finish(c, mi, WEIR_EV_LOST);
+    }
+}
+
+static void advance_sent_tail(weir_conn *c)
+{
+    while (c->sent_tail < c->next_pn) {
+        sent *s = &c->sent[c->sent_tail % c->sent_cap];
+        if (s->state == PK_INFLIGHT && s->pn == c->sent_tail) break;
+        c->sent_tail++;
+    }
+    if (c->sent_tail < c->next_pn) c->ref_tail = c->sent[c->sent_tail % c->sent_cap].ref_first;
+    else c->ref_tail = c->ref_head;
+}
+
+static void packet_resolved(weir_conn *c, sent *s, bool acked)
+{
+    uint64_t i;
+    s->state = PK_EMPTY;
+    c->inflight_ae--;
+    for (i = 0; i < s->ref_count; i++) {
+        ref *r = &c->refs[(s->ref_first + i) % c->ref_cap];
+        if (c->chunks[r->chunk].gen != r->gen) continue;
+        if (acked) chunk_acked(c, r->chunk);
+        else chunk_lost(c, r->chunk, s->pn);
+    }
+    if (acked) c->st.packets_acked++;
+    else c->st.packets_lost++;
+}
+
+static void set_pto_timer(weir_conn *c)
+{
+    uint64_t pto;
+    uint32_t shift = c->pto_count > c->cfg.pto_backoff_max ? c->cfg.pto_backoff_max : c->pto_count;
+    if (c->inflight_ae == 0) {
+        c->pto_timer = WEIR_NO_TIME;
+        return;
+    }
+    pto = c->srtt + umax(4 * c->rttvar, c->cfg.granularity_us) + c->cfg.max_ack_delay_us;
+    c->pto_timer = c->last_ae_sent + (pto << shift);
+}
+
+static void detect_lost(weir_conn *c, uint64_t now)
+{
+    uint64_t loss_delay, lost_send_time, pn;
+    c->loss_timer = WEIR_NO_TIME;
+    if (!c->has_acked) return;
+    loss_delay = umax(c->srtt, c->latest_rtt) * c->cfg.time_threshold_num / 8;
+    loss_delay = umax(loss_delay, c->cfg.granularity_us);
+    lost_send_time = now > loss_delay ? now - loss_delay : 0;
+    for (pn = c->sent_tail; pn < c->next_pn && pn < c->largest_acked; pn++) {
+        sent *s = &c->sent[pn % c->sent_cap];
+        if (s->state != PK_INFLIGHT || s->pn != pn) continue;
+        if (s->time_sent <= lost_send_time || c->largest_acked >= pn + c->cfg.packet_threshold) {
+            packet_resolved(c, s, false);
+        } else {
+            c->loss_timer = umin(c->loss_timer, s->time_sent + loss_delay);
+        }
+    }
+    advance_sent_tail(c);
+    set_pto_timer(c);
+}
+
+static void update_rtt(weir_conn *c, uint64_t latest, uint64_t ack_delay)
+{
+    uint64_t adjusted;
+    c->latest_rtt = latest;
+    if (!c->has_rtt) {
+        c->has_rtt = true;
+        c->min_rtt = latest;
+        c->srtt = latest;
+        c->rttvar = latest / 2;
+        return;
+    }
+    c->min_rtt = umin(c->min_rtt, latest);
+    ack_delay = umin(ack_delay, c->cfg.max_ack_delay_us);
+    adjusted = latest;
+    if (latest >= c->min_rtt + ack_delay) adjusted = latest - ack_delay;
+    c->rttvar = (3 * c->rttvar + (c->srtt > adjusted ? c->srtt - adjusted : adjusted - c->srtt)) / 4;
+    c->srtt = (7 * c->srtt + adjusted) / 8;
+}
+
+/* Returns -1 if the frame is malformed. Acked packets are resolved in ascending
+ * order so the application sees events in send order. */
+static int process_ack(weir_conn *c, const uint8_t *body, size_t len, uint64_t now)
+{
+    weir_ack_reader rd;
+    uint64_t lo, hi, pn;
+    bool newly = false;
+    bool largest_is_new = false;
+    uint64_t largest_time = 0;
+    int rc;
+    if (weir_ack_open(&rd, body, len) != 0) return -1;
+    if (rd.largest >= c->next_pn) return -1;
+    while ((rc = weir_ack_next(&rd, &lo, &hi)) == 1) {
+        if (hi >= c->next_pn) hi = c->next_pn - 1;
+        if (lo < c->sent_tail) lo = c->sent_tail;
+        for (pn = lo; pn <= hi && lo <= hi; pn++) {
+            sent *s = &c->sent[pn % c->sent_cap];
+            if (s->state == PK_INFLIGHT && s->pn == pn) s->state = PK_ACKED;
+        }
+    }
+    if (rc < 0) return -1;
+    for (pn = c->sent_tail; pn < c->next_pn; pn++) {
+        sent *s = &c->sent[pn % c->sent_cap];
+        if (s->state != PK_ACKED || s->pn != pn) continue;
+        newly = true;
+        largest_is_new = (pn == rd.largest);
+        largest_time = s->time_sent;
+        packet_resolved(c, s, true);
+    }
+    if (!c->has_acked || rd.largest > c->largest_acked) {
+        c->has_acked = true;
+        c->largest_acked = rd.largest;
+    }
+    if (!newly) return 0;
+    if (largest_is_new) update_rtt(c, now > largest_time ? now - largest_time : 0, rd.ack_delay_us);
+    c->pto_count = 0;
+    c->probes_pending = 0;
+    detect_lost(c, now);
+    return 0;
+}
+
+static void run_timers(weir_conn *c, uint64_t now)
+{
+    if (c->loss_timer != WEIR_NO_TIME && c->loss_timer <= now) detect_lost(c, now);
+    if (c->pto_timer != WEIR_NO_TIME && c->pto_timer <= now) {
+        c->pto_timer = WEIR_NO_TIME;
+        c->pto_count++;
+        c->st.pto_count++;
+        c->probes_pending = WEIR_PTO_PROBES;
+    }
+}
+
+/* ---- weir_send ---- */
+
+int weir_send(weir_conn *c, uint32_t mode, const void *data, size_t len, uint64_t tag)
+{
+    uint32_t nchunks, off, new_head, i, mi;
+    uint32_t len32 = (uint32_t)len;
+    msg *m;
+    bool reliable;
+    if (!c || mode > WEIR_RELIABLE_ORDERED || (len > 0 && !data)) return WEIR_E_INVALID;
+    if (len > UINT32_MAX) return WEIR_E_TOOBIG;
+    reliable = mode >= WEIR_RELIABLE_UNORDERED;
+    if (!reliable && len32 > c->max_chunk) return WEIR_E_TOOBIG;
+    nchunks = len32 == 0 ? 1 : (len32 + c->max_chunk - 1) / c->max_chunk;
+    if (nchunks > WEIR_MAX_FRAGMENTS) return WEIR_E_TOOBIG;
+    if (c->msg_free == WEIR_NONE || c->chunk_free_count < nchunks) return WEIR_E_NOSPACE;
+    if (!ring_alloc(c->sbuf_cap, c->sbuf_head,
+                    c->msg_live_head == WEIR_NONE ? 0 : c->msgs[c->msg_live_head].buf_off,
+                    c->msg_live_head == WEIR_NONE, len32, &off, &new_head))
+        return WEIR_E_NOSPACE;
+    if (!ev_reserve(c)) return WEIR_E_NOSPACE;
+    c->sbuf_head = new_head;
+    if (len32 > 0) memcpy(c->sbuf + off, data, len32);
+    mi = c->msg_free;
+    m = &c->msgs[mi];
+    c->msg_free = m->next;
+    m->tag = tag;
+    m->seq = mode == WEIR_UNRELIABLE ? 0 : c->next_seq[mode]++;
+    m->buf_off = off;
+    m->len = len32;
+    m->frag_size = c->max_chunk;
+    m->chunks_total = nchunks;
+    m->chunks_done = 0;
+    m->mode = (uint8_t)mode;
+    m->live = 1;
+    m->prev = c->msg_live_tail;
+    m->next = WEIR_NONE;
+    if (c->msg_live_tail != WEIR_NONE) c->msgs[c->msg_live_tail].next = mi;
+    else c->msg_live_head = mi;
+    c->msg_live_tail = mi;
+    for (i = 0; i < nchunks; i++) {
+        uint32_t ci = c->chunk_free;
+        chunk *ch = &c->chunks[ci];
+        c->chunk_free = ch->next;
+        c->chunk_free_count--;
+        ch->msg = mi;
+        ch->gen = ++c->gen_counter;
+        ch->off = i * c->max_chunk;
+        ch->len = (i + 1 == nchunks) ? len32 - ch->off : c->max_chunk;
+        ch->last_pn = 0;
+        ch->serial = ++c->serial_counter;
+        ch->state = CH_QUEUED;
+        ch->queue = Q_NONE;
+        queue_push(c, Q_FRESH, ci);
+    }
+    c->queued_bytes += len32;
+    c->st.messages_sent++;
+    return WEIR_OK;
+}
+
+/* ---- weir_emit ---- */
+
+static bool sent_ring_full(const weir_conn *c) { return c->next_pn - c->sent_tail >= c->sent_cap; }
+static bool refs_full(const weir_conn *c) { return c->ref_head - c->ref_tail >= c->ref_cap; }
+
+static void force_lose_oldest(weir_conn *c)
+{
+    sent *s = &c->sent[c->sent_tail % c->sent_cap];
+    if (s->state == PK_INFLIGHT && s->pn == c->sent_tail) packet_resolved(c, s, false);
+    advance_sent_tail(c);
+    set_pto_timer(c);
+}
+
+static size_t write_chunk_frame(weir_conn *c, uint8_t *out, size_t cap, uint32_t ci)
+{
+    chunk *ch = &c->chunks[ci];
+    msg *m = &c->msgs[ch->msg];
+    bool frag = m->chunks_total > 1;
+    uint8_t type = WEIR_FR_MSG;
+    size_t body = ch->len, n, pos;
+    if (m->mode == WEIR_UNRELIABLE_SEQUENCED || m->mode == WEIR_RELIABLE_ORDERED) type |= WEIR_FR_MSG_ORDERED;
+    if (m->mode >= WEIR_RELIABLE_UNORDERED) type |= WEIR_FR_MSG_RELIABLE;
+    if (frag) type |= WEIR_FR_MSG_FRAGMENT;
+    if (m->mode != WEIR_UNRELIABLE) body += weir_varint_size(m->seq);
+    if (frag)
+        body += weir_varint_size(m->len) + weir_varint_size(m->chunks_total) +
+                weir_varint_size(ch->off / m->frag_size);
+    n = 1 + weir_varint_size(body) + body;
+    if (n > cap) return 0;
+    out[0] = type;
+    pos = 1 + weir_varint_write(out + 1, cap - 1, body);
+    if (m->mode != WEIR_UNRELIABLE) pos += weir_varint_write(out + pos, cap - pos, m->seq);
+    if (frag) {
+        pos += weir_varint_write(out + pos, cap - pos, m->len);
+        pos += weir_varint_write(out + pos, cap - pos, m->chunks_total);
+        pos += weir_varint_write(out + pos, cap - pos, ch->off / m->frag_size);
+    }
+    memcpy(out + pos, c->sbuf + m->buf_off + ch->off, ch->len);
+    return pos + ch->len;
+}
+
+/* The oldest in-flight reliable chunk, to carry in a probe. */
+static uint32_t probe_candidate(weir_conn *c)
+{
+    uint32_t i, best = WEIR_NONE;
+    for (i = 0; i < c->chunk_cap; i++) {
+        chunk *ch = &c->chunks[i];
+        if (ch->state != CH_INFLIGHT || c->msgs[ch->msg].mode < WEIR_RELIABLE_UNORDERED) continue;
+        if (best == WEIR_NONE || ch->serial < c->chunks[best].serial) best = i;
+    }
+    return best;
+}
+
+size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
+{
+    uint8_t *out = (uint8_t *)out_v;
+    bool have_data, ack_due, ack_eliciting = false;
+    size_t pos, limit, n;
+    unsigned pn_len;
+    uint64_t pn, ref_first;
+    uint32_t ref_count = 0, payload = 0, chunks_written = 0;
+    uint8_t q;
+    if (!c || !out || cap < c->cfg.mtu) return 0;
+    run_timers(c, now);
+    have_data = c->q_resend.head != WEIR_NONE || c->q_fresh.head != WEIR_NONE;
+    ack_due = c->ack_pending && c->ack_timer <= now;
+    if (c->probes_pending && sent_ring_full(c)) force_lose_oldest(c);
+    if (c->probes_pending && !have_data) {
+        uint32_t ci = probe_candidate(c);
+        if (ci != WEIR_NONE) {
+            c->chunks[ci].state = CH_QUEUED;
+            queue_push_sorted(c, Q_RESEND, ci);
+            have_data = true;
+        }
+    }
+    if (have_data && (sent_ring_full(c) || refs_full(c))) have_data = false;
+    if (!have_data && !c->probes_pending && !ack_due) return 0;
+
+    limit = c->cfg.mtu;
+    pn = c->next_pn;
+    pn_len = weir_pn_len(pn, c->has_acked, c->largest_acked);
+    out[0] = (uint8_t)(WEIR_FIRST_SHORT | (pn_len - 1));
+    memcpy(out + 1, c->cfg.remote_cid, c->cfg.remote_cid_len);
+    pos = 1 + c->cfg.remote_cid_len;
+    weir_pn_write(out + pos, pn, pn_len);
+    pos += pn_len;
+
+    if (c->ack_pending && c->recvd.n > 0) {
+        size_t ack_cap = have_data ? (limit - pos < WEIR_ACK_RESERVE ? limit - pos : WEIR_ACK_RESERVE) : limit - pos;
+        n = weir_ack_write(out + pos, ack_cap, c->recvd.r, c->recvd.n, now - c->largest_recv_time);
+        if (n > 0) {
+            pos += n;
+            c->ack_pending = false;
+            c->ack_timer = WEIR_NO_TIME;
+            c->ae_unacked = 0;
+        }
+    }
+
+    ref_first = c->ref_head;
+    for (q = Q_RESEND; have_data && q <= Q_FRESH; q++) {
+        queue *Q = queue_of(c, q);
+        while (Q->head != WEIR_NONE) {
+            uint32_t ci = Q->head;
+            chunk *ch = &c->chunks[ci];
+            if (refs_full(c)) break;
+            n = write_chunk_frame(c, out + pos, limit - pos, ci);
+            if (n == 0) break;
+            pos += n;
+            queue_remove(c, ci);
+            ch->state = CH_INFLIGHT;
+            ch->last_pn = pn;
+            c->refs[c->ref_head % c->ref_cap].chunk = ci;
+            c->refs[c->ref_head % c->ref_cap].gen = ch->gen;
+            c->ref_head++;
+            ref_count++;
+            payload += ch->len;
+            chunks_written++;
+        }
+    }
+    if (chunks_written > 0) ack_eliciting = true;
+    if (c->probes_pending && !ack_eliciting && limit - pos >= 2) {
+        out[pos++] = WEIR_FR_PING;
+        out[pos++] = 0;
+        ack_eliciting = true;
+    }
+    if (pos == 1u + c->cfg.remote_cid_len + pn_len) return 0;
+
+    c->next_pn++;
+    if (ack_eliciting) {
+        sent *s = &c->sent[pn % c->sent_cap];
+        s->pn = pn;
+        s->time_sent = now;
+        s->ref_first = ref_first;
+        s->ref_count = ref_count;
+        s->size = (uint16_t)pos;
+        s->state = PK_INFLIGHT;
+        c->inflight_ae++;
+        c->last_ae_sent = now;
+        if (c->probes_pending) c->probes_pending--;
+        set_pto_timer(c);
+    }
+    c->st.packets_sent++;
+    c->st.bytes_sent += pos;
+    c->st.payload_bytes_sent += payload;
+    return pos;
+}
+
+uint64_t weir_next_timeout(const weir_conn *c)
+{
+    if (!c) return WEIR_NO_TIME;
+    if (c->probes_pending) return 0;
+    if ((c->q_resend.head != WEIR_NONE || c->q_fresh.head != WEIR_NONE) && !sent_ring_full(c) && !refs_full(c))
+        return 0;
+    return umin(c->ack_timer, umin(c->loss_timer, c->pto_timer));
+}
+
+/* ---- receive side ---- */
+
+static bool ralloc_new(weir_conn *c, uint32_t len, uint32_t *idx)
+{
+    uint32_t off, new_head, ai;
+    ralloc *a;
+    if (c->ralloc_free == WEIR_NONE) return false;
+    if (!ring_alloc(c->rbuf_cap, c->rbuf_head,
+                    c->ralloc_live_head == WEIR_NONE ? 0 : c->rallocs[c->ralloc_live_head].off,
+                    c->ralloc_live_head == WEIR_NONE, len, &off, &new_head))
+        return false;
+    if (!ev_reserve(c)) return false;
+    c->rbuf_head = new_head;
+    ai = c->ralloc_free;
+    a = &c->rallocs[ai];
+    c->ralloc_free = a->next;
+    a->off = off;
+    a->len = len;
+    a->state = RA_LIVE;
+    a->prev = c->ralloc_live_tail;
+    a->next = WEIR_NONE;
+    if (c->ralloc_live_tail != WEIR_NONE) c->rallocs[c->ralloc_live_tail].next = ai;
+    else c->ralloc_live_head = ai;
+    c->ralloc_live_tail = ai;
+    *idx = ai;
+    return true;
+}
+
+static void ralloc_release(weir_conn *c, uint32_t ai)
+{
+    ralloc *a = &c->rallocs[ai];
+    if (a->prev != WEIR_NONE) c->rallocs[a->prev].next = a->next;
+    else c->ralloc_live_head = a->next;
+    if (a->next != WEIR_NONE) c->rallocs[a->next].prev = a->prev;
+    else c->ralloc_live_tail = a->prev;
+    a->state = RA_FREE;
+    a->next = c->ralloc_free;
+    c->ralloc_free = ai;
+}
+
+static void deliver(weir_conn *c, uint32_t mode, uint32_t alloc)
+{
+    ralloc *a = &c->rallocs[alloc];
+    ev_push(c, WEIR_EV_MESSAGE, mode, 0, a->off, a->len, alloc);
+    c->st.messages_delivered++;
+}
+
+static void advance_window(weir_conn *c, uint32_t w, uint32_t mode)
+{
+    for (;;) {
+        rslot *s = &c->rslots[w][c->rwin_base[w] % c->rwin];
+        if (mode == WEIR_RELIABLE_ORDERED && s->state == RS_COMPLETE) {
+            deliver(c, mode, s->alloc);
+            s->state = RS_DELIVERED;
+        }
+        if (s->state != RS_DELIVERED) return;
+        s->state = RS_EMPTY;
+        c->rwin_base[w]++;
+    }
+}
+
+/* 0 ok, -1 malformed, -2 out of resources (packet must not be acknowledged) */
+static int handle_msg(weir_conn *c, uint8_t type, const uint8_t *body, size_t len)
+{
+    bool reliable = (type & WEIR_FR_MSG_RELIABLE) != 0;
+    bool ordered = (type & WEIR_FR_MSG_ORDERED) != 0;
+    bool frag = (type & WEIR_FR_MSG_FRAGMENT) != 0;
+    uint32_t mode = (reliable ? 2u : 0u) + (ordered ? 1u : 0u);
+    uint64_t seq = 0, total = 0, count = 0, index = 0;
+    size_t n;
+    uint32_t alloc, w, offset;
+    rslot *s;
+    if (frag && !reliable) return -1;
+    if (mode != WEIR_UNRELIABLE) {
+        if ((n = weir_varint_read(body, len, &seq)) == 0) return -1;
+        body += n;
+        len -= n;
+    }
+    if (frag) {
+        if ((n = weir_varint_read(body, len, &total)) == 0) return -1;
+        body += n;
+        len -= n;
+        if ((n = weir_varint_read(body, len, &count)) == 0) return -1;
+        body += n;
+        len -= n;
+        if ((n = weir_varint_read(body, len, &index)) == 0) return -1;
+        body += n;
+        len -= n;
+        if (count < 2 || count > WEIR_MAX_FRAGMENTS || index >= count || len == 0 || total > UINT32_MAX) return -1;
+    }
+    if (len > UINT32_MAX) return -1;
+
+    if (mode == WEIR_UNRELIABLE || mode == WEIR_UNRELIABLE_SEQUENCED) {
+        if (mode == WEIR_UNRELIABLE_SEQUENCED) {
+            if (c->has_useq && seq <= c->last_useq) return 0;
+            c->has_useq = true;
+            c->last_useq = seq;
+        }
+        if (!ralloc_new(c, (uint32_t)len, &alloc)) return -2;
+        memcpy(c->rbuf + c->rallocs[alloc].off, body, len);
+        deliver(c, mode, alloc);
+        return 0;
+    }
+
+    w = mode == WEIR_RELIABLE_ORDERED ? 1 : 0;
+    if (seq < c->rwin_base[w]) return 0;
+    if (seq >= c->rwin_base[w] + c->rwin) return -2;
+    s = &c->rslots[w][seq % c->rwin];
+    if (s->state == RS_COMPLETE || s->state == RS_DELIVERED) return 0;
+    if (!frag) {
+        if (s->state != RS_EMPTY) return -1;
+        if (!ralloc_new(c, (uint32_t)len, &alloc)) return -2;
+        memcpy(c->rbuf + c->rallocs[alloc].off, body, len);
+        s->alloc = alloc;
+        s->len = (uint32_t)len;
+        s->frag_count = 1;
+        s->frag_done = 1;
+    } else {
+        if (index + 1 == count) {
+            if (total < len) return -1;
+            offset = (uint32_t)(total - len);
+        } else {
+            if (index * len + len >= total) return -1;
+            offset = (uint32_t)(index * len);
+        }
+        if (s->state == RS_EMPTY) {
+            if (!ralloc_new(c, (uint32_t)total, &alloc)) return -2;
+            s->alloc = alloc;
+            s->len = (uint32_t)total;
+            s->frag_count = (uint16_t)count;
+            s->frag_done = 0;
+            memset(s->bitmap, 0, sizeof s->bitmap);
+            s->state = RS_PARTIAL;
+        } else if (s->len != total || s->frag_count != count) {
+            return -1;
+        }
+        if (s->bitmap[index / 8] & (uint8_t)(1u << (index % 8))) return 0;
+        memcpy(c->rbuf + c->rallocs[s->alloc].off + offset, body, len);
+        s->bitmap[index / 8] |= (uint8_t)(1u << (index % 8));
+        s->frag_done++;
+        if (s->frag_done < s->frag_count) return 0;
+    }
+    if (mode == WEIR_RELIABLE_UNORDERED) {
+        deliver(c, mode, s->alloc);
+        s->state = RS_DELIVERED;
+    } else {
+        s->state = RS_COMPLETE;
+    }
+    advance_window(c, w, mode);
+    return 0;
+}
+
+int weir_recv(weir_conn *c, const void *datagram, size_t len, uint64_t now)
+{
+    const uint8_t *p = (const uint8_t *)datagram;
+    const uint8_t *end;
+    uint8_t first;
+    unsigned pn_len;
+    uint64_t pn;
+    bool ack_eliciting = false;
+    int rc = WEIR_OK;
+    if (!c || !datagram) return WEIR_E_INVALID;
+    c->st.bytes_received += len;
+    if (len < 1) goto drop;
+    first = p[0];
+    if ((first & WEIR_FIRST_SHORT_MASK) != WEIR_FIRST_SHORT || (first & WEIR_FIRST_KEY_PHASE)) goto drop;
+    pn_len = (first & WEIR_FIRST_PN_MASK) + 1;
+    if (len < 1u + c->cfg.local_cid_len + pn_len) goto drop;
+    if (memcmp(p + 1, c->cfg.local_cid, c->cfg.local_cid_len) != 0) goto drop;
+    p += 1 + c->cfg.local_cid_len;
+    pn = weir_pn_decode(c->has_recv_pn, c->largest_recv_pn, weir_pn_read(p, pn_len), pn_len);
+    p += pn_len;
+    end = (const uint8_t *)datagram + len;
+    if (pn < c->recvd.floor || weir_rangeset_contains(&c->recvd, pn)) goto drop;
+
+    while (p < end) {
+        uint8_t type = *p++;
+        uint64_t flen;
+        size_t n = weir_varint_read(p, (size_t)(end - p), &flen);
+        if (n == 0) goto drop;
+        p += n;
+        if (flen > (uint64_t)(end - p)) goto drop;
+        if (type == WEIR_FR_PADDING) {
+        } else if (type == WEIR_FR_PING) {
+            ack_eliciting = true;
+        } else if (type == WEIR_FR_ACK) {
+            if (process_ack(c, p, (size_t)flen, now) != 0) goto drop;
+        } else if ((type & WEIR_FR_MSG_MASK) == WEIR_FR_MSG) {
+            int r = handle_msg(c, type, p, (size_t)flen);
+            if (r == -1) goto drop;
+            if (r == -2) {
+                rc = WEIR_E_NOSPACE;
+                goto out;
+            }
+            ack_eliciting = true;
+        } else {
+            ack_eliciting = true; /* unknown frame: skipped, still acknowledged */
+        }
+        p += flen;
+    }
+
+    weir_rangeset_insert(&c->recvd, pn);
+    if (!c->has_recv_pn || pn > c->largest_recv_pn) {
+        bool in_order = c->has_recv_pn && pn == c->largest_recv_pn + 1;
+        c->has_recv_pn = true;
+        c->largest_recv_pn = pn;
+        c->largest_recv_time = now;
+        if (ack_eliciting && !in_order && c->st.packets_received > 0) c->ack_timer = now;
+    } else if (ack_eliciting) {
+        c->ack_timer = now; /* reordered: tell the peer right away */
+    }
+    if (ack_eliciting) {
+        c->ack_pending = true;
+        c->ae_unacked++;
+        if (c->ae_unacked >= 2) c->ack_timer = now;
+        else if (c->ack_timer == WEIR_NO_TIME) c->ack_timer = now + c->cfg.max_ack_delay_us;
+    }
+    c->st.packets_received++;
+    return WEIR_OK;
+drop:
+    rc = WEIR_E_DROPPED;
+out:
+    c->st.packets_dropped++;
+    return rc;
+}
+
+/* ---- weir_poll ---- */
+
+size_t weir_poll(weir_conn *c, weir_event *out, size_t cap)
+{
+    uint32_t ai;
+    size_t n = 0;
+    if (!c) return 0;
+    ai = c->ralloc_live_head;
+    while (ai != WEIR_NONE) {
+        uint32_t next = c->rallocs[ai].next;
+        if (c->rallocs[ai].state == RA_HANDED) ralloc_release(c, ai);
+        ai = next;
+    }
+    if (c->ralloc_live_head == WEIR_NONE) c->rbuf_head = 0;
+    while (n < cap && c->ev_tail < c->ev_head) {
+        uint32_t slot = (uint32_t)(c->ev_tail % c->ev_cap);
+        out[n] = c->ev[slot];
+        if (out[n].type == WEIR_EV_MESSAGE) c->rallocs[c->ev_alloc[slot]].state = RA_HANDED;
+        c->ev_tail++;
+        n++;
+    }
+    return n;
+}
+
+const uint8_t *weir_recv_base(const weir_conn *c) { return c ? c->rbuf : NULL; }
+
+void weir_stats_get(const weir_conn *c, weir_stats *out)
+{
+    if (!c || !out) return;
+    *out = c->st;
+    out->smoothed_rtt_us = c->srtt;
+    out->rtt_var_us = c->rttvar;
+    out->min_rtt_us = c->min_rtt == WEIR_NO_TIME ? 0 : c->min_rtt;
+    out->latest_rtt_us = c->latest_rtt;
+    out->queued_bytes = c->queued_bytes;
+}

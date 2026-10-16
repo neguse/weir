@@ -1,0 +1,73 @@
+cmake_minimum_required(VERSION 3.20)
+project(weir C)
+
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+option(WEIR_SANITIZE "Build everything with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(WEIR_FUZZ "Build the libFuzzer harness (clang only)" OFF)
+option(WEIR_DOTNET "Run the C# loopback test against the shared library (needs dotnet)" OFF)
+
+set(WEIR_WARNINGS -Wall -Wextra -Wconversion -Wsign-conversion -Wvla -Wshadow -Wstrict-prototypes -pedantic -Werror)
+set(WEIR_PROTO_SOURCES proto/wire.c proto/conn.c)
+
+if(WEIR_SANITIZE)
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+# proto/ compiled once; the static and shared libraries share the objects.
+add_library(weir_proto OBJECT ${WEIR_PROTO_SOURCES})
+target_compile_options(weir_proto PRIVATE ${WEIR_WARNINGS} -fvisibility=hidden)
+target_compile_definitions(weir_proto PRIVATE WEIR_SHARED WEIR_BUILD)
+set_target_properties(weir_proto PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(weir_proto PUBLIC ffi)
+
+add_library(weir_static STATIC $<TARGET_OBJECTS:weir_proto>)
+set_target_properties(weir_static PROPERTIES OUTPUT_NAME weir)
+target_include_directories(weir_static PUBLIC ffi)
+
+add_library(weir SHARED $<TARGET_OBJECTS:weir_proto>)
+target_include_directories(weir PUBLIC ffi)
+
+# Same sources with freestanding flags, only to prove they need nothing from libc.
+add_library(weir_freestanding OBJECT EXCLUDE_FROM_ALL ${WEIR_PROTO_SOURCES})
+target_compile_options(weir_freestanding PRIVATE ${WEIR_WARNINGS} -ffreestanding -fno-stack-protector -fno-sanitize=all)
+
+add_library(weir_sim STATIC sim/sim.c)
+target_compile_options(weir_sim PRIVATE ${WEIR_WARNINGS})
+
+enable_testing()
+
+foreach(t test_wire test_conn test_loss)
+  add_executable(${t} tests/${t}.c)
+  target_compile_options(${t} PRIVATE ${WEIR_WARNINGS})
+  target_link_libraries(${t} PRIVATE weir_static weir_sim)
+  add_test(NAME ${t} COMMAND ${t})
+endforeach()
+
+if(NOT WIN32)
+  add_test(NAME freestanding
+           COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_freestanding.sh $<TARGET_OBJECTS:weir_freestanding>)
+  set_tests_properties(freestanding PROPERTIES FIXTURES_REQUIRED freestanding_objects)
+  add_test(NAME build_freestanding
+           COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target weir_freestanding)
+  set_tests_properties(build_freestanding PROPERTIES FIXTURES_SETUP freestanding_objects)
+endif()
+
+if(WEIR_DOTNET)
+  add_test(NAME dotnet_loopback
+           COMMAND dotnet run --project ${CMAKE_CURRENT_SOURCE_DIR}/dotnet/Weir.Tests/Weir.Tests.csproj)
+  set_tests_properties(dotnet_loopback PROPERTIES ENVIRONMENT "WEIR_NATIVE_LIB=$<TARGET_FILE:weir>")
+endif()
+
+if(WEIR_FUZZ)
+  add_executable(fuzz_recv tests/fuzz_recv.c)
+  target_compile_options(fuzz_recv PRIVATE -fsanitize=fuzzer,address,undefined -g -O1)
+  target_link_options(fuzz_recv PRIVATE -fsanitize=fuzzer,address,undefined)
+  target_link_libraries(fuzz_recv PRIVATE weir_static)
+endif()
