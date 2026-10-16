@@ -411,7 +411,7 @@ probe_bytes を埋めるのは「落ちても困らない低優先データ」�
 ### 全部入り（完了）
 
 この文書が「やる」と書いた設計を全部入れた段階。
-入ったもの: AEAD と鍵ローテーション、レーン・スロット・期限、接続トークンとステートレスハンドシェイク・再開・NAT リバインド・CLOSE、遅延ベースの輻輳制御と予算 API・ペーシング・ECN・トレース・統計分離、keepalive と NAT 寿命学習・スリープ復帰、PMTUD、送信の時間的集約、rt/（UDP・TCP・pcap-ng）、sync/、C# の全 API と Unity 向けの形。
+入ったもの: AEAD と鍵ローテーション、レーン・スロット・期限・レーン別タイムアウト、接続トークンとステートレスハンドシェイク・再開・NAT リバインド・CLOSE、遅延ベースの輻輳制御と予算 API・ペーシング・ECN・トレース・統計分離、バイト単位のフロー制御、keepalive と NAT 寿命学習・スリープ復帰、PMTUD とオフセット式フラグメント、送信の時間的集約、終了時の未 ack 一覧、rt/（UDP・GSO・io_uring・TCP・WebSocket・pcap-ng の記録と読み戻しとリプレイ）、sync/、C# の全 API（rt/ 込み）と Unity 向けの形、mingw + wine での Windows 実行確認。
 入れなかったもの（理由は各表）: WebTransport 運搬路、Windows RIO、送信側まで含めたリプレイ。
 
 ### 次
