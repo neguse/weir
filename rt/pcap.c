@@ -1,9 +1,27 @@
 /* pcap-ng writer: each datagram inside a synthetic IP + UDP header with the real
  * addresses, link type RAW (101), so Wireshark shows the conversation. Keys go in a
  * local-use block (0x80000001) that readers skip. */
-#include <stdio.h>
-
 #include "rt_internal.h"
+
+#include <stdio.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
+
+/* The file holds keys: created readable by the owner only, never through a symlink. */
+static FILE *open_private(const char *path)
+{
+#ifdef _WIN32
+    return fopen(path, "wb");
+#else
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    FILE *f;
+    if (fd < 0) return NULL;
+    f = fdopen(fd, "wb");
+    if (!f) close(fd);
+    return f;
+#endif
+}
 
 struct weir_pcap {
     FILE *f;
@@ -28,7 +46,7 @@ weir_pcap *weir_pcap_open(const char *path, const char *comment)
     if (!path) return NULL;
     p = (weir_pcap *)calloc(1, sizeof *p);
     if (!p) return NULL;
-    p->f = fopen(path, "wb");
+    p->f = open_private(path);
     if (!p->f) {
         free(p);
         return NULL;
