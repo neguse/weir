@@ -58,6 +58,15 @@ namespace Weir
             _connection = new Connection(Native.weir_client_conn(_client));
         }
 
+        internal void* Handle
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _client;
+            }
+        }
+
         /// <summary>The connection; accepts Send from the start, delivers once connected.</summary>
         public Connection Connection
         {

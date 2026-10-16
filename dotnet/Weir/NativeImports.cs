@@ -183,6 +183,114 @@ namespace Weir
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         public static extern ulong weir_sync_accumulated(void* s, ulong id);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern nuint weir_rt_addr_parse(byte* text, byte* addr, nuint cap);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern nuint weir_rt_addr_format(byte* addr, nuint addrLen, byte* output, nuint cap);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern ulong weir_rt_now_us();
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern ulong weir_rt_wall_s();
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_rt_random(byte* output, nuint n);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_rt_send(void* t, byte* data, nuint len, byte* addr, nuint addrLen, uint ecn);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_rt_recv(void* t, byte* buf, nuint cap, byte* addr, nuint* addrLen, uint* ecn);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern uint weir_rt_mtu(void* t);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_rt_fd(void* t);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void weir_rt_close(void* t);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_rt_error(void* t);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern nuint weir_rt_local_addr(void* t, byte* addr, nuint cap);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void weir_rt_udp_config_default(WeirRtUdpConfig* cfg);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void* weir_rt_udp_open(WeirRtUdpConfig* cfg);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void* weir_rt_tcp_connect(byte* addr, nuint addrLen, uint mtu);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void* weir_rt_tcp_listen(byte* addr, nuint addrLen, uint mtu);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void* weir_rt_tcp_accept(void* l);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_rt_listener_fd(void* l);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern nuint weir_rt_listener_addr(void* l, byte* addr, nuint cap);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void weir_rt_listener_close(void* l);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_rt_tcp_ready(void* t);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void* weir_rt_ws_connect(byte* addr, nuint addrLen, byte* host, byte* path, uint mtu);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void* weir_rt_ws_accept(void* l);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_rt_ws_ready(void* t);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern nuint weir_rt_server_pump(void* sv, void* t, ulong nowUs, ulong wallS);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern nuint weir_rt_client_pump(void* cl, void* t, byte* serverAddr, nuint addrLen, ulong nowUs);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_rt_wait_ms(ulong nextTimeoutUs, ulong nowUs);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void* weir_pcap_open(byte* path, byte* comment);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_pcap_write(void* p, ulong nowUs, byte* datagram, nuint len, byte* src, nuint srcLen, byte* dst, nuint dstLen);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_pcap_keys(void* p, byte* sendKey, byte* recvKey);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void weir_pcap_close(void* p);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void* weir_pcap_open_read(byte* path);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_pcap_next(void* r, ulong* tsUs, byte* output, nuint cap, nuint* len, byte* src, nuint* srcLen, byte* dst, nuint* dstLen);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_pcap_reader_keys(void* r, byte* sendKey, byte* recvKey);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void weir_pcap_close_read(void* r);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern nuint weir_pcap_replay(void* r, void* c, byte* to, nuint toLen, nuint* accepted);
 #else
         public const string Lib = "weir";
         [LibraryImport(Lib)]
@@ -355,6 +463,114 @@ namespace Weir
 
         [LibraryImport(Lib)]
         public static partial ulong weir_sync_accumulated(void* s, ulong id);
+
+        [LibraryImport(Lib)]
+        public static partial nuint weir_rt_addr_parse(byte* text, byte* addr, nuint cap);
+
+        [LibraryImport(Lib)]
+        public static partial nuint weir_rt_addr_format(byte* addr, nuint addrLen, byte* output, nuint cap);
+
+        [LibraryImport(Lib)]
+        public static partial ulong weir_rt_now_us();
+
+        [LibraryImport(Lib)]
+        public static partial ulong weir_rt_wall_s();
+
+        [LibraryImport(Lib)]
+        public static partial int weir_rt_random(byte* output, nuint n);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_rt_send(void* t, byte* data, nuint len, byte* addr, nuint addrLen, uint ecn);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_rt_recv(void* t, byte* buf, nuint cap, byte* addr, nuint* addrLen, uint* ecn);
+
+        [LibraryImport(Lib)]
+        public static partial uint weir_rt_mtu(void* t);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_rt_fd(void* t);
+
+        [LibraryImport(Lib)]
+        public static partial void weir_rt_close(void* t);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_rt_error(void* t);
+
+        [LibraryImport(Lib)]
+        public static partial nuint weir_rt_local_addr(void* t, byte* addr, nuint cap);
+
+        [LibraryImport(Lib)]
+        public static partial void weir_rt_udp_config_default(WeirRtUdpConfig* cfg);
+
+        [LibraryImport(Lib)]
+        public static partial void* weir_rt_udp_open(WeirRtUdpConfig* cfg);
+
+        [LibraryImport(Lib)]
+        public static partial void* weir_rt_tcp_connect(byte* addr, nuint addrLen, uint mtu);
+
+        [LibraryImport(Lib)]
+        public static partial void* weir_rt_tcp_listen(byte* addr, nuint addrLen, uint mtu);
+
+        [LibraryImport(Lib)]
+        public static partial void* weir_rt_tcp_accept(void* l);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_rt_listener_fd(void* l);
+
+        [LibraryImport(Lib)]
+        public static partial nuint weir_rt_listener_addr(void* l, byte* addr, nuint cap);
+
+        [LibraryImport(Lib)]
+        public static partial void weir_rt_listener_close(void* l);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_rt_tcp_ready(void* t);
+
+        [LibraryImport(Lib)]
+        public static partial void* weir_rt_ws_connect(byte* addr, nuint addrLen, byte* host, byte* path, uint mtu);
+
+        [LibraryImport(Lib)]
+        public static partial void* weir_rt_ws_accept(void* l);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_rt_ws_ready(void* t);
+
+        [LibraryImport(Lib)]
+        public static partial nuint weir_rt_server_pump(void* sv, void* t, ulong nowUs, ulong wallS);
+
+        [LibraryImport(Lib)]
+        public static partial nuint weir_rt_client_pump(void* cl, void* t, byte* serverAddr, nuint addrLen, ulong nowUs);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_rt_wait_ms(ulong nextTimeoutUs, ulong nowUs);
+
+        [LibraryImport(Lib)]
+        public static partial void* weir_pcap_open(byte* path, byte* comment);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_pcap_write(void* p, ulong nowUs, byte* datagram, nuint len, byte* src, nuint srcLen, byte* dst, nuint dstLen);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_pcap_keys(void* p, byte* sendKey, byte* recvKey);
+
+        [LibraryImport(Lib)]
+        public static partial void weir_pcap_close(void* p);
+
+        [LibraryImport(Lib)]
+        public static partial void* weir_pcap_open_read(byte* path);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_pcap_next(void* r, ulong* tsUs, byte* output, nuint cap, nuint* len, byte* src, nuint* srcLen, byte* dst, nuint* dstLen);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_pcap_reader_keys(void* r, byte* sendKey, byte* recvKey);
+
+        [LibraryImport(Lib)]
+        public static partial void weir_pcap_close_read(void* r);
+
+        [LibraryImport(Lib)]
+        public static partial nuint weir_pcap_replay(void* r, void* c, byte* to, nuint toLen, nuint* accepted);
 #endif
     }
 }

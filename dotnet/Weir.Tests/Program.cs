@@ -236,6 +236,58 @@ Console.WriteLine($"dotnet loopback: ordered={nextExpected}/{Ordered} unreliable
     Console.WriteLine("dotnet sync: ok");
 }
 
+// Sockets: the runtime wrapper drives a server and a client over UDP on the loopback.
+{
+    var serverKey = new byte[32];
+    var seed = new byte[32];
+    var user = new byte[64];
+    var random = new byte[88];
+    Rt.Random(serverKey);
+    Rt.Random(seed);
+    Rt.Random(random);
+    var token = Token.Write(serverKey, version: 5, expireS: Rt.WallS + 60, clientId: 7, user, random);
+    using var srt = Transport.Udp("[::1]:0");
+    using var crt = Transport.Udp("[::1]:0");
+    var saddr = srt.LocalAddress;
+    Check(saddr.Length == 19 && Rt.FormatAddress(saddr).StartsWith("[::1]:"), $"server address {Rt.FormatAddress(saddr)}");
+    var scfg = Server.DefaultConfig();
+    scfg.Version = 5;
+    scfg.MaxClients = 2;
+    scfg.SetServerKey(serverKey);
+    using var server = new Server(scfg, seed, Rt.NowUs);
+    var ccfg = Client.DefaultConfig();
+    ccfg.Version = 5;
+    ccfg.RetryIntervalUs = 50_000;
+    using var client = new Client(ccfg, token, Rt.NowUs);
+    ulong start = Rt.NowUs;
+    uint serverSlot = uint.MaxValue;
+    while (Rt.NowUs < start + 5_000_000 && client.State == ClientState.Connecting)
+    {
+        crt.ClientPump(client, saddr, Rt.NowUs);
+        srt.ServerPump(server, Rt.NowUs, Rt.WallS);
+        foreach (ref readonly var e in server.Poll())
+            if (e.Type == ServerEventType.Connected) serverSlot = e.Client;
+        Thread.Sleep(1);
+    }
+    Check(client.State == ClientState.Connected, $"socket client state {client.State}");
+    Check(serverSlot != uint.MaxValue, "socket server saw the client");
+    var sconn = server.ConnectionOf(serverSlot);
+    Check(sconn != null, "socket server connection");
+    client.Connection.Send(DeliveryMode.ReliableOrdered, "over sockets"u8, 1);
+    bool got = false;
+    while (Rt.NowUs < start + 10_000_000 && !got)
+    {
+        crt.ClientPump(client, saddr, Rt.NowUs);
+        srt.ServerPump(server, Rt.NowUs, Rt.WallS);
+        foreach (ref readonly var e in sconn!.Poll())
+            if (e.Type == EventType.Message && sconn.Payload(e).SequenceEqual("over sockets"u8)) got = true;
+        Thread.Sleep(1);
+    }
+    Check(got, "message crossed the sockets");
+    Check(Rt.WaitMs(ulong.MaxValue, 0) == -1 && Rt.WaitMs(5_000, 1_000) == 4, "wait conversion");
+    Console.WriteLine("dotnet sockets: ok");
+}
+
 if (failures > 0)
 {
     Console.Error.WriteLine($"{failures} failure(s)");

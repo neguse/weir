@@ -47,6 +47,15 @@ namespace Weir
             _connections = new Connection?[cfg.MaxClients];
         }
 
+        internal void* Handle
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _server;
+            }
+        }
+
         public uint MaxClients
         {
             get

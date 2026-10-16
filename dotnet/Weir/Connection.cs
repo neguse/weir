@@ -67,6 +67,15 @@ namespace Weir
             _recvBase = Native.weir_recv_base(_conn);
         }
 
+        internal void* Handle
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _conn;
+            }
+        }
+
         /// <summary>Tells the peer the connection is over; after three CLOSE datagrams it sends nothing.</summary>
         public void Close()
         {

@@ -274,6 +274,27 @@ namespace Weir
         }
     }
 
+    /// <summary>Mirror of weir_rt_udp_config. Blittable.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public unsafe struct WeirRtUdpConfig
+    {
+        public fixed byte BindAddr[32];
+        public byte BindLen;
+        public byte Dscp;
+        public byte Ecn;
+        public byte Gso;
+        public uint Mtu;
+        public uint RecvBuffer;
+        public uint SendBuffer;
+
+        public void SetBindAddress(ReadOnlySpan<byte> addr)
+        {
+            if (addr.Length > 32) throw new ArgumentOutOfRangeException(nameof(addr));
+            fixed (byte* p = BindAddr) addr.CopyTo(new Span<byte>(p, 32));
+            BindLen = (byte)addr.Length;
+        }
+    }
+
     /// <summary>Mirror of weir_sync_config. Blittable.</summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct WeirSyncConfig

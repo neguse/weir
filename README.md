@@ -14,7 +14,8 @@ rt/          runtime: UDP (dual stack, DSCP, ECN, batched on Linux) and TCP tran
 sync/        optional priority accumulator for replication (opaque ids, priority, cost)
 sim/         deterministic network simulator (delay, jitter, loss, bandwidth queue)
 tests/       unit tests, loss-50% milestone test, socket tests, libFuzzer harnesses
-dotnet/      C# wrapper (LibraryImport) and its loopback tests
+dotnet/      C# wrapper (LibraryImport, DllImport for Unity) for the core and the runtime,
+             and its loopback tests
 ```
 
 Design choices with their rationale and what would overturn them are in `docs/stance.md`
