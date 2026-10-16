@@ -10,6 +10,19 @@
 
 #define MTU 1200
 
+/* Unreliable traffic rides lane 0 at the higher priority, reliable bulk rides lane 1. */
+static uint32_t lane_of(uint32_t mode) { return mode >= WEIR_RELIABLE_UNORDERED ? 1u : 0u; }
+
+static int send1(weir_conn *c, uint32_t mode, const void *data, size_t len, uint64_t tag)
+{
+    weir_msg m;
+    memset(&m, 0, sizeof m);
+    m.lane = lane_of(mode);
+    m.mode = mode;
+    m.tag = tag;
+    return weir_send(c, &m, data, len);
+}
+
 /* C99 has no aligned_alloc; over-allocate and keep the original pointer for free(). */
 static void *alloc16(size_t size, void **raw)
 {
@@ -90,6 +103,8 @@ static void side_open(side *s, uint8_t who)
     cfg.remote_cid_len = who == 0 ? 0 : 8;
     /* A window of reliable messages can wait for one lost head; the receive buffer holds it. */
     cfg.recv_bytes = 4u * 1024u * 1024u;
+    cfg.lane_count = 2;
+    cfg.lane_priority[1] = 1;
     memset(cfg.local_cid, who, 8);
     memset(cfg.remote_cid, who ^ 1u, 8);
     memset(cfg.send_key, who, 32);
@@ -109,6 +124,7 @@ static void side_poll(side *s, uint32_t who)
     n = weir_poll(s->c, ev, 256);
     for (i = 0; i < n; i++) {
         const weir_event *e = &ev[i];
+        if (e->lane != lane_of(e->mode)) s->errors++;
         if (e->type == WEIR_EV_MESSAGE) {
             const uint8_t *d = base + e->offset;
             uint32_t idx = e->length >= 4 ? msg_idx(d) : 0xffffffffu;
@@ -157,7 +173,7 @@ static void try_send(side *s, uint32_t mode, uint32_t limit, uint32_t per_tick)
     for (k = 0; k < per_tick && s->sent[mode] < limit; k++) {
         uint32_t idx = s->sent[mode];
         msg_fill(buf, mode, idx);
-        if (weir_send(s->c, mode, buf, msg_len(mode, idx), idx) != WEIR_OK) break;
+        if (send1(s->c, mode, buf, msg_len(mode, idx), idx) != WEIR_OK) break;
         s->sent[mode]++;
     }
 }

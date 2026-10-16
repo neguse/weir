@@ -24,6 +24,7 @@ extern "C" {
 
 #define WEIR_CID_MAX 8
 #define WEIR_MAX_FRAGMENTS 128
+#define WEIR_LANES_MAX 16
 
 enum weir_mode {
     WEIR_UNRELIABLE = 0,
@@ -47,18 +48,35 @@ enum weir_event_type {
     WEIR_EV_ACKED = 2,   /* the message carrying tag reached the peer */
     WEIR_EV_LOST = 3,    /* an unreliable message carrying tag was declared lost; nothing is resent.
                             A late ack can still prove it arrived (weir_stats.packets_lost_spurious) */
-    WEIR_EV_TIMEOUT = 4  /* nothing from the peer for peer_timeout_us while data was outstanding;
+    WEIR_EV_TIMEOUT = 4, /* nothing from the peer for peer_timeout_us while data was outstanding;
                             reported once, after which weir_emit sends nothing */
+    WEIR_EV_EXPIRED = 5  /* an unreliable message was never sent: its deadline passed or a newer
+                            message took its slot */
 };
 
 /* All structs are blittable: fixed-width fields, no pointers. */
 typedef struct weir_event {
     uint32_t type;
     uint32_t mode;
-    uint64_t tag;
+    uint32_t lane;
     uint32_t offset;
     uint32_t length;
+    uint32_t reserved;
+    uint64_t tag;
 } weir_event;
+
+/* How to send one message. Lanes are scheduled by lane_priority, then lane_weight;
+ * each lane orders its reliable messages on its own, so a stalled lane never holds
+ * another back. slot and deadline_us are for unreliable modes only. */
+typedef struct weir_msg {
+    uint64_t tag;         /* handed back in WEIR_EV_ACKED / LOST / EXPIRED */
+    uint64_t deadline_us; /* 0: none. Not on the wire by then: WEIR_EV_EXPIRED, nothing sent */
+    uint32_t lane;        /* < lane_count */
+    uint32_t mode;        /* enum weir_mode */
+    uint32_t slot;        /* 0: none. 1..max_slots: a latest-value channel; an unsent message in the
+                             same lane and slot is expired by this one */
+    uint32_t reserved;
+} weir_msg;
 
 typedef struct weir_config {
     uint8_t local_cid[WEIR_CID_MAX];  /* expected on datagrams we receive */
@@ -71,8 +89,12 @@ typedef struct weir_config {
     uint32_t send_bytes;        /* outgoing message buffer */
     uint32_t recv_bytes;        /* incoming message buffer */
     uint32_t max_messages;      /* outgoing messages alive at once, all modes */
-    uint32_t reliable_window;   /* per reliable mode: sequence span allowed in flight on send and buffered
-                                   on receive. Peers must use the same value. */
+    uint32_t reliable_window;   /* per lane and reliable mode: sequence span allowed in flight on send
+                                   and buffered on receive. Peers must use the same value. */
+    uint32_t lane_count;        /* 1..WEIR_LANES_MAX, same on both peers */
+    uint8_t lane_priority[WEIR_LANES_MAX]; /* lower goes first, strictly */
+    uint8_t lane_weight[WEIR_LANES_MAX];   /* share of the bytes among lanes of equal priority, 1..255 */
+    uint32_t max_slots;         /* latest-value slots per lane; 0 disables weir_msg.slot */
     uint32_t max_chunks;        /* outgoing fragments alive at once */
     uint32_t max_sent_packets;  /* unacknowledged packets tracked for loss detection */
     uint32_t max_sent_refs;     /* fragment references held by tracked packets */
@@ -136,8 +158,8 @@ WEIR_API weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config 
 /* Replaces the AEAD implementation; the default is weir_crypto_default(). */
 WEIR_API void weir_conn_set_crypto(weir_conn *c, const weir_crypto *crypto);
 
-/* Queue a message. tag is handed back in WEIR_EV_ACKED / WEIR_EV_LOST. */
-WEIR_API int weir_send(weir_conn *c, uint32_t mode, const void *data, size_t len, uint64_t tag);
+/* Queue a message; data is copied. */
+WEIR_API int weir_send(weir_conn *c, const weir_msg *m, const void *data, size_t len);
 
 /* Feed one received datagram. WEIR_OK, WEIR_E_DROPPED, or WEIR_E_NOSPACE when the receive
  * buffer is full: the datagram is then not acknowledged and its reliable contents come

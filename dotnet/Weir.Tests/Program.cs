@@ -32,6 +32,9 @@ static WeirConfig ConfigFor(byte who)
     Array.Fill(sendKey, who);
     Array.Fill(recvKey, (byte)(who ^ 1));
     cfg.SetKeys(sendKey, recvKey);
+    cfg.LaneCount = 2;
+    cfg.SetLane(1, priority: 1, weight: 1);
+    cfg.MaxSlots = 1;
     return cfg;
 }
 
@@ -73,7 +76,8 @@ for (int tick = 0; tick < 60_000 && !(nextExpected == Ordered && resolved == Unr
         sentOrdered++;
     }
     if (sentUnreliable < Unreliable &&
-        a.Send(DeliveryMode.Unreliable, new byte[50], (ulong)sentUnreliable) == Result.Ok)
+        a.Send(new WeirMsg { Mode = DeliveryMode.Unreliable, Tag = (ulong)sentUnreliable, Lane = 1, Slot = 1 },
+               new byte[50]) == Result.Ok)
         sentUnreliable++;
 
     Pump(a, b);
@@ -94,7 +98,9 @@ for (int tick = 0; tick < 60_000 && !(nextExpected == Ordered && resolved == Unr
     foreach (ref readonly var e in a.Poll())
     {
         if (e.Mode != DeliveryMode.Unreliable) continue;
-        Check(e.Type == EventType.Acked || e.Type == EventType.Lost, $"unexpected event {e.Type}");
+        Check(e.Type == EventType.Acked || e.Type == EventType.Lost || e.Type == EventType.Expired,
+              $"unexpected event {e.Type}");
+        Check(e.Lane == 1, $"unreliable event on lane {e.Lane}");
         Check(e.Tag < Unreliable && !resolvedTags[e.Tag], $"tag {e.Tag} resolved twice");
         if (e.Tag < Unreliable) resolvedTags[e.Tag] = true;
         resolved++;

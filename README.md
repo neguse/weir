@@ -38,12 +38,23 @@ First bytes 4..7 are reserved for handshake packets carrying a version.
 
 Frames: PADDING 0x00, PING 0x01, ACK 0x02 (QUIC-style ranges and ack delay; one per
 packet is processed), MSG 0x10..0x17 (bit 0 reliable, bit 1 ordered or sequenced,
-bit 2 fragmented).
+bit 2 fragmented; body starts with the lane, then the sequence number for every mode
+but unreliable, then total length, fragment count and index when fragmented).
 
 The frames are sealed with ChaCha20-Poly1305: the header is associated data, the nonce
 is the packet number, a 16-byte tag ends the datagram. Each direction has its own key
 (`send_key` / `recv_key`); every datagram is authenticated before anything is parsed.
 `weir_conn_set_crypto` swaps the AEAD implementation.
+
+## Lanes and messages
+
+`weir_send` takes a `weir_msg`: lane, mode, tag, and for unreliable modes an optional
+slot and deadline. Lanes are scheduled by strict priority, then by weight among equal
+priorities (weighted fair queuing, chunk by chunk). Each lane keeps its own reliable
+sequence spaces, so a lane waiting for a lost head never holds another lane back; the
+receive window and buffers are per lane. A slot is a latest-value channel: a newer
+message expires the unsent one it finds there (`WEIR_EV_EXPIRED`), while a message
+already on the wire is left alone. A deadline expires a message not yet on the wire.
 
 ## Loss detection
 
@@ -56,13 +67,13 @@ peer while data is outstanding, `WEIR_EV_TIMEOUT` is reported and the connection
 
 ## Configuration
 
-Peers must agree on connection ids, `mtu` and `reliable_window` out of band. The window
-bounds the sequence span in flight per reliable mode; `recv_bytes` should hold a window
-of messages, otherwise datagrams are refused (`packets_refused`) and their contents come
-again later.
+Peers must agree on connection ids, keys, `mtu`, `lane_count` and `reliable_window` out
+of band. The window bounds the sequence span in flight per lane and reliable mode;
+`recv_bytes` should hold a window of messages, otherwise datagrams are refused
+(`packets_refused`) and their contents come again later.
 
 ## Not yet
 
-Lanes, handshake and connection tokens, congestion control and the send budget API,
+Handshake and connection tokens, congestion control and the send budget API,
 byte-level flow control, keepalive, PMTUD, runtime socket drivers, Unity `DllImport`
 bindings. Windows and MSVC builds are untested.

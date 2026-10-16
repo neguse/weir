@@ -17,6 +17,10 @@ public unsafe struct WeirConfig
     public uint RecvBytes;
     public uint MaxMessages;
     public uint ReliableWindow;
+    public uint LaneCount;
+    public fixed byte LanePriority[16];
+    public fixed byte LaneWeight[16];
+    public uint MaxSlots;
     public uint MaxChunks;
     public uint MaxSentPackets;
     public uint MaxSentRefs;
@@ -45,6 +49,14 @@ public unsafe struct WeirConfig
         RemoteCidLen = (byte)cid.Length;
     }
 
+    /// <summary>Priority (lower first) and weight (share among equal priorities) of one lane.</summary>
+    public void SetLane(int lane, byte priority, byte weight)
+    {
+        if (lane < 0 || lane >= 16) throw new ArgumentOutOfRangeException(nameof(lane));
+        fixed (byte* p = LanePriority) p[lane] = priority;
+        fixed (byte* w = LaneWeight) w[lane] = weight;
+    }
+
     /// <summary>AEAD keys (32 bytes each): send_key seals what we send, recv_key opens what we receive.</summary>
     public void SetKeys(ReadOnlySpan<byte> sendKey, ReadOnlySpan<byte> recvKey)
     {
@@ -60,9 +72,25 @@ public struct WeirEvent
 {
     public EventType Type;
     public DeliveryMode Mode;
-    public ulong Tag;
+    public uint Lane;
     public uint Offset;
     public uint Length;
+    public uint Reserved;
+    public ulong Tag;
+}
+
+/// <summary>Mirror of weir_msg: how to send one message. Blittable.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct WeirMsg
+{
+    public ulong Tag;
+    /// <summary>Unreliable only. 0: none; otherwise the message expires unsent if not on the wire by then.</summary>
+    public ulong DeadlineUs;
+    public uint Lane;
+    public DeliveryMode Mode;
+    /// <summary>Unreliable only. 0: none; 1..MaxSlots: a latest-value channel per lane.</summary>
+    public uint Slot;
+    public uint Reserved;
 }
 
 /// <summary>Mirror of weir_stats. Blittable.</summary>
@@ -103,6 +131,7 @@ public enum EventType : uint
     Acked = 2,
     Lost = 3,
     Timeout = 4,
+    Expired = 5,
 }
 
 public enum Result
@@ -129,7 +158,7 @@ internal static unsafe partial class Native
     public static partial void* weir_conn_init(void* mem, nuint memLen, WeirConfig* cfg, ulong nowUs);
 
     [LibraryImport(Lib)]
-    public static partial int weir_send(void* c, uint mode, byte* data, nuint len, ulong tag);
+    public static partial int weir_send(void* c, WeirMsg* m, byte* data, nuint len);
 
     [LibraryImport(Lib)]
     public static partial int weir_recv(void* c, byte* datagram, nuint len, ulong nowUs);

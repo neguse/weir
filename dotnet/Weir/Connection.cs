@@ -54,13 +54,21 @@ public sealed unsafe class Connection : IDisposable
         _recvBase = Native.weir_recv_base(_conn);
     }
 
-    public Result Send(DeliveryMode mode, ReadOnlySpan<byte> data, ulong tag = 0)
+    public Result Send(in WeirMsg msg, ReadOnlySpan<byte> data)
     {
         ThrowIfDisposed();
+        WeirMsg m = msg;
         fixed (byte* p = data)
         {
-            return (Result)Native.weir_send(_conn, (uint)mode, p, (nuint)data.Length, tag);
+            return (Result)Native.weir_send(_conn, &m, p, (nuint)data.Length);
         }
+    }
+
+    /// <summary>Sends on lane 0 with no slot or deadline.</summary>
+    public Result Send(DeliveryMode mode, ReadOnlySpan<byte> data, ulong tag = 0)
+    {
+        var m = new WeirMsg { Mode = mode, Tag = tag };
+        return Send(in m, data);
     }
 
     public Result Receive(ReadOnlySpan<byte> datagram, ulong nowUs)

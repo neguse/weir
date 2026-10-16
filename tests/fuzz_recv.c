@@ -45,6 +45,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         cfg.max_sent_packets = 16;
         cfg.max_sent_refs = 64;
         cfg.max_recv_messages = 32;
+        cfg.lane_count = 2;
+        cfg.lane_priority[1] = 1;
+        cfg.max_slots = 3;
         mem_len = weir_conn_size(&cfg);
         mem = (void *)(((uintptr_t)malloc(mem_len + 16) + 15u) & ~(uintptr_t)15u);
     }
@@ -65,9 +68,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         case 2:
             weir_recv(c, data + pos, len, now);
             break;
-        case 3:
-            weir_send(c, len & 3, data + pos, len, len);
+        case 3: {
+            weir_msg m;
+            memset(&m, 0, sizeof m);
+            m.mode = len & 3;
+            m.tag = len;
+            m.lane = (len >> 2) & 1;
+            m.slot = m.mode < 2 ? (len >> 3) & 3 : 0;
+            m.deadline_us = m.mode < 2 && (len & 64) ? now + (len & 7) * 500 : 0;
+            weir_send(c, &m, data + pos, len);
             break;
+        }
         case 4:
             now += (uint64_t)len * 1000;
             weir_emit(c, out, sizeof out, now);
