@@ -1,0 +1,229 @@
+/* UDP transport: one socket, any number of peers. Dual stack when bound to a v6 address,
+ * DSCP and ECN on the IP header, batched receive and send on Linux. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* recvmmsg, sendmmsg */
+#endif
+#include "rt_internal.h"
+
+static int tos_of(const weir_rt *t, uint32_t ecn)
+{
+    return (int)(((uint32_t)t->dscp << 2) | (t->ecn ? (ecn & 3u) : 0u));
+}
+
+static int udp_send(weir_rt *t, const void *data, size_t len, const uint8_t *addr, size_t addr_len, uint32_t ecn)
+{
+    struct sockaddr_storage ss;
+    size_t sl = weir_rt_to_sockaddr(addr, addr_len, t->v6, &ss);
+    if (sl == 0) return -1;
+    if (t->ecn) { /* per-datagram marks: set the TOS before each send */
+        int tos = tos_of(t, ecn ? ecn : WEIR_ECN_ECT0);
+        if (t->v6) setsockopt(t->fd, IPPROTO_IPV6, IPV6_TCLASS, (const char *)&tos, sizeof tos);
+        else setsockopt(t->fd, IPPROTO_IP, IP_TOS, (const char *)&tos, sizeof tos);
+    }
+#ifdef _WIN32
+    if (sendto(t->fd, (const char *)data, (int)len, 0, (struct sockaddr *)&ss, (int)sl) == (int)len) return 0;
+#else
+    if (sendto(t->fd, data, len, 0, (struct sockaddr *)&ss, (weir_socklen)sl) == (ssize_t)len) return 0;
+#endif
+    t->error = weir_sock_errno();
+    return -1;
+}
+
+#ifndef _WIN32
+static uint32_t ecn_from_cmsg(struct msghdr *msg)
+{
+    struct cmsghdr *c;
+    for (c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
+        if ((c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS) ||
+            (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_TCLASS)) {
+            int tos = 0;
+            if (c->cmsg_len >= CMSG_LEN(sizeof(int))) memcpy(&tos, CMSG_DATA(c), sizeof tos);
+            else if (c->cmsg_len >= CMSG_LEN(1)) tos = *(unsigned char *)CMSG_DATA(c);
+            return (uint32_t)tos & 3u;
+        }
+    }
+    return WEIR_ECN_NONE;
+}
+#endif
+
+static int udp_recv(weir_rt *t, void *buf, size_t cap, uint8_t *addr, size_t *addr_len, uint32_t *ecn)
+{
+    struct sockaddr_storage ss;
+#ifdef _WIN32
+    int sl = sizeof ss;
+    int r = recvfrom(t->fd, (char *)buf, (int)cap, 0, (struct sockaddr *)&ss, &sl);
+    if (ecn) *ecn = WEIR_ECN_NONE;
+#else
+    struct iovec iov;
+    struct msghdr msg;
+    uint8_t ctl[64];
+    ssize_t r;
+    iov.iov_base = buf;
+    iov.iov_len = cap;
+    memset(&msg, 0, sizeof msg);
+    msg.msg_name = &ss;
+    msg.msg_namelen = sizeof ss;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctl;
+    msg.msg_controllen = sizeof ctl;
+    r = recvmsg(t->fd, &msg, 0);
+    if (ecn) *ecn = r >= 0 && t->ecn ? ecn_from_cmsg(&msg) : WEIR_ECN_NONE;
+#endif
+    if (r < 0) {
+        int err = weir_sock_errno();
+        if (weir_rt_would_block(err)) return 0;
+        t->error = err;
+        return -1;
+    }
+    if (addr && addr_len) *addr_len = weir_rt_from_sockaddr((struct sockaddr *)&ss, addr, WEIR_ADDR_MAX);
+    return (int)r;
+}
+
+#ifdef __linux__
+static size_t udp_recv_batch(weir_rt *t, uint8_t *bufs, size_t *lens, uint8_t *addrs, size_t *addr_lens,
+                             uint32_t *ecns, size_t count)
+{
+    struct mmsghdr msgs[WEIR_RT_BATCH];
+    struct iovec iovs[WEIR_RT_BATCH];
+    struct sockaddr_storage names[WEIR_RT_BATCH];
+    uint8_t ctls[WEIR_RT_BATCH][64];
+    size_t i;
+    int r;
+    if (count > WEIR_RT_BATCH) count = WEIR_RT_BATCH;
+    memset(msgs, 0, sizeof msgs);
+    for (i = 0; i < count; i++) {
+        iovs[i].iov_base = bufs + i * t->mtu;
+        iovs[i].iov_len = t->mtu;
+        msgs[i].msg_hdr.msg_name = &names[i];
+        msgs[i].msg_hdr.msg_namelen = sizeof names[i];
+        msgs[i].msg_hdr.msg_iov = &iovs[i];
+        msgs[i].msg_hdr.msg_iovlen = 1;
+        msgs[i].msg_hdr.msg_control = ctls[i];
+        msgs[i].msg_hdr.msg_controllen = sizeof ctls[i];
+    }
+    r = recvmmsg(t->fd, msgs, (unsigned int)count, 0, NULL);
+    if (r < 0) {
+        int err = weir_sock_errno();
+        if (!weir_rt_would_block(err)) t->error = err;
+        return 0;
+    }
+    for (i = 0; i < (size_t)r; i++) {
+        lens[i] = msgs[i].msg_len;
+        addr_lens[i] = weir_rt_from_sockaddr((struct sockaddr *)&names[i], addrs + i * WEIR_ADDR_MAX, WEIR_ADDR_MAX);
+        ecns[i] = t->ecn ? ecn_from_cmsg(&msgs[i].msg_hdr) : WEIR_ECN_NONE;
+    }
+    return (size_t)r;
+}
+
+static size_t udp_send_batch(weir_rt *t, const uint8_t *bufs, const size_t *lens, const uint8_t *addrs,
+                             const size_t *addr_lens, uint32_t ecn, size_t count)
+{
+    struct mmsghdr msgs[WEIR_RT_BATCH];
+    struct iovec iovs[WEIR_RT_BATCH];
+    struct sockaddr_storage names[WEIR_RT_BATCH];
+    size_t i, n = 0;
+    int r;
+    if (count > WEIR_RT_BATCH) count = WEIR_RT_BATCH;
+    memset(msgs, 0, sizeof msgs);
+    for (i = 0; i < count; i++) {
+        size_t sl = weir_rt_to_sockaddr(addrs + i * WEIR_ADDR_MAX, addr_lens[i], t->v6, &names[i]);
+        if (sl == 0) break;
+        iovs[i].iov_base = (void *)(bufs + i * t->mtu);
+        iovs[i].iov_len = lens[i];
+        msgs[i].msg_hdr.msg_name = &names[i];
+        msgs[i].msg_hdr.msg_namelen = (socklen_t)sl;
+        msgs[i].msg_hdr.msg_iov = &iovs[i];
+        msgs[i].msg_hdr.msg_iovlen = 1;
+        n++;
+    }
+    if (n == 0) return 0;
+    if (t->ecn) {
+        int tos = tos_of(t, ecn ? ecn : WEIR_ECN_ECT0);
+        if (t->v6) setsockopt(t->fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, sizeof tos);
+        else setsockopt(t->fd, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
+    }
+    r = sendmmsg(t->fd, msgs, (unsigned int)n, 0);
+    if (r < 0) {
+        int err = weir_sock_errno();
+        if (!weir_rt_would_block(err)) t->error = err;
+        return 0;
+    }
+    return (size_t)r;
+}
+#endif
+
+static void udp_close(weir_rt *t) { weir_sock_close(t->fd); }
+
+static const weir_rt_ops udp_ops = {udp_send, udp_recv,
+#ifdef __linux__
+                                    udp_recv_batch, udp_send_batch,
+#else
+                                    NULL, NULL,
+#endif
+                                    udp_close};
+
+void weir_rt_udp_config_default(weir_rt_udp_config *cfg)
+{
+    memset(cfg, 0, sizeof *cfg);
+    cfg->bind_addr[0] = 6; /* [::]:0, dual stack */
+    cfg->bind_len = WEIR_RT_ADDR_V6;
+    cfg->mtu = 1200;
+    cfg->recv_buffer = 1u << 20;
+    cfg->send_buffer = 1u << 20;
+}
+
+weir_rt *weir_rt_udp_open(const weir_rt_udp_config *cfg)
+{
+    weir_rt *t;
+    struct sockaddr_storage ss;
+    size_t sl;
+    bool v6;
+    int one = 1, zero = 0;
+    if (!cfg || weir_rt_platform_init() != 0) return NULL;
+    v6 = cfg->bind_len == WEIR_RT_ADDR_V6 && cfg->bind_addr[0] == 6;
+    if (!v6 && !(cfg->bind_len == WEIR_RT_ADDR_V4 && cfg->bind_addr[0] == 4)) return NULL;
+    t = (weir_rt *)calloc(1, sizeof *t);
+    if (!t) return NULL;
+    t->ops = &udp_ops;
+    t->mtu = cfg->mtu ? cfg->mtu : 1200;
+    t->v6 = v6;
+    t->ecn = cfg->ecn != 0;
+    t->dscp = (uint8_t)(cfg->dscp & 63u);
+    t->fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (t->fd == WEIR_BAD_SOCK) goto fail;
+    if (v6) setsockopt(t->fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&zero, sizeof zero);
+    if (cfg->recv_buffer) {
+        int v = (int)cfg->recv_buffer;
+        setsockopt(t->fd, SOL_SOCKET, SO_RCVBUF, (const char *)&v, sizeof v);
+    }
+    if (cfg->send_buffer) {
+        int v = (int)cfg->send_buffer;
+        setsockopt(t->fd, SOL_SOCKET, SO_SNDBUF, (const char *)&v, sizeof v);
+    }
+    {
+        int tos = tos_of(t, t->ecn ? WEIR_ECN_ECT0 : 0);
+        if (v6) setsockopt(t->fd, IPPROTO_IPV6, IPV6_TCLASS, (const char *)&tos, sizeof tos);
+        setsockopt(t->fd, IPPROTO_IP, IP_TOS, (const char *)&tos, sizeof tos); /* v4 peers of a dual-stack socket */
+    }
+#ifndef _WIN32
+    if (t->ecn) { /* read marks back; absent on platforms without the option */
+#ifdef IP_RECVTOS
+        setsockopt(t->fd, IPPROTO_IP, IP_RECVTOS, &one, sizeof one);
+#endif
+#ifdef IPV6_RECVTCLASS
+        if (v6) setsockopt(t->fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &one, sizeof one);
+#endif
+    }
+#endif
+    (void)one;
+    sl = weir_rt_to_sockaddr(cfg->bind_addr, cfg->bind_len, v6, &ss);
+    if (sl == 0 || bind(t->fd, (struct sockaddr *)&ss, (weir_socklen)sl) != 0) goto fail;
+    if (!weir_rt_set_nonblocking(t->fd)) goto fail;
+    return t;
+fail:
+    t->error = weir_sock_errno();
+    if (t->fd != WEIR_BAD_SOCK) weir_sock_close(t->fd);
+    free(t);
+    return NULL;
+}

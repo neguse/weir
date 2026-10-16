@@ -18,6 +18,7 @@ else()
   set(WEIR_WARNINGS -Wall -Wextra -Wconversion -Wsign-conversion -Wvla -Wshadow -Wstrict-prototypes -pedantic -Werror)
 endif()
 set(WEIR_PROTO_SOURCES proto/wire.c proto/crypto.c proto/conn.c proto/token.c proto/client.c proto/server.c)
+set(WEIR_RT_SOURCES rt/rt.c rt/udp.c rt/tcp.c rt/pump.c rt/pcap.c)
 
 if(WEIR_SANITIZE)
   add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
@@ -38,8 +39,24 @@ add_library(weir_static STATIC $<TARGET_OBJECTS:weir_proto>)
 set_target_properties(weir_static PROPERTIES OUTPUT_NAME weir)
 target_include_directories(weir_static PUBLIC ffi)
 
-add_library(weir SHARED $<TARGET_OBJECTS:weir_proto>)
-target_include_directories(weir PUBLIC ffi)
+# The runtime (sockets, clocks, randomness) is not freestanding: a separate static
+# library for C users, and part of the shared library for bindings.
+add_library(weir_rt STATIC ${WEIR_RT_SOURCES})
+target_compile_options(weir_rt PRIVATE ${WEIR_WARNINGS})
+target_include_directories(weir_rt PUBLIC rt ffi)
+target_link_libraries(weir_rt PUBLIC weir_static)
+
+add_library(weir SHARED $<TARGET_OBJECTS:weir_proto> ${WEIR_RT_SOURCES})
+target_compile_options(weir PRIVATE ${WEIR_WARNINGS})
+target_compile_definitions(weir PRIVATE WEIR_SHARED WEIR_BUILD)
+target_include_directories(weir PUBLIC ffi rt)
+if(NOT MSVC)
+  target_compile_options(weir PRIVATE -fvisibility=hidden)
+endif()
+if(WIN32)
+  target_link_libraries(weir_rt PUBLIC ws2_32 bcrypt)
+  target_link_libraries(weir PRIVATE ws2_32 bcrypt)
+endif()
 
 add_library(weir_sim STATIC sim/sim.c)
 target_compile_options(weir_sim PRIVATE ${WEIR_WARNINGS})
@@ -52,6 +69,11 @@ foreach(t test_wire test_crypto test_conn test_handshake test_loss)
   target_link_libraries(${t} PRIVATE weir_static weir_sim)
   add_test(NAME ${t} COMMAND ${t})
 endforeach()
+
+add_executable(test_rt tests/test_rt.c)
+target_compile_options(test_rt PRIVATE ${WEIR_WARNINGS})
+target_link_libraries(test_rt PRIVATE weir_rt)
+add_test(NAME test_rt COMMAND test_rt)
 
 if(NOT WIN32)
   # Same sources with freestanding flags, only to prove they need nothing from libc.

@@ -9,8 +9,10 @@ ffi/weir.h   public header; the whole API
 proto/       C99 freestanding core: wire format, AEAD, ack ranges, RACK/PTO loss detection,
              lanes, fragmentation, four delivery modes, tagged ack/loss notification,
              connect tokens, client and server handshake
+rt/          runtime: UDP (dual stack, DSCP, ECN, batched on Linux) and TCP transports,
+             clocks, randomness, pump loops for the core, pcap-ng capture
 sim/         deterministic network simulator (delay, jitter, loss, bandwidth queue)
-tests/       unit tests, loss-50% milestone test, libFuzzer harnesses
+tests/       unit tests, loss-50% milestone test, socket tests, libFuzzer harnesses
 dotnet/      C# wrapper (LibraryImport) and its loopback tests
 ```
 
@@ -101,6 +103,20 @@ the bounds at run time; `weir_probe` sends padding to use the probe budget.
 lost or dropped and every rate change. `weir_stats` splits bytes sent into payload,
 retransmissions, headers and tags, acks, pings and padding.
 
+## Runtime
+
+`rt/weir_rt.h` is the only part that touches the operating system. A transport
+(`weir_rt`) puts datagrams in, takes them out and answers its MTU; addresses are opaque
+bytes (family, port, ip). `weir_rt_udp_open` gives a UDP socket, dual stack when bound to
+a v6 address, with DSCP and ECN marks on the IP header and `recvmmsg` / `sendmmsg`
+batches on Linux. `weir_rt_tcp_connect` / `weir_rt_tcp_listen` give a stream carrying
+length-framed datagrams for networks where UDP does not pass; the core runs on it
+unchanged, with the head-of-line blocking a stream brings. `weir_rt_server_pump` and
+`weir_rt_client_pump` move everything between a transport and the core in one call;
+`weir_rt_wait_ms` turns the core's next timeout into a wait. `weir_pcap_open` writes a
+pcap-ng capture (datagrams inside synthetic IP + UDP headers, keys in a local block).
+Linux is tested; the Windows and BSD paths compile against the same sources but are not.
+
 ## Keepalive and sleep
 
 With `keepalive_us` set, a PING goes out after that long without sending anything, so NAT
@@ -129,5 +145,4 @@ of band. The window bounds the sequence span in flight per lane and reliable mod
 
 ## Not yet
 
-PMTUD, runtime socket drivers, Unity `DllImport` bindings. Windows and MSVC builds are
-untested.
+PMTUD, Unity `DllImport` bindings. Windows and MSVC builds are untested.
