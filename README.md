@@ -29,7 +29,9 @@ The C# sources in `dotnet/Weir` compile in Unity 2021.2 or later without changes
 comes from `Marshal`. Desktop players load the shared library `weir` from `Plugins/`;
 iOS, tvOS, visionOS and WebGL players link `libweir_full.a` statically through
 `__Internal`. Trace hooks must be `[UnmanagedCallersOnly]` static methods, which IL2CPP
-supports as of that version.
+supports as of that version. `dotnet/Weir.UnityPlayer` is a check project: `tests/unity_player.sh`
+copies the wrapper and the shared library into it, builds a Linux player with the local
+editor (Mono, or IL2CPP with `il2cpp`) and runs it headless; both passed with Unity 6000.3.1f1.
 
 `tests/soak.sh` runs a server and a client over real sockets in a network namespace with
 netem profiles (WiFi, LTE, a congested link, heavy loss); it needs root and is not a
@@ -149,8 +151,7 @@ and HTTP-only paths. `weir_rt_wt_connect` / `weir_rt_wt_listen` / `weir_rt_wt_ac
 them as HTTP/3 datagrams in a WebTransport session (QUIC and TLS 1.3 from ngtcp2, nghttp3 and
 GnuTLS, built in when pkg-config finds them); the client pins the server certificate's
 SHA-256, as a browser's `serverCertificateHashes` does, and `weir_rt_wt_selfsigned` makes a
-development certificate. The session speaks the protocol as the WebTransport over HTTP/3
-draft describes it, but has only been run against itself, not a browser. On Linux, equal-sized datagrams to one peer in a batch leave as one
+development certificate; `tests/wt_browser.sh` opens a session from headless Chrome. On Linux, equal-sized datagrams to one peer in a batch leave as one
 segmented send (UDP GSO), and `weir_rt_uring_open` puts a UDP socket's receives and
 sends on an io_uring so a batch costs one system call or none. `weir_rt_server_pump` and
 `weir_rt_client_pump` move everything between a transport and the core in one call;
@@ -163,7 +164,8 @@ API instead, sends included, and `weir_replay` runs it again on a fresh connecti
 compares every datagram and event that comes out, byte for byte. `weir_rt_rio_open` is
 the Windows registered I/O counterpart of the ring; it is built with mingw-w64 but has
 not run here (wine has no RIO).
-Linux is tested; the Windows and BSD paths compile against the same sources but are not.
+Linux and FreeBSD are tested (FreeBSD in a VM); the Windows path compiles against the same
+sources and runs under wine.
 
 ## Path MTU
 
@@ -223,7 +225,5 @@ flight, so an input lane can detect a dead peer faster than the connection's
 
 ## Not here
 
-Windows and MSVC builds, BSD sockets and Unity players compile from the same sources but
-have not been run here; the WebTransport session has not been run against a browser; every
-constant is a placeholder until measured on WiFi and cellular links. The reasons are in
-`docs/stance.md`.
+MSVC builds have not been run here (mingw-w64 under wine has); every constant is a
+placeholder until measured on WiFi and cellular links. The reasons are in `docs/stance.md`.

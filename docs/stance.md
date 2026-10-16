@@ -376,17 +376,17 @@ probe_bytes を埋めるのは「落ちても困らない低優先データ」�
 | 運搬路の形 | weir_rt: send / recv / mtu / fd / close。アドレスは [family][port][ip] の 7 か 19 バイト。バッチは Linux だけ本物、他はループ | 「入れる / 出す / MTU を答える」の最小契約。fd を出すのは呼び出し側の poll ループに乗せるため | 高 | 運搬路が fd を持たない環境（ゲーム機の独自 API）で fd 前提が邪魔になった（fd は任意にする） |
 | TCP 運搬路 | 2 バイト長の枠付きストリーム。接続 1 本 = ピア 1 つ。空のデータグラムは送れない（アイドルと区別できない）。proto 側は無変更 | 覆す条件「proto の変更が大量に必要」は起きなかった。抽象は正しかった | 高 | なし |
 | dual stack | 既定は [::]:0 の v6 ソケットで v4 は mapped アドレス。受信側で v4 に戻す | ソケット 1 本で両方受ける。アプリは family を気にしない | 高 | v6 ソケットが使えない環境（古い Windows など） |
-| ECN と DSCP | UDP は送信ごとに TOS を設定し、受信は recvmsg の cmsg で読む。DSCP は付けるだけ付ける | 「付けるだけ付ける」の方針。loopback では往復が確認できる | 中 | setsockopt の毎回呼びが遅い（sendmsg の cmsg に変える） |
+| ECN と DSCP | UDP は送信ごとに TOS を設定し、受信は recvmsg の cmsg で読む（IPv4 の cmsg 型は Linux が IP_TOS、BSD / Apple が IP_RECVTOS で、両方を受ける）。DSCP は付けるだけ付ける | 「付けるだけ付ける」の方針。loopback では Linux と FreeBSD で往復が確認できる | 中 | setsockopt の毎回呼びが遅い（sendmsg の cmsg に変える） |
 | pcap-ng | 合成した IP + UDP ヘッダに生データグラムを入れ、鍵はローカル用ブロック。Wireshark は UDP の会話として見える。復号はしない | 開発時の可視化が目的。ディセクタを書くまでは生のまま | 中 | ディセクタを書いた（鍵ブロックの形式を決め直す） |
 | レコード & リプレイ | 2 段。pcap-ng の読み戻しは一方の端点宛てのデータグラムを記録時刻で新しい接続に流す（受信側のみ）。weir_rec_* は接続 API の呼び出しを時刻と中身ごと記録し、weir_replay が同じ呼び出しを新しい接続で再実行して出てくるデータグラムとイベントを 1 バイトずつ比べる（送信側込み） | 接続は入力に対して決定論的なので、API 境界で記録すれば完全に再現できる。記録には鍵が入るので扱いはセッションと同じ | 中 | API が増えるたびに記録の種類を増やし忘れる（記録側を生成にする） |
 | 高速パス | Linux は GSO（UDP_SEGMENT、同じ宛先の等サイズ列）と io_uring（受信を常時ポスト、送信をキュー、生 syscall で liburing なし）。Windows は RIO を SDK の宣言どおりに書き、mingw-w64 でコンパイルだけ確認（wine に RIO はない） | 入れる根拠は実測で、ここでは loopback の動作確認まで。RIO は Windows 実機で最初に検証する形 | 低 | 実測で syscall 数が効かなかった（既定を sendmmsg に戻す）/ RIO が実機で動かなかった |
 | WebSocket 運搬路 | ws://（TLS なし）のバイナリフレーム。HTTP upgrade と SHA-1 / base64 を同梱。断片化メッセージと拡張は拒否 | ブラウザと HTTP しか通らない経路の最後の手段。TLS は同梱しない（wss:// は外側で終端する） | 中 | wss:// が要った（TLS を運搬路の外側で終端する構成を決める） |
-| WebTransport 運搬路 | ngtcp2 + nghttp3 + GnuTLS の上で 1 セッション = 1 weir_rt。CONNECT :protocol=webtransport で開き、データグラムは HTTP/3 データグラム（quarter stream id + 本体）。pkg-config で 3 つが見つかった時だけ実体で、なければ全 API が NULL / -1。サーバーは 1 ソケットを全セッションで共有し接続 ID で振り分ける。証明書は SHA-256 のピン留め（ブラウザの serverCertificateHashes と同じ形）か無検証（開発用）。mtu の上限は 1100（1200 バイトの QUIC パケットに収まる分）。ngtcp2 のペーサーは使わない（update_pkt_tx_time を呼ばない）。送信は窓が閉じている間セッション内のキュー（64）に待つ | ブラウザが UDP で話せる唯一の経路。QUIC / TLS / HTTP/3 を自前で書く理由はなく、「コアには入れない」のとおり rt/ の任意依存に留める。ペーサーはコアに既にあり、運搬路が「数十 µs 後に」と言うにはこの契約にタイマーがない。QUIC の輻輳制御とコアの輻輳制御は二重になる（TCP 運搬路と同じ性質） | 低 | ブラウザ相手で開かなかった（nghttp3 は SETTINGS_ENABLE_WEBTRANSPORT を送れず draft02 ヘッダだけ。実ブラウザは未検証）/ ngtcp2 がペーサー未使用時の送信を止めた / 共有ソケットの線形探索（最大 64 セッション）が足りなかった |
+| WebTransport 運搬路 | ngtcp2 + nghttp3 + GnuTLS の上で 1 セッション = 1 weir_rt。CONNECT :protocol=webtransport で開き、データグラムは HTTP/3 データグラム（quarter stream id + 本体）。pkg-config で 3 つが見つかった時だけ実体で、なければ全 API が NULL / -1。サーバーは 1 ソケットを全セッションで共有し接続 ID で振り分ける。証明書は SHA-256 のピン留め（ブラウザの serverCertificateHashes と同じ形）か無検証（開発用）。mtu の上限は 1100（1200 バイトの QUIC パケットに収まる分）。ngtcp2 のペーサーは使わない（update_pkt_tx_time を呼ばない）。送信は窓が閉じている間セッション内のキュー（64）に待つ。制御ストリームの SETTINGS は nghttp3 に任せず自前で書く（ENABLE_WEBTRANSPORT と WT_MAX_SESSIONS を載せるため。nghttp3 は制御ストリームを束縛しなくても動く） | ブラウザが UDP で話せる唯一の経路。QUIC / TLS / HTTP/3 を自前で書く理由はなく、「コアには入れない」のとおり rt/ の任意依存に留める。ペーサーはコアに既にあり、運搬路が「数十 µs 後に」と言うにはこの契約にタイマーがない。QUIC の輻輳制御とコアの輻輳制御は二重になる（TCP 運搬路と同じ性質）。Chrome 138（headless）でセッションが開きデータグラムが往復することを tests/wt_browser.sh で確認した | 中 | ブラウザが draft02 / draft07 の両方を落とした（SETTINGS の項目を足す）/ ngtcp2 がペーサー未使用時の送信を止めた / nghttp3 が制御ストリームの束縛を必須にした / 共有ソケットの線形探索（最大 64 セッション）が足りなかった |
 | sync の形 | weir_sync_set(id, priority, cost) と weir_sync_pick(now, budget) → id 列。tick ごとに priority を積み、積算の高い順に cost が予算に収まるものを拾う。拾われたら 0 に戻る | Halo Reach の優先度アキュムレータそのもの。ID と数字だけで書ける範囲に留め、実体の中身を知らない | 中 | 距離減衰など「スコアの作り方」を同梱してほしい要望が多い（別モジュール） |
 | 鍵ローテーション | 次の鍵 = HChaCha20(現在の鍵, 固定ラベル)。鍵フェーズビットで知らせ、受けた側は次の鍵で開けたら追随。前の鍵は遅延パケットのために保持。新しい鍵のパケットが ack されるまで次の回転は待つ（ack を得るために PING を 1 発） | QUIC の Key Update から TLS の鍵スケジュールを抜いたもの。一方向導出で前方秘匿が得られる | 中 | 導出をラベル固定の HChaCha20 にしたことが暗号学的に問題だと指摘された（HKDF に変える） |
 | 送信の時間的集約 | send_aggregate_us の間、新規データを溜めてまとめて出す。起点は最初に見た emit、再送 / ack / keepalive / プローブは待たない | 電波の起床回数を減らすのはモバイルの要件。遅延を払うかはアプリの設定 | 中 | 集約で入力の遅延が増えたという実機の苦情 |
 | rt/ の C# ラッパー | Transport（UDP / TCP / WebSocket）、Listener、Capture / CaptureReader、Rt（時計・乱数・アドレス）。駆動は ServerPump / ClientPump | C# にもソケットはあるが、バッチ・ECN・GSO・pcap はネイティブ側にしかない。Unity の IL2CPP でも同じ経路で動く | 中 | C# 側のソケットで十分で、ラッパーが使われなかった |
-| Unity | 同じ C# ソースを UNITY_5_3_OR_NEWER で DllImport + Marshal に切り替える。宣言は生成スクリプト 1 本から LibraryImport と DllImport の両方を出す | 2 系統の宣言を手で揃え続けるとずれる。静的リンクは libweir_full.a + __Internal | 中 | Unity 側で実機検証して直す点が出た（ここでは未検証） |
+| Unity | 同じ C# ソースを UNITY_5_3_OR_NEWER で DllImport + Marshal に切り替える。宣言は生成スクリプト 1 本から LibraryImport と DllImport の両方を出す。dotnet/Weir.UnityPlayer はラッパーをそのまま置いて Linux プレイヤーを組み、UDP・WebTransport・sync を実行する検査プロジェクト | 2 系統の宣言を手で揃え続けるとずれる。静的リンクは libweir_full.a + __Internal。Linux の Mono と IL2CPP のプレイヤーで通ることは確認した | 中 | 他プラットフォーム（iOS / Android / コンソール）のプレイヤーで直す点が出た |
 | PMTUD | DPLPMTUD 式。mtu（1200）は常に通るサイズ兼メッセージの分割単位、max_mtu まで PING + PADDING のプローブで二分探索し、ack されたサイズでデータグラムを作る。大きなデータの 6 連続損失（小さいものは届いている）でブラックホールと見なし mtu に戻す。プローブの損失は探索の一部なのでブラックホール判定に使わない。再探索はトラフィックに相乗りし、アイドル接続を起こさない | 分割単位は送信時点の mtu_in_use。フラグメントはバイトオフセットを持ち、経路が縮んだら待ち行列のチャンクを切り直す。受信側は範囲（最大 16）を併合する | 中 | 範囲 16 で足りず refuse が頻発した（範囲数を上げるか 64 バイト粒度のビットマップに変える） |
 
 ## 未決とマイルストーン
@@ -400,8 +400,10 @@ probe_bytes を埋めるのは「落ちても困らない低優先データ」�
 - [ ] ハンドシェイクの再送間隔 250 ms とタイムアウト 10 s、クッキー寿命、再開トークン寿命 300 s の実機値
 - [ ] 輻輳制御の初期レート 512 kbps、下限 64 kbps、時定数 100 ms / 500 ms、閾値 5 ms、quantum 1 ms の実機値（netem の soak は docs/log/2026-10-17-soak-netem.md、実機はまだ）
 - [ ] keepalive の既定（無効）と学習の上限、PMTUD の再探索間隔 60 s、ブラックホール判定 6 連続の実機値
-- [x] Windows: mingw-w64 でクロスビルドし wine で test_wire / crypto / sync / conn / handshake / rt を実行（ECN の読み取りは Windows では未対応）。MSVC、BSD、Unity プレイヤーは未実行
-- [ ] WebTransport をブラウザ（Chrome）相手に開く。今は自分同士の loopback のみ（上の表の覆す条件）
+- [x] Windows: mingw-w64 でクロスビルドし wine で test_wire / crypto / sync / conn / handshake / rt を実行（ECN の読み取りは Windows では未対応）。MSVC は手元にないので未実行
+- [x] Unity: 6000.3.1f1 の Linux プレイヤー（Mono と IL2CPP）で UDP の接続・WebTransport・sync が動く（tests/unity_player.sh、同じ記録）
+- [x] BSD: FreeBSD 15.1（qemu）で ASan と Release の ctest 全通過（docs/log/2026-10-17-freebsd-unity.md）。IPv4 の ECN は IP_RECVTOS 型の cmsg で届くので udp.c で両方を読む
+- [x] WebTransport をブラウザ相手に開く: Chrome 138 headless でセッションとデータグラムの往復（tests/wt_browser.sh、docs/log/2026-10-17-freebsd-unity.md）
 
 ### マイルストーン 1（完了）
 
@@ -414,9 +416,9 @@ probe_bytes を埋めるのは「落ちても困らない低優先データ」�
 
 この文書が「やる」と書いた設計を全部入れた段階。
 入ったもの: AEAD と鍵ローテーション、レーン・スロット・期限・レーン別タイムアウト、接続トークンとステートレスハンドシェイク・再開・NAT リバインド・CLOSE、遅延ベースの輻輳制御と予算 API・ペーシング・ECN・トレース・統計分離、バイト単位のフロー制御、keepalive と NAT 寿命学習・スリープ復帰、PMTUD とオフセット式フラグメント、送信の時間的集約、終了時の未 ack 一覧、rt/（UDP・GSO・io_uring・TCP・WebSocket・WebTransport・pcap-ng の記録と読み戻しとリプレイ）、sync/、C# の全 API（rt/ 込み）と Unity 向けの形、mingw + wine での Windows 実行確認。
-入れなかったものはない。実機（WiFi / LTE / Windows / Unity / ブラウザ）での検証だけが残る。
+入れなかったものはない。FreeBSD（VM）、Unity の Linux プレイヤー、Chrome は通した。実機（WiFi / LTE / Windows）での計測だけが残る。
 
 ### 次
 
-実機。WiFi / LTE / Windows / Unity / ブラウザで動かし、未決の実機値を一つずつ測って表の確信度を上げる。tests/soak.sh が netem での下敷き。
+実機。WiFi / LTE / Windows で動かし、未決の実機値を一つずつ測って表の確信度を上げる。tests/soak.sh が netem での下敷き。
 機能の追加はその後で、候補は入れなかったものの表の「覆す条件」に書いてある。

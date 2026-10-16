@@ -43,6 +43,11 @@ typedef struct wt_ep {
     ngtcp2_path path;
     uint8_t static_secret[32];
     int64_t session_stream; /* the CONNECT stream, -1 until opened */
+    /* our control stream: written here, not by nghttp3, so that its SETTINGS can carry
+     * the WebTransport entries nghttp3 has no field for */
+    int64_t ctrl_stream;
+    uint8_t ctrl_buf[64];
+    size_t ctrl_len, ctrl_sent;
     bool session_open;
     bool h3_ready;
     bool handed_out; /* server: accept returned it */
@@ -92,20 +97,34 @@ static ngtcp2_conn *get_conn(ngtcp2_crypto_conn_ref *ref) { return ((wt_ep *)ref
 /* QUIC variable-length integers (RFC 9000 16), big-endian with the length in the top bits. */
 static size_t wt_varint_write(uint8_t *out, uint64_t v)
 {
-    if (v < 64) {
-        out[0] = (uint8_t)v;
-        return 1;
+    size_t n = v < 64 ? 1 : v < 16384 ? 2 : v < 1073741824 ? 4 : 8, i;
+    for (i = n; i-- > 0;) {
+        out[i] = (uint8_t)v;
+        v >>= 8;
     }
-    if (v < 16384) {
-        out[0] = (uint8_t)(0x40u | (v >> 8));
-        out[1] = (uint8_t)v;
-        return 2;
+    out[0] = (uint8_t)(out[0] | (uint8_t)((n == 1 ? 0u : n == 2 ? 1u : n == 4 ? 2u : 3u) << 6));
+    return n;
+}
+
+/* The control stream: its type, then one SETTINGS frame. Beyond what nghttp3 would send
+ * (no QPACK dynamic table, CONNECT protocol, HTTP/3 datagrams), the WebTransport entries
+ * a browser looks for: ENABLE_WEBTRANSPORT (draft02) and WT_MAX_SESSIONS (draft07+). */
+static size_t wt_control_stream(uint8_t *out)
+{
+    static const uint64_t settings[][2] = {
+        {0x01, 0}, {0x07, 0}, {0x08, 1}, {0x33, 1}, {0x2b603742, 1}, {0xc671706a, 1},
+    };
+    uint8_t body[48];
+    size_t bl = 0, n = 0, i;
+    for (i = 0; i < sizeof settings / sizeof settings[0]; i++) {
+        bl += wt_varint_write(body + bl, settings[i][0]);
+        bl += wt_varint_write(body + bl, settings[i][1]);
     }
-    out[0] = (uint8_t)(0x80u | (v >> 24));
-    out[1] = (uint8_t)(v >> 16);
-    out[2] = (uint8_t)(v >> 8);
-    out[3] = (uint8_t)v;
-    return 4; /* quarter stream ids never need eight bytes here */
+    out[n++] = 0x00; /* stream type: control */
+    out[n++] = 0x04; /* frame type: SETTINGS */
+    n += wt_varint_write(out + n, bl);
+    memcpy(out + n, body, bl);
+    return n + bl;
 }
 
 static size_t wt_varint_read(const uint8_t *in, size_t len, uint64_t *v)
@@ -291,7 +310,7 @@ static int h3_setup(wt_ep *ep)
 {
     nghttp3_callbacks cb;
     nghttp3_settings st;
-    int64_t ctrl, qenc, qdec;
+    int64_t qenc, qdec;
     memset(&cb, 0, sizeof cb);
     cb.acked_stream_data = h3_acked_stream_data;
     cb.stream_close = h3_stream_close;
@@ -309,8 +328,8 @@ static int h3_setup(wt_ep *ep)
     if (ep->client ? nghttp3_conn_client_new(&ep->h3, &cb, &st, NULL, ep)
                    : nghttp3_conn_server_new(&ep->h3, &cb, &st, NULL, ep))
         return -1;
-    if (ngtcp2_conn_open_uni_stream(ep->qc, &ctrl, NULL) != 0) return -1;
-    if (nghttp3_conn_bind_control_stream(ep->h3, ctrl) != 0) return -1;
+    if (ngtcp2_conn_open_uni_stream(ep->qc, &ep->ctrl_stream, NULL) != 0) return -1;
+    ep->ctrl_len = wt_control_stream(ep->ctrl_buf);
     if (ngtcp2_conn_open_uni_stream(ep->qc, &qenc, NULL) != 0) return -1;
     if (ngtcp2_conn_open_uni_stream(ep->qc, &qdec, NULL) != 0) return -1;
     if (nghttp3_conn_bind_qpack_streams(ep->h3, qenc, qdec) != 0) return -1;
@@ -353,6 +372,7 @@ static int q_acked_stream_data_offset(ngtcp2_conn *conn, int64_t stream_id, uint
 {
     wt_ep *ep = (wt_ep *)user_data;
     (void)conn, (void)offset, (void)stream_user_data;
+    if (stream_id == ep->ctrl_stream) return 0; /* ours, not nghttp3's */
     if (ep->h3 && nghttp3_conn_add_ack_offset(ep->h3, stream_id, datalen) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
     return 0;
 }
@@ -486,7 +506,13 @@ static void wt_write(wt_ep *ep, ngtcp2_tstamp now)
         nghttp3_ssize cnt = 0;
         ngtcp2_ssize n, written = 0;
         uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
-        if (ep->h3) {
+        bool ours = ep->h3 && ep->ctrl_sent < ep->ctrl_len;
+        if (ours) {
+            sid = ep->ctrl_stream;
+            vec[0].base = ep->ctrl_buf + ep->ctrl_sent;
+            vec[0].len = ep->ctrl_len - ep->ctrl_sent;
+            cnt = 1;
+        } else if (ep->h3) {
             cnt = nghttp3_conn_writev_stream(ep->h3, &sid, &fin, vec, 8);
             if (cnt < 0) {
                 ep->t.failed = true;
@@ -496,12 +522,16 @@ static void wt_write(wt_ep *ep, ngtcp2_tstamp now)
         if (fin) flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
         n = ngtcp2_conn_writev_stream(ep->qc, &ep->path, &pi, buf, sizeof buf, &written, flags, sid,
                                       (const ngtcp2_vec *)vec, (size_t)cnt, now);
-        if (written > 0 && nghttp3_conn_add_write_offset(ep->h3, sid, (size_t)written) != 0) {
-            ep->t.failed = true;
-            return;
+        if (written > 0) {
+            if (ours) ep->ctrl_sent += (size_t)written;
+            else if (nghttp3_conn_add_write_offset(ep->h3, sid, (size_t)written) != 0) {
+                ep->t.failed = true;
+                return;
+            }
         }
         if (n == NGTCP2_ERR_WRITE_MORE) continue;
         if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
+            if (ours) break; /* the peer's window for it opens with an ack; try then */
             nghttp3_conn_block_stream(ep->h3, sid);
             continue;
         }
@@ -703,6 +733,7 @@ static wt_ep *ep_new(bool client, uint32_t mtu)
     ep->t.mtu = mtu == 0 || mtu > WT_MTU_MAX ? WT_MTU_MAX : mtu;
     ep->client = client;
     ep->session_stream = -1;
+    ep->ctrl_stream = -1;
     ep->ref.get_conn = get_conn;
     ep->ref.user_data = ep;
     return ep;

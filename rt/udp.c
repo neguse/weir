@@ -33,12 +33,17 @@ static int udp_send(weir_rt *t, const void *data, size_t len, const uint8_t *add
 }
 
 #ifndef _WIN32
+/* The received TOS arrives as IP_TOS (int) on Linux and as IP_RECVTOS (one byte) on the
+ * BSDs and Apple; IPv6 is IPV6_TCLASS everywhere. */
 static uint32_t ecn_from_cmsg(struct msghdr *msg)
 {
     struct cmsghdr *c;
     for (c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
-        if ((c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS) ||
-            (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_TCLASS)) {
+        bool v4 = c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS;
+#ifdef IP_RECVTOS
+        v4 = v4 || (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVTOS);
+#endif
+        if (v4 || (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_TCLASS)) {
             int tos = 0;
             if (c->cmsg_len >= CMSG_LEN(sizeof(int))) memcpy(&tos, CMSG_DATA(c), sizeof tos);
             else if (c->cmsg_len >= CMSG_LEN(1)) tos = *(unsigned char *)CMSG_DATA(c);

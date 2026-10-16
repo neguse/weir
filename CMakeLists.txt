@@ -113,6 +113,11 @@ add_executable(soak_rt EXCLUDE_FROM_ALL tests/soak_rt.c)
 target_compile_options(soak_rt PRIVATE ${WEIR_WARNINGS})
 target_link_libraries(soak_rt PRIVATE weir_rt)
 
+# A WebTransport echo server for the browser check; not a test, see tests/wt_browser.sh.
+add_executable(wt_echo EXCLUDE_FROM_ALL tests/wt_echo.c)
+target_compile_options(wt_echo PRIVATE ${WEIR_WARNINGS})
+target_link_libraries(wt_echo PRIVATE weir_rt)
+
 add_executable(test_sync tests/test_sync.c)
 target_compile_options(test_sync PRIVATE ${WEIR_WARNINGS})
 target_link_libraries(test_sync PRIVATE weir_sync)

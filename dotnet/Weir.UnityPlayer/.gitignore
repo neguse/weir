@@ -1,0 +1,14 @@
+# Unity regenerates all of this; tests/unity_player.sh copies the wrapper and the library in.
+Library/
+Logs/
+Temp/
+obj/
+UserSettings/
+Build/
+Assets/Weir/
+Assets/Plugins/
+Assets/Main.unity
+ProjectSettings/*
+!ProjectSettings/ProjectVersion.txt
+Packages/packages-lock.json
+*.meta
