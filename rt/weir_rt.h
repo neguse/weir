@@ -113,6 +113,30 @@ WEIR_API weir_rt *weir_rt_ws_connect(const uint8_t *addr, size_t addr_len, const
 WEIR_API weir_rt *weir_rt_ws_accept(weir_rt_listener *l);
 WEIR_API int weir_rt_ws_ready(weir_rt *t);
 
+/* ---- WebTransport ----
+ * A WebTransport session over HTTP/3 and QUIC with TLS 1.3, for browsers and paths that
+ * only pass HTTPS; each datagram goes as one HTTP/3 datagram. Built on ngtcp2, nghttp3 and
+ * GnuTLS when CMake finds them (WEIR_HAVE_WEBTRANSPORT); otherwise every call here says no.
+ * The listener owns one UDP socket that all its sessions share, so close the sessions
+ * before the listener. A session's mtu is at most 1100: what fits in a 1200-byte QUIC
+ * packet. cert_sha256 pins the server certificate's SHA-256 (what a browser's
+ * serverCertificateHashes takes); NULL accepts any certificate, for development only.
+ * weir_rt_wt_ready: 1 open, 0 still connecting, -1 failed. */
+WEIR_API weir_rt *weir_rt_wt_connect(const uint8_t *addr, size_t addr_len, const char *host, const char *path,
+                                     const uint8_t *cert_sha256, uint32_t mtu);
+WEIR_API int weir_rt_wt_ready(weir_rt *t);
+typedef struct weir_rt_wt_listener weir_rt_wt_listener;
+WEIR_API weir_rt_wt_listener *weir_rt_wt_listen(const uint8_t *addr, size_t addr_len, const char *cert_pem,
+                                                const char *key_pem, uint32_t mtu);
+WEIR_API weir_rt *weir_rt_wt_accept(weir_rt_wt_listener *l); /* NULL while no session is open */
+WEIR_API int weir_rt_wt_listener_fd(const weir_rt_wt_listener *l);
+WEIR_API size_t weir_rt_wt_listener_addr(const weir_rt_wt_listener *l, uint8_t *addr, size_t cap);
+WEIR_API void weir_rt_wt_listener_close(weir_rt_wt_listener *l);
+/* A self-signed ECDSA P-256 certificate valid for 13 days, as PEM, with its SHA-256 for
+ * pinning; for development. 0 on success. */
+WEIR_API int weir_rt_wt_selfsigned(const char *cn, char *cert_pem, size_t cert_cap, char *key_pem, size_t key_cap,
+                                   uint8_t *sha256);
+
 /* ---- driving the core ----
  * One call moves everything waiting on the transport into the server and everything the
  * server has to say back out. Returns datagrams received. */

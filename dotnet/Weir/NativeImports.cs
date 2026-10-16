@@ -257,6 +257,30 @@ namespace Weir
         public static extern int weir_rt_ws_ready(void* t);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void* weir_rt_wt_connect(byte* addr, nuint addrLen, byte* host, byte* path, byte* certSha256, uint mtu);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_rt_wt_ready(void* t);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void* weir_rt_wt_listen(byte* addr, nuint addrLen, byte* certPem, byte* keyPem, uint mtu);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void* weir_rt_wt_accept(void* l);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_rt_wt_listener_fd(void* l);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern nuint weir_rt_wt_listener_addr(void* l, byte* addr, nuint cap);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void weir_rt_wt_listener_close(void* l);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int weir_rt_wt_selfsigned(byte* cn, byte* certPem, nuint certCap, byte* keyPem, nuint keyCap, byte* sha256);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         public static extern nuint weir_rt_server_pump(void* sv, void* t, ulong nowUs, ulong wallS);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
@@ -535,6 +559,30 @@ namespace Weir
 
         [LibraryImport(Lib)]
         public static partial int weir_rt_ws_ready(void* t);
+
+        [LibraryImport(Lib)]
+        public static partial void* weir_rt_wt_connect(byte* addr, nuint addrLen, byte* host, byte* path, byte* certSha256, uint mtu);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_rt_wt_ready(void* t);
+
+        [LibraryImport(Lib)]
+        public static partial void* weir_rt_wt_listen(byte* addr, nuint addrLen, byte* certPem, byte* keyPem, uint mtu);
+
+        [LibraryImport(Lib)]
+        public static partial void* weir_rt_wt_accept(void* l);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_rt_wt_listener_fd(void* l);
+
+        [LibraryImport(Lib)]
+        public static partial nuint weir_rt_wt_listener_addr(void* l, byte* addr, nuint cap);
+
+        [LibraryImport(Lib)]
+        public static partial void weir_rt_wt_listener_close(void* l);
+
+        [LibraryImport(Lib)]
+        public static partial int weir_rt_wt_selfsigned(byte* cn, byte* certPem, nuint certCap, byte* keyPem, nuint keyCap, byte* sha256);
 
         [LibraryImport(Lib)]
         public static partial nuint weir_rt_server_pump(void* sv, void* t, ulong nowUs, ulong wallS);

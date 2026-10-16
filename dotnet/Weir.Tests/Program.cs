@@ -288,6 +288,46 @@ Console.WriteLine($"dotnet loopback: ordered={nextExpected}/{Ordered} unreliable
     Console.WriteLine("dotnet sockets: ok");
 }
 
+// WebTransport: a self-signed certificate the client pins, a session on the loopback,
+// a datagram each way. Skipped where the library was built without it.
+if (!Rt.SelfSignedCertificate("localhost", out var certPem, out var keyPem, out var certHash))
+{
+    Console.WriteLine("dotnet webtransport: not built in, skipped");
+}
+else
+{
+    Check(certPem.StartsWith("-----BEGIN CERTIFICATE-----") && certHash.Length == 32, "self-signed certificate");
+    using var l = new WebTransportListener(Rt.ParseAddress("127.0.0.1:0"), certPem, keyPem);
+    var saddr = l.Address;
+    using var crt = Transport.WebTransportConnect(saddr, "localhost", "/weir", certHash);
+    Transport? srt = null;
+    int ready = 0;
+    ulong start = Rt.NowUs;
+    while (Rt.NowUs < start + 5_000_000 && !(ready == 1 && srt != null))
+    {
+        srt ??= l.Accept();
+        ready = crt.WebTransportReady();
+        Thread.Sleep(1);
+    }
+    Check(ready == 1, $"webtransport client ready {ready}");
+    Check(srt != null, "webtransport server session");
+    if (srt == null) return 1;
+    Check(crt.Mtu == 1100 && srt.Mtu == 1100, $"webtransport mtu {crt.Mtu}");
+    Check(crt.Send("h3 datagram"u8, saddr) == 0, "webtransport send");
+    var buf = new byte[Mtu];
+    var from = new byte[Rt.AddressMax];
+    int n = 0;
+    start = Rt.NowUs;
+    while (Rt.NowUs < start + 5_000_000 && n == 0)
+    {
+        n = srt.Receive(buf, from, out _, out _);
+        if (n == 0) Thread.Sleep(1);
+    }
+    Check(n == 11 && buf.AsSpan(0, 11).SequenceEqual("h3 datagram"u8), $"webtransport server received {n}");
+    srt.Dispose();
+    Console.WriteLine("dotnet webtransport: ok");
+}
+
 if (failures > 0)
 {
     Console.Error.WriteLine($"{failures} failure(s)");

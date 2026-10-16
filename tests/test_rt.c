@@ -1,5 +1,5 @@
 /* The runtime against real sockets on the loopback interface: UDP (dual stack, ECN, batches),
- * TCP framing, the handshake and data through both, and the pcap-ng writer. */
+ * TCP framing, WebSocket, WebTransport, the handshake and data through each, and the pcap-ng writer. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -427,6 +427,86 @@ static void test_ws(void)
     weir_rt_listener_close(l);
 }
 
+/* WebTransport over loopback: a self-signed certificate the client pins, a wrong pin
+ * refused, datagrams both ways up to the session's mtu, then the whole core through it.
+ * Skipped where the QUIC, HTTP/3 and TLS libraries are not built in. */
+static void test_wt(void)
+{
+    endpoints e;
+    uint8_t laddr[WEIR_ADDR_MAX], saddr[WEIR_ADDR_MAX], buf[MTU], big[MTU], from[WEIR_ADDR_MAX], hash[32];
+    static char cert[4096], key[4096];
+    size_t llen, slen, flen;
+    weir_rt_wt_listener *l;
+    weir_rt *crt, *srt = NULL;
+    uint32_t ecn, mtu;
+    int i, r, cr = 0;
+    if (weir_rt_wt_selfsigned("localhost", cert, sizeof cert, key, sizeof key, hash) != 0) {
+        printf("test_rt: WebTransport not built in, skipped\n");
+        return;
+    }
+    llen = weir_rt_addr_parse("127.0.0.1:0", laddr, sizeof laddr);
+    l = weir_rt_wt_listen(laddr, llen, cert, key, 0);
+    CHECK(l != NULL);
+    slen = weir_rt_wt_listener_addr(l, saddr, sizeof saddr);
+    {
+        uint8_t wrong[32] = {0};
+        weir_rt *bad = weir_rt_wt_connect(saddr, slen, "localhost", "/weir", wrong, 0);
+        CHECK(bad != NULL);
+        for (i = 0, r = 0; i < 400 && r == 0; i++) {
+            r = weir_rt_wt_ready(bad);
+            CHECK(weir_rt_wt_accept(l) == NULL);
+            if (r == 0) nap_ms(5);
+        }
+        CHECK_EQ(r, (uint64_t)-1);
+        weir_rt_close(bad);
+    }
+    crt = weir_rt_wt_connect(saddr, slen, "localhost", "/weir", hash, 0);
+    CHECK(crt != NULL);
+    for (i = 0; i < 400 && !(cr == 1 && srt); i++) {
+        if (!srt) srt = weir_rt_wt_accept(l);
+        cr = weir_rt_wt_ready(crt);
+        if (cr == 0 || !srt) nap_ms(5);
+    }
+    CHECK_EQ(cr, 1);
+    CHECK(srt != NULL);
+    mtu = weir_rt_mtu(crt);
+    CHECK_EQ(mtu, 1100);
+    CHECK_EQ(weir_rt_mtu(srt), 1100);
+    CHECK_EQ(weir_rt_send(crt, "quic", 4, saddr, slen, WEIR_ECN_NONE), 0);
+    memset(big, 0x5a, mtu);
+    CHECK_EQ(weir_rt_send(crt, big, mtu, saddr, slen, WEIR_ECN_NONE), 0);
+    for (i = 0, r = 0; i < 100 && r == 0; i++) {
+        r = weir_rt_recv(srt, buf, sizeof buf, from, &flen, &ecn);
+        if (r == 0) nap_ms(10);
+    }
+    CHECK_EQ(r, 4);
+    CHECK_EQ(memcmp(buf, "quic", 4), 0);
+    for (i = 0, r = 0; i < 100 && r == 0; i++) {
+        r = weir_rt_recv(srt, buf, sizeof buf, from, &flen, &ecn);
+        if (r == 0) nap_ms(10);
+    }
+    CHECK_EQ(r, mtu);
+    CHECK_EQ(memcmp(buf, big, mtu), 0);
+    CHECK_EQ(weir_rt_send(srt, "h3", 2, from, flen, WEIR_ECN_NONE), 0);
+    for (i = 0, r = 0; i < 100 && r == 0; i++) {
+        r = weir_rt_recv(crt, buf, sizeof buf, from, &flen, &ecn);
+        if (r == 0) nap_ms(10);
+    }
+    CHECK_EQ(r, 2);
+    CHECK_EQ(memcmp(buf, "h3", 2), 0);
+    endpoints_open(&e, mtu, weir_rt_now_us());
+    exchange(&e, srt, crt, saddr, slen, NULL);
+    endpoints_close(&e);
+    weir_rt_close(crt);
+    for (i = 0, r = 0; i < 100 && r == 0; i++) { /* the connection close ends the session */
+        r = weir_rt_recv(srt, buf, sizeof buf, from, &flen, &ecn);
+        if (r == 0) nap_ms(10);
+    }
+    CHECK_EQ(r, (uint64_t)-1);
+    weir_rt_close(srt);
+    weir_rt_wt_listener_close(l);
+}
+
 /* io_uring on a UDP socket (Linux): receives posted on the ring, sends queued to it. */
 static void test_uring(void)
 {
@@ -731,6 +811,7 @@ int main(void)
     test_udp_handshake();
     test_tcp();
     test_ws();
+    test_wt();
     test_uring();
     test_pcap_replay();
     test_record_replay();

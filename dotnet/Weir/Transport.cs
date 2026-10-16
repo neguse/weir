@@ -42,11 +42,37 @@ namespace Weir
 
         /// <summary>Milliseconds to wait for a core timeout; -1 when nothing is pending.</summary>
         public static int WaitMs(ulong nextTimeoutUs, ulong nowUs) => Native.weir_rt_wait_ms(nextTimeoutUs, nowUs);
+
+        /// <summary>
+        /// A self-signed certificate for a WebTransport server in development, as PEM, with
+        /// the SHA-256 a client pins. False when WebTransport is not built into the library.
+        /// </summary>
+        public static bool SelfSignedCertificate(string commonName, out string certPem, out string keyPem, out byte[] sha256)
+        {
+            var cn = Encoding.UTF8.GetBytes(commonName + "\0");
+            var cert = new byte[4096];
+            var key = new byte[4096];
+            var hash = new byte[32];
+            int r;
+            fixed (byte* c = cn, cp = cert, kp = key, h = hash)
+                r = Native.weir_rt_wt_selfsigned(c, cp, (nuint)cert.Length, kp, (nuint)key.Length, h);
+            if (r != 0)
+            {
+                certPem = "";
+                keyPem = "";
+                sha256 = Array.Empty<byte>();
+                return false;
+            }
+            certPem = Encoding.UTF8.GetString(cert, 0, Array.IndexOf(cert, (byte)0));
+            keyPem = Encoding.UTF8.GetString(key, 0, Array.IndexOf(key, (byte)0));
+            sha256 = hash;
+            return true;
+        }
     }
 
     /// <summary>
-    /// A transport: datagrams in and out over UDP, a TCP stream or a WebSocket. Sends and
-    /// receives never block. Not thread-safe.
+    /// A transport: datagrams in and out over UDP, a TCP stream, a WebSocket or a
+    /// WebTransport session. Sends and receives never block. Not thread-safe.
     /// </summary>
     public sealed unsafe class Transport : IDisposable
     {
@@ -106,6 +132,25 @@ namespace Weir
             void* t;
             fixed (byte* a = addr, hp = h, pp = p) t = Native.weir_rt_ws_connect(a, (nuint)addr.Length, hp, pp, mtu);
             if (t == null) throw new InvalidOperationException("weir_rt_ws_connect failed");
+            return new Transport(t);
+        }
+
+        /// <summary>
+        /// A WebTransport session to a server; certSha256 pins its certificate (32 bytes), or
+        /// empty accepts any certificate, for development only. Throws when WebTransport is
+        /// not built into the library.
+        /// </summary>
+        public static Transport WebTransportConnect(ReadOnlySpan<byte> addr, string host, string path,
+                                                    ReadOnlySpan<byte> certSha256, uint mtu = 1100)
+        {
+            if (certSha256.Length != 0 && certSha256.Length != 32)
+                throw new ArgumentException("a SHA-256 is 32 bytes", nameof(certSha256));
+            var h = Encoding.UTF8.GetBytes(host + "\0");
+            var p = Encoding.UTF8.GetBytes(path + "\0");
+            void* t;
+            fixed (byte* a = addr, hp = h, pp = p, cs = certSha256)
+                t = Native.weir_rt_wt_connect(a, (nuint)addr.Length, hp, pp, certSha256.Length == 0 ? null : cs, mtu);
+            if (t == null) throw new InvalidOperationException("weir_rt_wt_connect failed");
             return new Transport(t);
         }
 
@@ -188,6 +233,13 @@ namespace Weir
         {
             ThrowIfDisposed();
             return Native.weir_rt_ws_ready(_t);
+        }
+
+        /// <summary>WebTransport: 1 open, 0 still connecting, -1 failed.</summary>
+        public int WebTransportReady()
+        {
+            ThrowIfDisposed();
+            return Native.weir_rt_wt_ready(_t);
         }
 
         /// <summary>Moves everything between this transport and a server; returns datagrams received.</summary>
@@ -285,6 +337,68 @@ namespace Weir
         }
 
         ~Listener() => Dispose();
+    }
+
+    /// <summary>
+    /// A WebTransport listener: one UDP socket that every session it accepts shares, so
+    /// dispose the sessions before it. Throws when WebTransport is not built into the library.
+    /// </summary>
+    public sealed unsafe class WebTransportListener : IDisposable
+    {
+        private void* _l;
+
+        public WebTransportListener(ReadOnlySpan<byte> addr, string certPem, string keyPem, uint mtu = 1100)
+        {
+            var c = Encoding.UTF8.GetBytes(certPem + "\0");
+            var k = Encoding.UTF8.GetBytes(keyPem + "\0");
+            fixed (byte* a = addr, cp = c, kp = k) _l = Native.weir_rt_wt_listen(a, (nuint)addr.Length, cp, kp, mtu);
+            if (_l == null) throw new InvalidOperationException("weir_rt_wt_listen failed");
+        }
+
+        public int Fd
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return Native.weir_rt_wt_listener_fd(_l);
+            }
+        }
+
+        public byte[] Address
+        {
+            get
+            {
+                ThrowIfDisposed();
+                var addr = new byte[Rt.AddressMax];
+                nuint n;
+                fixed (byte* a = addr) n = Native.weir_rt_wt_listener_addr(_l, a, (nuint)addr.Length);
+                Array.Resize(ref addr, (int)n);
+                return addr;
+            }
+        }
+
+        /// <summary>The next open session, or null while none is; also drives the handshakes.</summary>
+        public Transport? Accept()
+        {
+            ThrowIfDisposed();
+            void* t = Native.weir_rt_wt_accept(_l);
+            return t == null ? null : Transport.Wrap(t);
+        }
+
+        private void ThrowIfDisposed()
+        {
+            if (_l == null) throw new ObjectDisposedException(nameof(WebTransportListener));
+        }
+
+        public void Dispose()
+        {
+            if (_l == null) return;
+            Native.weir_rt_wt_listener_close(_l);
+            _l = null;
+            GC.SuppressFinalize(this);
+        }
+
+        ~WebTransportListener() => Dispose();
     }
 
     /// <summary>A pcap-ng capture being written: datagrams with real addresses, keys in a local block.</summary>

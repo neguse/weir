@@ -44,7 +44,9 @@ cmake --build build && ctest --test-dir build --output-on-failure
 
 Options: `WEIR_SANITIZE` (ASan + UBSan), `WEIR_FUZZ` (clang libFuzzer targets
 `fuzz_recv`, `fuzz_server`, `fuzz_ws` and `fuzz_pcap`), `WEIR_DOTNET` (runs
-`dotnet/Weir.Tests` against the shared library).
+`dotnet/Weir.Tests` against the shared library), `WEIR_WEBTRANSPORT` (on by default; the
+WebTransport transport is built when pkg-config finds `libngtcp2`, `libngtcp2_crypto_gnutls`,
+`libnghttp3` and `gnutls`, and the test for it is skipped otherwise).
 The `freestanding` test fails if `proto/` needs any symbol beyond memcpy, memmove,
 memset and memcmp.
 
@@ -143,7 +145,12 @@ sends them but reports none) and `recvmmsg` / `sendmmsg` batches on Linux. `weir
 length-framed datagrams for networks where UDP does not pass; the core runs on it
 unchanged, with the head-of-line blocking a stream brings. `weir_rt_ws_connect` /
 `weir_rt_ws_accept` do the same as WebSocket binary frames (ws://, no TLS) for browsers
-and HTTP-only paths. On Linux, equal-sized datagrams to one peer in a batch leave as one
+and HTTP-only paths. `weir_rt_wt_connect` / `weir_rt_wt_listen` / `weir_rt_wt_accept` carry
+them as HTTP/3 datagrams in a WebTransport session (QUIC and TLS 1.3 from ngtcp2, nghttp3 and
+GnuTLS, built in when pkg-config finds them); the client pins the server certificate's
+SHA-256, as a browser's `serverCertificateHashes` does, and `weir_rt_wt_selfsigned` makes a
+development certificate. The session speaks the protocol as the WebTransport over HTTP/3
+draft describes it, but has only been run against itself, not a browser. On Linux, equal-sized datagrams to one peer in a batch leave as one
 segmented send (UDP GSO), and `weir_rt_uring_open` puts a UDP socket's receives and
 sends on an io_uring so a batch costs one system call or none. `weir_rt_server_pump` and
 `weir_rt_client_pump` move everything between a transport and the core in one call;
@@ -216,7 +223,7 @@ flight, so an input lane can detect a dead peer faster than the connection's
 
 ## Not here
 
-Decided against, with the reason in `docs/stance.md`: a WebTransport transport (it
-needs TLS and QUIC, which the core never carries). Windows and MSVC builds, BSD sockets and
-Unity players compile from the same sources but have not been run here; every constant
-is a placeholder until measured on WiFi and cellular links.
+Windows and MSVC builds, BSD sockets and Unity players compile from the same sources but
+have not been run here; the WebTransport session has not been run against a browser; every
+constant is a placeholder until measured on WiFi and cellular links. The reasons are in
+`docs/stance.md`.
