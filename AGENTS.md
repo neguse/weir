@@ -13,6 +13,7 @@
 
 - `proto/`: コア。標準ヘッダと `ffi/weir.h` 以外を include しない。`wire.c`（ワイヤ）、`crypto.c`（AEAD）、`conn.c`（接続）、`token.c`・`client.c`・`server.c`（ハンドシェイク）
 - `rt/`: ソケット・時計・乱数。freestanding ではない唯一の層。`proto/` を呼ぶが、`proto/` は `rt/` を知らない
+- `sync/`: 優先度アキュムレータ。`proto/` と同じ規約の freestanding で、`ffi/weir.h` の結果コード以外は何も知らない
 - `sim/`: 決定論ネットシミュレータ。テスト専用
 - `ffi/`: 公開ヘッダ一枚
 - `dotnet/`: C# ラッパーとループバックテスト
@@ -54,6 +55,7 @@ RTT・閾値・タイムアウト・バックオフ・予約バイトなどの�
 - `tests/test_conn.c`: 直結ループバックで意味論を固定する。1 テスト 1 性質、名前は性質。設定はペーシングが効かない高レートにしてあり、ペーシングと予算は専用のケースで見る
 - `tests/test_handshake.c`: クライアントとサーバーの直結。トークン・拒否・再開・リバインド・切断
 - `tests/test_rt.c`: loopback の実ソケット。UDP（dual stack・ECN・バッチ）、TCP の枠付け、両方の上でのハンドシェイクと切断、pcap-ng
+- `tests/test_sync.c`: 優先度アキュムレータの順序・予算・飢餓なし・更新と削除
 - `tests/test_loss.c`: 決定論シミュレータで到達性と静穏性。seed 固定で flaky を許さない。確率的に稀な失敗は seed スイープで炙り出し、原因を直してからスイープ側にも seed を足す
 - `tests/fuzz_recv.c`: libFuzzer。パーサが全状態に到達する脚本形式
 - 新しい性質を足したら、それを壊す変更で落ちることを確認する

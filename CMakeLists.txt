@@ -19,6 +19,7 @@ else()
 endif()
 set(WEIR_PROTO_SOURCES proto/wire.c proto/crypto.c proto/conn.c proto/token.c proto/client.c proto/server.c)
 set(WEIR_RT_SOURCES rt/rt.c rt/udp.c rt/tcp.c rt/pump.c rt/pcap.c)
+set(WEIR_SYNC_SOURCES sync/sync.c)
 
 if(WEIR_SANITIZE)
   add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
@@ -46,10 +47,15 @@ target_compile_options(weir_rt PRIVATE ${WEIR_WARNINGS})
 target_include_directories(weir_rt PUBLIC rt ffi)
 target_link_libraries(weir_rt PUBLIC weir_static)
 
-add_library(weir SHARED $<TARGET_OBJECTS:weir_proto> ${WEIR_RT_SOURCES})
+# The replication helper above proto: freestanding like proto, optional like rt.
+add_library(weir_sync STATIC ${WEIR_SYNC_SOURCES})
+target_compile_options(weir_sync PRIVATE ${WEIR_WARNINGS})
+target_include_directories(weir_sync PUBLIC sync ffi)
+
+add_library(weir SHARED $<TARGET_OBJECTS:weir_proto> ${WEIR_RT_SOURCES} ${WEIR_SYNC_SOURCES})
 target_compile_options(weir PRIVATE ${WEIR_WARNINGS})
 target_compile_definitions(weir PRIVATE WEIR_SHARED WEIR_BUILD)
-target_include_directories(weir PUBLIC ffi rt)
+target_include_directories(weir PUBLIC ffi rt sync)
 if(NOT MSVC)
   target_compile_options(weir PRIVATE -fvisibility=hidden)
 endif()
@@ -74,6 +80,11 @@ add_executable(test_rt tests/test_rt.c)
 target_compile_options(test_rt PRIVATE ${WEIR_WARNINGS})
 target_link_libraries(test_rt PRIVATE weir_rt)
 add_test(NAME test_rt COMMAND test_rt)
+
+add_executable(test_sync tests/test_sync.c)
+target_compile_options(test_sync PRIVATE ${WEIR_WARNINGS})
+target_link_libraries(test_sync PRIVATE weir_sync)
+add_test(NAME test_sync COMMAND test_sync)
 
 if(NOT WIN32)
   # Same sources with freestanding flags, only to prove they need nothing from libc.

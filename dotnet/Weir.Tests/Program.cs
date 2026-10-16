@@ -223,6 +223,19 @@ Console.WriteLine($"dotnet loopback: ordered={nextExpected}/{Ordered} unreliable
     Console.WriteLine("dotnet handshake: ok");
 }
 
+// Sync: the priority accumulator picks the most overdue ids that fit a budget.
+{
+    using var sync = new Sync(8);
+    Check(sync.Set(1, 10, 100) == Result.Ok && sync.Set(2, 30, 100) == Result.Ok && sync.Set(3, 20, 1000) == Result.Ok,
+          "sync entities registered");
+    var ids = new ulong[8];
+    int n = sync.Pick(1000, 150, ids);
+    Check(n == 1 && ids[0] == 2, $"sync picked {n} ids, first {ids[0]}");
+    Check(sync.LastSent(2) == 1000 && sync.Accumulated(1) == 10, "sync bookkeeping");
+    Check(sync.Remove(3) == Result.Ok && sync.Count == 2, "sync removal");
+    Console.WriteLine("dotnet sync: ok");
+}
+
 if (failures > 0)
 {
     Console.Error.WriteLine($"{failures} failure(s)");

@@ -11,6 +11,7 @@ proto/       C99 freestanding core: wire format, AEAD, ack ranges, RACK/PTO loss
              connect tokens, client and server handshake
 rt/          runtime: UDP (dual stack, DSCP, ECN, batched on Linux) and TCP transports,
              clocks, randomness, pump loops for the core, pcap-ng capture
+sync/        optional priority accumulator for replication (opaque ids, priority, cost)
 sim/         deterministic network simulator (delay, jitter, loss, bandwidth queue)
 tests/       unit tests, loss-50% milestone test, socket tests, libFuzzer harnesses
 dotnet/      C# wrapper (LibraryImport) and its loopback tests
@@ -102,6 +103,15 @@ the bounds at run time; `weir_probe` sends padding to use the probe budget.
 `weir_conn_set_trace` installs a hook called for every packet sent, received, acked,
 lost or dropped and every rate change. `weir_stats` splits bytes sent into payload,
 retransmissions, headers and tags, acks, pings and padding.
+
+## Replication helper
+
+`sync/weir_sync.h` is the TNL / Halo Reach priority accumulator as a module above the
+transport, one instance per receiver. The application registers opaque ids with a
+priority (its own scoring: relevance, importance, area of interest) and a cost estimate;
+each tick `weir_sync_pick` accumulates every priority and returns the most overdue ids
+that fit a byte budget, which is what `weir_budget_get` just said. Picked ids start again
+from zero, so nothing starves. The module knows nothing about what an id is.
 
 ## Runtime
 

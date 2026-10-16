@@ -263,6 +263,13 @@ public unsafe struct WeirServerConfig
     }
 }
 
+/// <summary>Mirror of weir_sync_config. Blittable.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct WeirSyncConfig
+{
+    public uint MaxEntities;
+}
+
 /// <summary>Mirror of weir_server_event. Blittable.</summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct WeirServerEvent
@@ -434,4 +441,31 @@ internal static unsafe partial class Native
 
     [LibraryImport(Lib)]
     public static partial uint weir_server_max_clients(void* sv);
+
+    [LibraryImport(Lib)]
+    public static partial void weir_sync_config_default(WeirSyncConfig* cfg);
+
+    [LibraryImport(Lib)]
+    public static partial nuint weir_sync_size(WeirSyncConfig* cfg);
+
+    [LibraryImport(Lib)]
+    public static partial void* weir_sync_init(void* mem, nuint memLen, WeirSyncConfig* cfg);
+
+    [LibraryImport(Lib)]
+    public static partial int weir_sync_set(void* s, ulong id, uint priority, uint cost);
+
+    [LibraryImport(Lib)]
+    public static partial int weir_sync_remove(void* s, ulong id);
+
+    [LibraryImport(Lib)]
+    public static partial uint weir_sync_count(void* s);
+
+    [LibraryImport(Lib)]
+    public static partial nuint weir_sync_pick(void* s, ulong nowUs, uint budgetBytes, ulong* ids, nuint cap);
+
+    [LibraryImport(Lib)]
+    public static partial ulong weir_sync_last_sent(void* s, ulong id);
+
+    [LibraryImport(Lib)]
+    public static partial ulong weir_sync_accumulated(void* s, ulong id);
 }
