@@ -1,0 +1,70 @@
+# Weir AGENTS
+
+レイテンシ重視のメッセージ運搬路。C99 freestanding のコア（`proto/`）を C# から使う。
+設計の選択と根拠は `docs/stance.md`、ビルドと使い方は `README.md`、API は `ffi/weir.h` が全て。
+
+## ソースオブトゥルース
+
+- 設計の現在地: `docs/stance.md`。選択・根拠・確信度・覆す条件が書いてある。覆す条件に当たる情報を見つけたら、従わずに指摘する
+- API 契約: `ffi/weir.h`。`dotnet/Weir/Native.cs` はその鏡で、ヘッダを変えたら同じコミットで直す
+- 利用者向け: `README.md`（英語）
+
+## レイヤ
+
+- `proto/`: コア。標準ヘッダと `ffi/weir.h` 以外を include しない
+- `sim/`: 決定論ネットシミュレータ。テスト専用
+- `ffi/`: 公開ヘッダ一枚
+- `dotnet/`: C# ラッパーとループバックテスト
+- `tests/`: 単体・ロス 50% マイルストーン・fuzz・freestanding 検査
+
+依存は下から上へ流れない。`proto/` が `sim/` や `dotnet/` を知ったら設計ミス。
+
+## 検証と完了条件
+
+```sh
+cmake -S . -B build -G Ninja -DWEIR_SANITIZE=ON && cmake --build build && ctest --test-dir build --output-on-failure
+cmake -S . -B build-clang -G Ninja -DCMAKE_C_COMPILER=clang -DWEIR_SANITIZE=ON && cmake --build build-clang && ctest --test-dir build-clang
+cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DWEIR_DOTNET=ON && cmake --build build-release && ctest --test-dir build-release
+cmake -S . -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DWEIR_FUZZ=ON && cmake --build build-fuzz && ./build-fuzz/fuzz_recv -max_total_time=60 -max_len=4096
+```
+
+- 完了条件は 3 つのビルドで ctest 全通過。`weir_recv` に届く経路を触ったら fuzz 60 s も通す
+- `freestanding` テストの出力に memcpy / memmove / memset / memcmp 以外が出たら失敗
+- 損失検出・タイマー・ウィンドウを触ったら、test_loss の統計（完了時間、spurious、refused）を変更前後で比べて報告する
+- 完了報告にはコマンドと結果を書く。未検証のものはそう書く
+
+## proto/ のコード規約
+
+- C99。libc は memcpy / memmove / memset / memcmp のみ。malloc・時計・ソケット・スレッド・printf を呼ばない
+- 浮動小数点、再帰、可変長配列を使わない。整数は stdint.h の固定幅型と size_t（API の戻り値 int と bool は除く）。unsigned / long は使わない
+- 初期化後アロケーションなし。全状態は `weir_conn_init` が受けたメモリ塊の中
+- ワイヤの読み書きは `wire.c` のプリミティブ経由。構造体をバイト列にキャストしない
+- 公開構造体は blittable（固定幅フィールドのみ、ポインタなし）
+- 警告はエラー（CMake の `WEIR_WARNINGS`）。gcc と clang の両方で通す
+- コメントは英語で、非自明な制約と意図だけ書く。何をしているかの説明や、過去の経緯は書かない
+
+## 仮置き値
+
+RTT・閾値・タイムアウト・バックオフ・予約バイトなどの定数は、実機（WiFi / LTE）で測るまでの仮置き。
+値を動かしてテストを通すことはしない。根本原因を直し、既定値を変えるなら `docs/stance.md` に覆す条件付きで書く。
+
+## テスト規約
+
+- `tests/test_conn.c`: 直結ループバックで意味論を固定する。1 テスト 1 性質、名前は性質
+- `tests/test_loss.c`: 決定論シミュレータで到達性と静穏性。seed 固定で flaky を許さない。確率的に稀な失敗は seed スイープで炙り出し、原因を直してからスイープ側にも seed を足す
+- `tests/fuzz_recv.c`: libFuzzer。パーサが全状態に到達する脚本形式
+- 新しい性質を足したら、それを壊す変更で落ちることを確認する
+- 調査用の計測・ログ・実験コードはリポジトリに入れない
+
+## ドキュメント規約
+
+- 現状ドキュメントは `README.md`、`docs/stance.md`、この `AGENTS.md`、`ffi/weir.h` のコメント。実装と食い違ったら、挙動を変えたコミットで直す
+- 設計判断は `docs/stance.md` に「現在の選択 / 根拠 / 確信度 / 覆す条件」の 4 点で書く。決定事項ではなく仮説として書く
+- 日本語は一文一行で、文の途中で折り返さない。更新履歴、完了注記、PR 番号、強調記法は書かない
+- 記録（調査・実験の結果）はリポジトリに入れない。残す価値があれば `docs/log/YYYY-MM-DD-<slug>.md` に `> 記録:` で始まる前書きを付けて置き、本文は書き換えない
+- 識別子・コメント・README は英語、設計文書とコミットメッセージは日本語
+
+## コミット
+
+- 1 コミット 1 主題。メッセージは日本語で、何を変えたかと、なぜそうしたか
+- 挙動を変えるコミットは、それを固定するテストと現状ドキュメントを同じコミットに含める

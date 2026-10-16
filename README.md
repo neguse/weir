@@ -13,6 +13,9 @@ tests/       unit tests, loss-50% milestone test, libFuzzer harness
 dotnet/      C# wrapper (LibraryImport) and its loopback test
 ```
 
+Design choices with their rationale and what would overturn them are in `docs/stance.md`
+(Japanese); conventions for contributors and coding agents are in `AGENTS.md`.
+
 ## Build and test
 
 ```
