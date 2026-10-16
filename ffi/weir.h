@@ -109,6 +109,19 @@ typedef struct weir_stats {
 
 typedef struct weir_conn weir_conn;
 
+/* AEAD primitive. The default is ChaCha20-Poly1305 (RFC 8439) from proto/crypto.c; a
+ * connection can be given another with weir_conn_set_crypto. key is 32 bytes, nonce 12,
+ * tag 16; ct may alias pt and pt may alias ct. open returns 0 when the tag verifies. */
+typedef struct weir_crypto {
+    void *ctx;
+    void (*seal)(void *ctx, const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
+                 const uint8_t *pt, size_t len, uint8_t *ct, uint8_t *tag);
+    int (*open)(void *ctx, const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
+                const uint8_t *ct, size_t len, const uint8_t *tag, uint8_t *pt);
+} weir_crypto;
+
+WEIR_API const weir_crypto *weir_crypto_default(void);
+
 WEIR_API void weir_config_default(weir_config *cfg);
 
 /* Bytes of memory weir_conn_init needs for cfg, or 0 if cfg is invalid. */

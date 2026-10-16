@@ -17,7 +17,7 @@ if(MSVC)
 else()
   set(WEIR_WARNINGS -Wall -Wextra -Wconversion -Wsign-conversion -Wvla -Wshadow -Wstrict-prototypes -pedantic -Werror)
 endif()
-set(WEIR_PROTO_SOURCES proto/wire.c proto/conn.c)
+set(WEIR_PROTO_SOURCES proto/wire.c proto/crypto.c proto/conn.c)
 
 if(WEIR_SANITIZE)
   add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
@@ -46,7 +46,7 @@ target_compile_options(weir_sim PRIVATE ${WEIR_WARNINGS})
 
 enable_testing()
 
-foreach(t test_wire test_conn test_loss)
+foreach(t test_wire test_crypto test_conn test_loss)
   add_executable(${t} tests/${t}.c)
   target_compile_options(${t} PRIVATE ${WEIR_WARNINGS})
   target_link_libraries(${t} PRIVATE weir_static weir_sim)

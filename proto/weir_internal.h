@@ -76,4 +76,9 @@ typedef struct weir_rangeset {
 bool weir_rangeset_contains(const weir_rangeset *s, uint64_t pn);
 void weir_rangeset_insert(weir_rangeset *s, uint64_t pn);
 
+/* ChaCha20 keystream xor (RFC 8439 2.4) and the Poly1305 one-shot MAC (2.5). */
+void weir_chacha20_xor(const uint8_t *key, const uint8_t *nonce, uint32_t counter, const uint8_t *in, size_t len,
+                       uint8_t *out);
+void weir_poly1305(const uint8_t *key, const uint8_t *m, size_t len, uint8_t *tag);
+
 #endif
