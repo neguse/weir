@@ -301,6 +301,12 @@ static void hchacha20(const uint8_t *key, const uint8_t *in16, uint8_t *out)
     memset(x, 0, sizeof x);
 }
 
+void weir_key_next(const uint8_t *key, uint8_t *next)
+{
+    static const uint8_t label[16] = "weir key update";
+    hchacha20(key, label, next);
+}
+
 /* XChaCha20-Poly1305: 24-byte nonces, safe to draw at random. Used for tokens. */
 void weir_xaead_seal(const uint8_t *key, const uint8_t *nonce24, const uint8_t *aad, size_t aad_len,
                      const uint8_t *pt, size_t len, uint8_t *ct, uint8_t *tag)

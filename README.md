@@ -139,6 +139,16 @@ again, riding on traffic, never waking an idle connection. Datagrams up to `max_
 accepted; the runtime sets don't-fragment so that oversized probes vanish instead of being
 split.
 
+## Key rotation and send aggregation
+
+`weir_conn_rotate_keys` moves both directions to the next keys, derived one way from the
+current ones (HChaCha20 with a fixed label), so an old key cannot be recovered from a new
+one. The key phase bit in the header tells the peer, which follows with its own rotation;
+late packets of the previous key still open; a further rotation waits until a packet under
+the new key was acknowledged. `key_update_packets` rotates automatically by count.
+`send_aggregate_us` holds fresh data for that long so it leaves in fewer, fuller datagrams
+(radio wake-ups on mobile); resends, acks, keepalives and probes never wait.
+
 ## Keepalive and sleep
 
 With `keepalive_us` set, a PING goes out after that long without sending anything, so NAT

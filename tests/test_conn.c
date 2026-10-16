@@ -1370,8 +1370,134 @@ static void test_pmtud(void)
     CHECK_EQ(weir_conn_size(&ca), 0);
 }
 
+/* Rotating the keys moves both directions; late packets of the old key still open; a
+ * second rotation waits for the first to be acknowledged; automatic rotation by count. */
+static void test_key_rotation(void)
+{
+    pair p;
+    weir_config ca, cb;
+    weir_stats sa, sb;
+    uint8_t old1[MTU], old2[MTU], buf[MTU];
+    size_t n1, n2, n;
+    pair_open(&p);
+    CHECK_EQ(weir_conn_rotate_keys(p.a), WEIR_E_INVALID); /* nothing acknowledged yet */
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "a", 1, 1), WEIR_OK);
+    run(&p, 20000);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1);
+    /* two datagrams sealed with the old key, held back */
+    CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "old1", 4, 2), WEIR_OK);
+    n1 = weir_emit(p.a, old1, sizeof old1, p.now);
+    CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "old2", 4, 3), WEIR_OK);
+    n2 = weir_emit(p.a, old2, sizeof old2, p.now);
+    CHECK(n1 > 0 && n2 > 0);
+    CHECK_EQ(weir_conn_rotate_keys(p.a), WEIR_OK);
+    CHECK_EQ(weir_conn_rotate_keys(p.a), WEIR_E_NOSPACE); /* until the new key is acknowledged */
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "new", 3, 4), WEIR_OK);
+    n = weir_emit(p.a, buf, sizeof buf, p.now);
+    CHECK(n > 0);
+    CHECK(buf[0] & WEIR_FIRST_KEY_PHASE);
+    CHECK_EQ(weir_recv(p.b, buf, n, p.now), WEIR_OK); /* B follows: its next packets carry the new phase */
+    CHECK_EQ(weir_recv(p.b, old1, n1, p.now), WEIR_OK); /* late, old key: still opens */
+    CHECK_EQ(weir_recv(p.b, old2, n2, p.now), WEIR_OK);
+    run(&p, 20000);
+    weir_stats_get(p.a, &sa);
+    weir_stats_get(p.b, &sb);
+    CHECK_EQ(sa.key_updates, 1);
+    CHECK_EQ(sb.key_updates, 1);
+    CHECK_EQ(sa.packets_dropped, 0);
+    CHECK_EQ(sb.packets_dropped, 0);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 4); /* a, new, old1, old2 */
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 3);
+    CHECK_EQ(weir_conn_rotate_keys(p.a), WEIR_OK); /* acknowledged: the next one may start */
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "again", 5, 5), WEIR_OK);
+    run(&p, 20000);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 1);
+    weir_stats_get(p.a, &sa);
+    CHECK_EQ(sa.key_updates, 2);
+    /* B can start one too */
+    CHECK_EQ(weir_conn_rotate_keys(p.b), WEIR_OK);
+    CHECK_EQ(send1(p.b, WEIR_RELIABLE_ORDERED, "from b", 6, 6), WEIR_OK);
+    run(&p, 20000);
+    CHECK_EQ(drain(p.a, WEIR_EV_MESSAGE), 1);
+    weir_stats_get(p.a, &sa);
+    weir_stats_get(p.b, &sb);
+    CHECK_EQ(sa.key_updates, 3);
+    CHECK_EQ(sb.key_updates, 3);
+    CHECK_EQ(sa.packets_dropped, 0);
+    pair_close(&p);
+    /* automatic rotation every 20 packets */
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.key_update_packets = 20;
+    pair_open_cfg(&p, &ca, &cb);
+    {
+        int i;
+        for (i = 0; i < 100; i++) {
+            CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "x", 1, (uint64_t)i), WEIR_OK);
+            run(&p, 2000);
+        }
+    }
+    run(&p, 50000);
+    weir_stats_get(p.a, &sa);
+    weir_stats_get(p.b, &sb);
+    CHECK(sa.key_updates >= 3);
+    CHECK_EQ(sb.key_updates, sa.key_updates);
+    CHECK_EQ(sa.packets_dropped, 0);
+    CHECK_EQ(sb.packets_dropped, 0);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 100);
+    pair_close(&p);
+}
+
+/* Fresh data waits up to send_aggregate_us and leaves together; resends do not wait. */
+static void test_send_aggregation(void)
+{
+    pair p;
+    weir_config ca, cb;
+    weir_stats st;
+    uint8_t buf[MTU];
+    size_t n;
+    int i;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.send_aggregate_us = 20000;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 5; i++) {
+        CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "tick", 4, (uint64_t)i), WEIR_OK);
+        CHECK_EQ(weir_emit(p.a, buf, sizeof buf, p.now), 0); /* held */
+        CHECK(weir_next_timeout(p.a) > p.now);
+        p.now += 2000;
+    }
+    p.now += 12000;
+    n = weir_emit(p.a, buf, sizeof buf, p.now);
+    CHECK(n > 0);
+    CHECK_EQ(weir_recv(p.b, buf, n, p.now), WEIR_OK);
+    CHECK_EQ(weir_emit(p.a, buf, sizeof buf, p.now), 0);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 5); /* all five in one datagram */
+    weir_stats_get(p.a, &st);
+    CHECK_EQ(st.packets_sent, 1);
+    run(&p, 20000);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 5);
+    /* a resend goes out at once */
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "r", 1, 10), WEIR_OK);
+    CHECK_EQ(weir_emit(p.a, buf, sizeof buf, p.now), 0); /* the wait starts here */
+    p.now += 25000;
+    n = weir_emit(p.a, buf, sizeof buf, p.now);
+    CHECK(n > 0); /* lost */
+    weir_stats_get(p.a, &st);
+    {
+        uint64_t sent_before = st.packets_sent;
+        run(&p, 300000);
+        weir_stats_get(p.a, &st);
+        CHECK(st.packets_sent > sent_before);
+    }
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1);
+    pair_close(&p);
+}
+
 int main(void)
 {
+    test_key_rotation();
+    test_send_aggregation();
     test_pmtud();
     test_keepalive();
     test_keepalive_learning();

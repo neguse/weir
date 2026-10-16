@@ -87,6 +87,8 @@ void weir_rangeset_insert(weir_rangeset *s, uint64_t pn);
 void weir_chacha20_xor(const uint8_t *key, const uint8_t *nonce, uint32_t counter, const uint8_t *in, size_t len,
                        uint8_t *out);
 void weir_poly1305(const uint8_t *key, const uint8_t *m, size_t len, uint8_t *tag);
+/* The next key of a rotation: one way, so an old key cannot be recovered from a new one. */
+void weir_key_next(const uint8_t *key, uint8_t *next);
 void weir_xaead_seal(const uint8_t *key, const uint8_t *nonce24, const uint8_t *aad, size_t aad_len,
                      const uint8_t *pt, size_t len, uint8_t *ct, uint8_t *tag);
 int weir_xaead_open(const uint8_t *key, const uint8_t *nonce24, const uint8_t *aad, size_t aad_len, const uint8_t *ct,

@@ -123,6 +123,11 @@ typedef struct weir_config {
     uint32_t keepalive_max_us;   /* when above keepalive_us the interval is learned: it grows by a quarter
                                     per answered keepalive up to this, and shrinks when the server reports
                                     that the source address changed (the NAT binding had expired) */
+    uint32_t key_update_packets; /* rotate the keys after this many packets sent with one pair; 0 leaves
+                                    rotation to weir_conn_rotate_keys */
+    uint32_t send_aggregate_us;  /* hold fresh data this long, counted from the first weir_emit that sees
+                                    it, so it leaves in fewer, fuller datagrams (radio wake-ups); resends,
+                                    acks and probes never wait. 0: off */
     /* Send rate control. The budget tracks the rate the network confirmed, between min and
      * max (0: no max). It falls with the fall time constant when queueing delay or ECN
      * marks appear, and rises with the rise one as deliveries prove more is fine. */
@@ -164,6 +169,7 @@ typedef struct weir_stats {
     uint32_t rebinds;               /* times the peer reported our address changed */
     uint32_t mtu_in_use;            /* largest datagram the path carried, from mtu up to max_mtu */
     uint32_t mtu_probes;            /* probe datagrams sent */
+    uint32_t key_updates;           /* key rotations, started here or followed from the peer */
 } weir_stats;
 
 typedef struct weir_conn weir_conn;
@@ -202,6 +208,11 @@ WEIR_API void weir_conn_close(weir_conn *c);
  * taken for a dead peer, and a keepalive goes out at once. A clock jump of more than half
  * the peer timeout between two calls is treated the same way without this call. */
 WEIR_API void weir_conn_resume(weir_conn *c, uint64_t now_us);
+
+/* Moves both directions to the next keys, derived one way from the current ones (the key
+ * phase bit tells the peer, which follows with its own). WEIR_E_NOSPACE while the previous
+ * rotation has not been acknowledged yet, WEIR_E_INVALID before the first ack. */
+WEIR_API int weir_conn_rotate_keys(weir_conn *c);
 
 /* Queue a message; data is copied. */
 WEIR_API int weir_send(weir_conn *c, const weir_msg *m, const void *data, size_t len);

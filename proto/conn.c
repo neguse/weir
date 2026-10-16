@@ -234,6 +234,19 @@ struct weir_conn {
     uint64_t rebind_gen;      /* sent: numbers each address change so repeats are told apart */
     uint64_t rebind_seen;     /* received: the last generation acted on */
 
+    /* key rotation: the phase bit says which key sealed a packet */
+    uint8_t prev_recv_key[32];
+    uint32_t send_phase;
+    uint32_t recv_phase;
+    bool rotate_pending;     /* our new send key awaits its first ack */
+    bool rotate_ping;        /* send something to acknowledge under the new key if nothing else goes */
+    uint64_t rotate_pn;      /* first packet number sealed with the current send key */
+    uint64_t recv_rotate_pn; /* first packet number opened with the current receive key */
+    uint32_t key_packets;    /* packets sent with the current send key */
+
+    /* send aggregation: the oldest fresh data waits until this time */
+    uint64_t aggregate_until;
+
     /* path mtu discovery: binary search between what passed and what did not */
     uint32_t pmtu;
     uint32_t pmtu_lo;
@@ -286,6 +299,7 @@ static uint64_t umin(uint64_t a, uint64_t b) { return a < b ? a : b; }
 static int64_t pace_cap(const weir_conn *c);
 static void set_pto_timer(weir_conn *c);
 static sent *sent_at(weir_conn *c, uint32_t i);
+static bool conn_over(const weir_conn *c);
 
 static uint32_t header_max(const weir_config *cfg) { return 1u + cfg->remote_cid_len + 4u; }
 
@@ -458,7 +472,60 @@ weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uin
     c->pmtu_probe_size = c->pmtu_hi; /* the first probe tries the maximum: usually it passes */
     c->pmtu_probe_pn = WEIR_NO_TIME;
     c->pmtu_next = cfg->max_mtu > cfg->mtu ? 0 : WEIR_NO_TIME;
+    c->aggregate_until = WEIR_NO_TIME;
     return c;
+}
+
+/* ---- key rotation ---- */
+
+static void rotate_send_key(weir_conn *c)
+{
+    uint8_t next[32];
+    weir_key_next(c->cfg.send_key, next);
+    memcpy(c->cfg.send_key, next, 32);
+    memset(next, 0, sizeof next);
+    c->send_phase ^= 1u;
+    c->rotate_pending = true;
+    c->rotate_ping = true;
+    c->rotate_pn = c->next_pn;
+    c->key_packets = 0;
+    c->st.key_updates++;
+}
+
+int weir_conn_rotate_keys(weir_conn *c)
+{
+    if (!c) return WEIR_E_INVALID;
+    if (conn_over(c) || c->close_pending) return WEIR_E_CLOSED;
+    if (!c->has_acked && !c->has_recv_pn) return WEIR_E_INVALID; /* the peer has not been heard yet */
+    if (c->rotate_pending) return WEIR_E_NOSPACE;
+    rotate_send_key(c);
+    return WEIR_OK;
+}
+
+/* Picks the key for a received packet from its phase bit. A packet of the other phase
+ * numbered after the current key came in is the peer rotating: the next key opens it and
+ * becomes current; numbered before, it is a late packet of the previous key. */
+static int open_packet(weir_conn *c, uint32_t phase, uint64_t pn, const uint8_t *nonce, const uint8_t *in, size_t hdr,
+                       size_t body, const uint8_t *tag, uint8_t *out)
+{
+    uint8_t next[32];
+    int r;
+    if (phase == c->recv_phase)
+        return c->crypto.open(c->crypto.ctx, c->cfg.recv_key, nonce, in, hdr, in + hdr, body, tag, out);
+    if (pn < c->recv_rotate_pn)
+        return c->crypto.open(c->crypto.ctx, c->prev_recv_key, nonce, in, hdr, in + hdr, body, tag, out);
+    weir_key_next(c->cfg.recv_key, next);
+    r = c->crypto.open(c->crypto.ctx, next, nonce, in, hdr, in + hdr, body, tag, out);
+    if (r == 0) {
+        memcpy(c->prev_recv_key, c->cfg.recv_key, 32);
+        memcpy(c->cfg.recv_key, next, 32);
+        c->recv_phase = phase;
+        c->recv_rotate_pn = pn;
+        /* the peer moved first: follow. If it was answering ours, both sides are done. */
+        if (c->send_phase != phase) rotate_send_key(c);
+    }
+    memset(next, 0, sizeof next);
+    return r;
 }
 
 /* ---- path mtu ---- */
@@ -702,6 +769,14 @@ static bool any_data(const weir_conn *c)
     uint32_t i;
     for (i = 0; i < c->cfg.lane_count; i++)
         if (lane_has_data(c, i)) return true;
+    return false;
+}
+
+static bool resend_waiting(const weir_conn *c)
+{
+    uint32_t i;
+    for (i = 0; i < c->cfg.lane_count; i++)
+        if (c->lanes[i].q[Q_RESEND - 1].head != WEIR_NONE) return true;
     return false;
 }
 
@@ -1348,6 +1423,7 @@ static int process_ack(weir_conn *c, const uint8_t *body, size_t len, uint64_t n
         c->has_acked = true;
         c->largest_acked = rd.largest;
     }
+    if (c->rotate_pending && c->largest_acked >= c->rotate_pn) c->rotate_pending = c->rotate_ping = false;
     if (!newly) return 0;
     if (largest_is_new) {
         update_rtt(c, now > largest_time ? now - largest_time : 0, rd.ack_delay_us, now);
@@ -1598,7 +1674,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         /* Only CLOSE goes out now; the third one ends the connection. */
         pn = c->next_pn++;
         pn_len = weir_pn_len(pn, c->has_acked, c->largest_acked);
-        out[0] = (uint8_t)(WEIR_FIRST_SHORT | (pn_len - 1));
+        out[0] = (uint8_t)(WEIR_FIRST_SHORT | (c->send_phase ? WEIR_FIRST_KEY_PHASE : 0u) | (pn_len - 1));
         memcpy(out + 1, c->cfg.remote_cid, c->cfg.remote_cid_len);
         hdr = 1u + c->cfg.remote_cid_len;
         weir_pn_write(out + hdr, pn, pn_len);
@@ -1625,7 +1701,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         pn = c->next_pn;
         pn_len = weir_pn_len(pn, c->has_acked, c->largest_acked);
         hdr = 1u + c->cfg.remote_cid_len + pn_len;
-        out[0] = (uint8_t)(WEIR_FIRST_SHORT | (pn_len - 1));
+        out[0] = (uint8_t)(WEIR_FIRST_SHORT | (c->send_phase ? WEIR_FIRST_KEY_PHASE : 0u) | (pn_len - 1));
         memcpy(out + 1, c->cfg.remote_cid, c->cfg.remote_cid_len);
         weir_pn_write(out + hdr - pn_len, pn, pn_len);
         pos = hdr;
@@ -1664,8 +1740,17 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         have_data = false; /* data waits for the pacer; acks and probes do not */
         paced_out = true;
     }
+    if (have_data && c->cfg.send_aggregate_us && !c->probes_pending && !resend_waiting(c)) {
+        /* fresh data only: let it pile up for a while and leave together */
+        if (c->aggregate_until == WEIR_NO_TIME) c->aggregate_until = now + c->cfg.send_aggregate_us;
+        if (now < c->aggregate_until) {
+            have_data = false;
+            paced_out = true;
+        }
+    }
     if (!have_data && !paced_out && !c->probes_pending) c->round_app_limited = true;
-    if (!have_data && !c->probes_pending && !ack_due && !c->ka_due && !c->rebind_pending) return 0;
+    if (!have_data && !c->probes_pending && !ack_due && !c->ka_due && !c->rebind_pending && !c->rotate_ping)
+        return 0;
     if (c->probes_pending && !sent_make_room(c, now)) {
         force_lose_oldest(c, now);
         sent_make_room(c, now); /* the evicted record goes now: the probe needs its slot */
@@ -1682,7 +1767,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
     limit = (cap < c->pmtu ? (uint32_t)cap : c->pmtu) - WEIR_TAG;
     pn = c->next_pn;
     pn_len = weir_pn_len(pn, c->has_acked, c->largest_acked);
-    out[0] = (uint8_t)(WEIR_FIRST_SHORT | (pn_len - 1));
+    out[0] = (uint8_t)(WEIR_FIRST_SHORT | (c->send_phase ? WEIR_FIRST_KEY_PHASE : 0u) | (pn_len - 1));
     memcpy(out + 1, c->cfg.remote_cid, c->cfg.remote_cid_len);
     pos = 1 + c->cfg.remote_cid_len;
     weir_pn_write(out + pos, pn, pn_len);
@@ -1766,14 +1851,16 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         ack_eliciting = true;
         c->rebind_pending--;
     }
-    /* a probe needs something to acknowledge; a keepalive only needs the datagram to exist */
-    if ((c->probes_pending && !ack_eliciting && limit - pos >= 2) || (c->ka_due && pos == hdr)) {
+    /* a probe needs something to acknowledge; a keepalive only needs the datagram to exist;
+     * a key rotation needs one acknowledged packet under the new key */
+    if (((c->probes_pending || c->rotate_ping) && !ack_eliciting && limit - pos >= 2) || (c->ka_due && pos == hdr)) {
         out[pos++] = WEIR_FR_PING;
         out[pos++] = 0;
         ping_len += 2;
         ack_eliciting = true;
         if (c->ka_due && !c->probes_pending) c->ka_pn = pn;
     }
+    if (ack_eliciting) c->rotate_ping = false;
     if (pos == hdr) return 0;
     c->ka_due = false;
     c->last_send_time = now;
@@ -1782,6 +1869,10 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
     pos += WEIR_TAG;
 
     c->next_pn++;
+    if (chunks_written > 0) c->aggregate_until = WEIR_NO_TIME;
+    if (c->cfg.key_update_packets && ++c->key_packets >= c->cfg.key_update_packets && c->has_acked &&
+        !c->rotate_pending)
+        rotate_send_key(c);
     if (ack_eliciting) {
         if (c->inflight_ae == 0) c->waiting_since = now;
         sent_push(c, pn, now, ref_first, ref_count, (uint32_t)pos, PK_INFLIGHT);
@@ -1817,12 +1908,12 @@ uint64_t weir_next_timeout(const weir_conn *c)
     if (!c || conn_over(c)) return WEIR_NO_TIME;
     if (c->probes_pending || c->close_pending) return 0;
     if ((any_data(c) || c->probe_pending) && c->inflight_ae < c->sent_cap && !refs_full(c)) {
-        if (c->pace_credit > 0) return 0;
-        t = pace_next(c);
+        t = c->pace_credit > 0 ? 0 : pace_next(c);
+        if (c->aggregate_until != WEIR_NO_TIME && !resend_waiting(c)) t = umax(t, c->aggregate_until);
     } else {
         t = WEIR_NO_TIME;
     }
-    if (c->ka_due || c->rebind_pending) return 0;
+    if (c->ka_due || c->rebind_pending || c->rotate_ping) return 0;
     t = umin(t, umin(c->ack_timer, umin(c->loss_timer, c->pto_timer)));
     t = umin(t, umin(ka_timer(c), idle_deadline(c)));
     return t; /* mtu probes ride on traffic: they never wake an idle connection */
@@ -2013,7 +2104,7 @@ int weir_recv_ecn(weir_conn *c, const void *datagram, size_t len, uint64_t now, 
     if (len < 1 || len > max_accept(c) || conn_over(c)) goto drop;
     note_call(c, now);
     first = in[0];
-    if ((first & WEIR_FIRST_SHORT_MASK) != WEIR_FIRST_SHORT || (first & WEIR_FIRST_KEY_PHASE)) goto drop;
+    if ((first & WEIR_FIRST_SHORT_MASK) != WEIR_FIRST_SHORT) goto drop;
     pn_len = (first & WEIR_FIRST_PN_MASK) + 1;
     hdr = 1u + c->cfg.local_cid_len + pn_len;
     if (len < hdr + WEIR_TAG) goto drop;
@@ -2024,8 +2115,8 @@ int weir_recv_ecn(weir_conn *c, const void *datagram, size_t len, uint64_t now, 
     for (i = 0; i < c->refused_n; i++)
         if (c->refused_pn[i] == pn) goto duplicate;
     packet_nonce(nonce, pn);
-    if (c->crypto.open(c->crypto.ctx, c->cfg.recv_key, nonce, in, hdr, in + hdr, len - hdr - WEIR_TAG,
-                       in + len - WEIR_TAG, c->scratch) != 0)
+    if (open_packet(c, (first & WEIR_FIRST_KEY_PHASE) ? 1u : 0u, pn, nonce, in, hdr, len - hdr - WEIR_TAG,
+                    in + len - WEIR_TAG, c->scratch) != 0)
         goto drop;
     p = c->scratch;
     end = c->scratch + (len - hdr - WEIR_TAG);
