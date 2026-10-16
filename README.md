@@ -55,7 +55,8 @@ First bytes 4..7 are reserved for handshake packets carrying a version.
 Frames: PADDING 0x00, PING 0x01, ACK 0x02 (QUIC-style ranges and ack delay; one per
 packet is processed), MSG 0x10..0x17 (bit 0 reliable, bit 1 ordered or sequenced,
 bit 2 fragmented; body starts with the lane, then the sequence number for every mode
-but unreliable, then total length, fragment count and index when fragmented).
+but unreliable, then the message's total length and this fragment's byte offset when
+fragmented).
 
 The frames are sealed with ChaCha20-Poly1305: the header is associated data, the nonce
 is the packet number, a 16-byte tag ends the datagram. Each direction has its own key
@@ -152,8 +153,9 @@ Linux is tested; the Windows and BSD paths compile against the same sources but 
 `mtu` (1200) is the datagram size that always passes and the size messages are cut into.
 With `max_mtu` above it, the connection probes the path with padded PINGs, first at
 `max_mtu`, then by binary search between what passed and what did not, and emits datagrams
-as large as the last size that was acknowledged (`mtu_in_use`); a larger datagram packs
-more messages, the chunks themselves stay `mtu`-sized. Six large data datagrams lost in a
+as large as the last size that was acknowledged (`mtu_in_use`). Messages are cut into
+chunks at the size in use when sent; fragments carry byte offsets, so when the path
+shrinks a queued chunk is re-cut and the receiver merges whatever ranges arrive. Six large data datagrams lost in a
 row with none acknowledged drop the size back to `mtu`; a minute later the search starts
 again, riding on traffic, never waking an idle connection. Datagrams up to `max_mtu` are
 accepted; the runtime sets don't-fragment so that oversized probes vanish instead of being
@@ -206,7 +208,7 @@ flight, so an input lane can detect a dead peer faster than the connection's
 
 Decided against or left out, with the reasons in `docs/stance.md`: a WebTransport
 transport (it needs TLS and QUIC, which the core never carries), Windows RIO (no machine
-to run it on here), replay of a session's sends (only its receives replay; the simulator
-reproduces the rest) and offset-addressed fragments (chunks stay `mtu`-sized). Windows and MSVC builds, BSD sockets and
+to run it on here) and replay of a session's sends (only its receives replay; the
+simulator reproduces the rest). Windows and MSVC builds, BSD sockets and
 Unity players compile from the same sources but have not been run here; every constant
 is a placeholder until measured on WiFi and cellular links.

@@ -1332,7 +1332,7 @@ static void test_pmtud(void)
     CHECK(st.mtu_probes >= 1);
     CHECK_EQ(st.packets_lost, 0);
     memset(payload, 9, sizeof payload);
-    /* messages are cut at mtu, so a larger datagram packs more of them */
+    /* a larger datagram packs more small messages, and big ones are cut at the new size */
     for (i = 0; i < 40; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, 2 + i), WEIR_OK);
     n = weir_emit(p.a, buf, sizeof buf, p.now);
     CHECK(n > MTU);
@@ -1340,6 +1340,21 @@ static void test_pmtud(void)
     run_mtu(&p, 100000, 1500);
     CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 41);
     CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 41);
+    {
+        uint8_t big[3000];
+        weir_event ev[4];
+        memset(big, 7, sizeof big);
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, big, sizeof big, 90), WEIR_OK);
+        n = weir_emit(p.a, buf, sizeof buf, p.now);
+        CHECK(n > MTU); /* the first chunk fills a 1500-byte datagram */
+        CHECK_EQ(weir_recv(p.b, buf, n, p.now), WEIR_OK);
+        run_mtu(&p, 100000, 1500);
+        CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1);
+        n = weir_poll(p.b, ev, 4);
+        CHECK_EQ(n, 1);
+        CHECK_EQ(ev[0].length, 3000);
+        CHECK_EQ(weir_recv_base(p.b)[ev[0].offset + 2999], 7);
+    }
     /* a smaller buffer from the caller caps the datagram without disturbing anything */
     for (i = 0; i < 40; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, 100 + i), WEIR_OK);
     run(&p, 100000);
@@ -1359,14 +1374,31 @@ static void test_pmtud(void)
     for (i = 0; i < 40; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, 2 + i), WEIR_OK);
     run_mtu(&p, 500000, 1300);
     CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 41);
-    /* then the path shrinks under 1200: large data datagrams vanish until three losses in a
-     * row bring the size back to mtu, which always passes */
-    for (i = 0; i < 40; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, 100 + i), WEIR_OK);
-    run_mtu(&p, 5000000, MTU);
-    weir_stats_get(p.a, &st);
-    CHECK_EQ(st.mtu_in_use, MTU);
-    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 40);
-    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 81);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 41);
+    /* then the path shrinks under 1200: large data datagrams vanish until six losses in a row
+     * bring the size back to mtu, and the chunks already cut for 1293 are re-cut to fit */
+    {
+        uint8_t big[4000];
+        weir_event ev[8];
+        size_t k, got = 0;
+        memset(big, 5, sizeof big);
+        for (i = 0; i < 4; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, big, sizeof big, 100 + i), WEIR_OK);
+        for (i = 0; i < 40; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, 200 + i), WEIR_OK);
+        run_mtu(&p, 5000000, MTU);
+        weir_stats_get(p.a, &st);
+        CHECK_EQ(st.mtu_in_use, MTU);
+        CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 44);
+        while ((n = weir_poll(p.b, ev, 8)) > 0)
+            for (k = 0; k < n; k++)
+                if (ev[k].type == WEIR_EV_MESSAGE) {
+                    if (got < 4) {
+                        CHECK_EQ(ev[k].length, 4000);
+                        CHECK_EQ(weir_recv_base(p.b)[ev[k].offset + 3999], 5);
+                    }
+                    got++;
+                }
+        CHECK_EQ(got, 44);
+    }
     pair_close(&p);
     /* configuration: max_mtu below mtu is refused */
     ca.max_mtu = MTU - 1;

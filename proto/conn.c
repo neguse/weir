@@ -5,7 +5,8 @@
 
 #define ALIGN16(x) (((x) + (size_t)15) & ~(size_t)15)
 #define WEIR_ACK_RESERVE 128     /* ACK bytes kept in every data packet */
-#define WEIR_MSG_OVERHEAD_MAX 21 /* largest MSG frame header: type, len, lane, seq, total, count, index */
+#define WEIR_MSG_OVERHEAD_MAX 21 /* largest MSG frame header: type, len, lane, seq, total, offset */
+#define WEIR_RANGES_MAX 16       /* received byte ranges a message can be waiting on at once */
 #define WEIR_PTO_PROBES 2        /* ack-eliciting packets sent per probe timeout */
 #define WEIR_MIN_MTU 256
 #define WEIR_TAG 16         /* AEAD tag at the end of every datagram */
@@ -63,9 +64,7 @@ typedef struct msg {
     uint64_t deadline;
     uint32_t buf_off;
     uint32_t len;
-    uint32_t frag_size;
-    uint32_t chunks_total;
-    uint32_t chunks_done;
+    uint32_t bytes_done; /* acknowledged bytes; chunks are cut and re-cut, bytes are what count */
     uint32_t prev; /* live list in allocation order, or free list through next */
     uint32_t next;
     uint32_t mprev; /* live list of the same lane and reliable mode: the oldest bounds the window */
@@ -105,13 +104,14 @@ typedef struct ralloc {
     uint8_t state;
 } ralloc;
 
+/* Fragments carry byte offsets, so a message arrives as ranges that merge; the sender
+ * may re-cut a chunk when the path mtu shrinks, so ranges can overlap. */
 typedef struct rslot {
     uint32_t alloc;
     uint32_t len;
-    uint16_t frag_count;
-    uint16_t frag_done;
+    uint32_t nranges;
+    uint32_t rng[WEIR_RANGES_MAX][2]; /* [lo, hi), sorted, disjoint */
     uint8_t state;
-    uint8_t bitmap[WEIR_MAX_FRAGMENTS / 8];
 } rslot;
 
 typedef struct queue {
@@ -316,6 +316,12 @@ static void chunk_release(weir_conn *c, uint32_t ci);
 static void msg_finish(weir_conn *c, uint32_t mi, uint32_t ev_type);
 
 static uint32_t header_max(const weir_config *cfg) { return 1u + cfg->remote_cid_len + 4u; }
+
+/* Payload a chunk may carry in one datagram of the current path mtu. */
+static uint32_t chunk_limit(const weir_conn *c)
+{
+    return c->pmtu - header_max(&c->cfg) - WEIR_ACK_RESERVE - WEIR_MSG_OVERHEAD_MAX - WEIR_TAG;
+}
 
 static bool compute_layout(const weir_config *cfg, layout *L)
 {
@@ -954,9 +960,9 @@ static void chunk_acked(weir_conn *c, uint32_t ci)
     uint32_t mi = ch->msg;
     msg *m = &c->msgs[mi];
     if (ch->state == CH_FREE) return;
+    m->bytes_done += ch->len;
     chunk_release(c, ci);
-    m->chunks_done++;
-    if (m->chunks_done == m->chunks_total) msg_finish(c, mi, WEIR_EV_ACKED);
+    if (m->bytes_done >= m->len) msg_finish(c, mi, WEIR_EV_ACKED);
 }
 
 static void chunk_lost(weir_conn *c, uint32_t ci, uint64_t pn)
@@ -1575,9 +1581,9 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
     if (d->slot > c->cfg.max_slots) return WEIR_E_INVALID;
     if (conn_over(c) || c->close_pending) return WEIR_E_CLOSED;
     if (len > UINT32_MAX) return WEIR_E_TOOBIG;
-    if (!reliable && len32 > c->max_chunk) return WEIR_E_TOOBIG;
-    nchunks = len32 == 0 ? 1 : (len32 + c->max_chunk - 1) / c->max_chunk;
-    if (nchunks > WEIR_MAX_FRAGMENTS) return WEIR_E_TOOBIG;
+    if (!reliable && len32 > chunk_limit(c)) return WEIR_E_TOOBIG;
+    if (len32 > (uint64_t)WEIR_MAX_FRAGMENTS * c->max_chunk) return WEIR_E_TOOBIG; /* the bound the peer applies */
+    nchunks = len32 == 0 ? 1 : (len32 + chunk_limit(c) - 1) / chunk_limit(c);
     l = &c->lanes[d->lane];
     if (reliable) {
         k = d->mode == WEIR_RELIABLE_ORDERED ? 1u : 0u;
@@ -1606,9 +1612,7 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
     m->deadline = d->deadline_us;
     m->buf_off = off;
     m->len = len32;
-    m->frag_size = c->max_chunk;
-    m->chunks_total = nchunks;
-    m->chunks_done = 0;
+    m->bytes_done = 0;
     m->slot = d->slot;
     m->lane = (uint8_t)d->lane;
     m->mode = (uint8_t)d->mode;
@@ -1634,8 +1638,8 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
         c->chunk_free_count--;
         ch->msg = mi;
         ch->gen = ++c->gen_counter;
-        ch->off = i * c->max_chunk;
-        ch->len = (i + 1 == nchunks) ? len32 - ch->off : c->max_chunk;
+        ch->off = i * chunk_limit(c);
+        ch->len = (i + 1 == nchunks) ? len32 - ch->off : chunk_limit(c);
         ch->last_pn = 0;
         ch->serial = ++c->serial_counter;
         ch->state = CH_QUEUED;
@@ -1672,7 +1676,7 @@ static size_t write_chunk_frame(weir_conn *c, uint8_t *out, size_t cap, uint32_t
 {
     chunk *ch = &c->chunks[ci];
     msg *m = &c->msgs[ch->msg];
-    bool frag = m->chunks_total > 1;
+    bool frag = ch->off != 0 || ch->len != m->len;
     uint8_t type = WEIR_FR_MSG;
     size_t body = ch->len, n, pos;
     if (m->mode == WEIR_UNRELIABLE_SEQUENCED || m->mode == WEIR_RELIABLE_ORDERED) type |= WEIR_FR_MSG_ORDERED;
@@ -1680,9 +1684,7 @@ static size_t write_chunk_frame(weir_conn *c, uint8_t *out, size_t cap, uint32_t
     if (frag) type |= WEIR_FR_MSG_FRAGMENT;
     body += weir_varint_size(m->lane);
     if (m->mode != WEIR_UNRELIABLE) body += weir_varint_size(m->seq);
-    if (frag)
-        body += weir_varint_size(m->len) + weir_varint_size(m->chunks_total) +
-                weir_varint_size(ch->off / m->frag_size);
+    if (frag) body += weir_varint_size(m->len) + weir_varint_size(ch->off);
     n = 1 + weir_varint_size(body) + body;
     if (n > cap) return 0;
     out[0] = type;
@@ -1691,8 +1693,7 @@ static size_t write_chunk_frame(weir_conn *c, uint8_t *out, size_t cap, uint32_t
     if (m->mode != WEIR_UNRELIABLE) pos += weir_varint_write(out + pos, cap - pos, m->seq);
     if (frag) {
         pos += weir_varint_write(out + pos, cap - pos, m->len);
-        pos += weir_varint_write(out + pos, cap - pos, m->chunks_total);
-        pos += weir_varint_write(out + pos, cap - pos, ch->off / m->frag_size);
+        pos += weir_varint_write(out + pos, cap - pos, ch->off);
     }
     memcpy(out + pos, c->sbuf + m->buf_off + ch->off, ch->len);
     return pos + ch->len;
@@ -1727,14 +1728,46 @@ static uint32_t pick_lane(const weir_conn *c, uint32_t blocked)
 }
 
 /* The next chunk of a lane, expiring fresh unreliable messages whose deadline passed. */
+/* A chunk larger than the path now carries (the mtu shrank after it was cut): the part
+ * that fits becomes a chunk of its own, sent first; the rest stays queued. WEIR_NONE if
+ * no chunk is free for the split. */
+static uint32_t chunk_recut(weir_conn *c, uint32_t ci)
+{
+    chunk *ch = &c->chunks[ci], *head;
+    uint32_t hi, limit = chunk_limit(c);
+    if (ch->len <= limit) return ci;
+    if (c->chunk_free == WEIR_NONE) return WEIR_NONE;
+    hi = c->chunk_free;
+    head = &c->chunks[hi];
+    c->chunk_free = head->next;
+    c->chunk_free_count--;
+    head->msg = ch->msg;
+    head->gen = ++c->gen_counter;
+    head->off = ch->off;
+    head->len = limit;
+    head->last_pn = 0;
+    head->serial = ch->serial;
+    head->state = CH_QUEUED;
+    head->queue = Q_NONE;
+    head->sent_once = ch->sent_once;
+    ch->off += limit;
+    ch->len -= limit;
+    queue_push_sorted(c, ch->queue, hi); /* same serial: lands just before the remainder */
+    return hi;
+}
+
 static uint32_t lane_next_chunk(weir_conn *c, uint32_t lane_id, uint64_t now)
 {
     lane *l = &c->lanes[lane_id];
-    if (l->q[Q_RESEND - 1].head != WEIR_NONE) return l->q[Q_RESEND - 1].head;
+    if (l->q[Q_RESEND - 1].head != WEIR_NONE) return chunk_recut(c, l->q[Q_RESEND - 1].head);
     while (l->q[Q_FRESH - 1].head != WEIR_NONE) {
         uint32_t ci = l->q[Q_FRESH - 1].head;
         const msg *m = &c->msgs[c->chunks[ci].msg];
-        if (m->deadline == 0 || now < m->deadline) return ci;
+        if (m->mode < WEIR_RELIABLE_UNORDERED && c->chunks[ci].len > chunk_limit(c)) {
+            msg_expire(c, c->chunks[ci].msg); /* unreliable never fragments: the path shrank under it */
+            continue;
+        }
+        if (m->deadline == 0 || now < m->deadline) return chunk_recut(c, ci);
         msg_expire(c, c->chunks[ci].msg);
     }
     return WEIR_NONE;
@@ -1896,7 +1929,10 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         lane *l;
         if (li == WEIR_NONE) break;
         ci = lane_next_chunk(c, li, now);
-        if (ci == WEIR_NONE) continue; /* only expired messages: the lane is empty now */
+        if (ci == WEIR_NONE) {
+            if (lane_has_data(c, li)) blocked |= 1u << li; /* a chunk waiting for a free chunk to split */
+            continue;
+        }
         if (!c->msgs[c->chunks[ci].msg].credited && c->msgs[c->chunks[ci].msg].mode >= WEIR_RELIABLE_UNORDERED &&
             c->sent_data + c->msgs[c->chunks[ci].msg].len > c->peer_max_data) {
             /* the peer has no room for the whole message (it reserves it at the first fragment):
@@ -2118,6 +2154,37 @@ static void advance_window(weir_conn *c, uint32_t lane_id, uint32_t w, uint32_t 
     }
 }
 
+/* Merges [lo, hi) into the slot's received ranges. -1 when it would need more ranges
+ * than the slot holds (the fragment then waits for a resend that fills a hole). */
+static int range_add(rslot *s, uint32_t lo, uint32_t hi)
+{
+    uint32_t i = 0, j, k;
+    while (i < s->nranges && s->rng[i][1] < lo) i++;
+    j = i;
+    while (j < s->nranges && s->rng[j][0] <= hi) j++;
+    if (i == j) { /* touches nothing: a new range at i */
+        if (s->nranges == WEIR_RANGES_MAX) return -1;
+        for (k = s->nranges; k > i; k--) {
+            s->rng[k][0] = s->rng[k - 1][0];
+            s->rng[k][1] = s->rng[k - 1][1];
+        }
+        s->rng[i][0] = lo;
+        s->rng[i][1] = hi;
+        s->nranges++;
+        return 0;
+    }
+    if (s->rng[i][0] < lo) lo = s->rng[i][0];
+    if (s->rng[j - 1][1] > hi) hi = s->rng[j - 1][1];
+    s->rng[i][0] = lo;
+    s->rng[i][1] = hi;
+    for (k = i + 1; j < s->nranges; k++, j++) {
+        s->rng[k][0] = s->rng[j][0];
+        s->rng[k][1] = s->rng[j][1];
+    }
+    s->nranges = k;
+    return 0;
+}
+
 /* 0 ok, -1 malformed, -2 out of resources (packet must not be acknowledged) */
 static int handle_msg(weir_conn *c, uint8_t type, const uint8_t *body, size_t len)
 {
@@ -2125,9 +2192,9 @@ static int handle_msg(weir_conn *c, uint8_t type, const uint8_t *body, size_t le
     bool ordered = (type & WEIR_FR_MSG_ORDERED) != 0;
     bool frag = (type & WEIR_FR_MSG_FRAGMENT) != 0;
     uint32_t mode = (reliable ? 2u : 0u) + (ordered ? 1u : 0u);
-    uint64_t lane_id, seq = 0, total = 0, count = 0, index = 0;
+    uint64_t lane_id, seq = 0, total = 0, offset = 0;
     size_t n;
-    uint32_t alloc, w, offset;
+    uint32_t alloc, w;
     lane *l;
     rslot *s;
     if (frag && !reliable) return -1;
@@ -2145,15 +2212,12 @@ static int handle_msg(weir_conn *c, uint8_t type, const uint8_t *body, size_t le
         if ((n = weir_varint_read(body, len, &total)) == 0) return -1;
         body += n;
         len -= n;
-        if ((n = weir_varint_read(body, len, &count)) == 0) return -1;
+        if ((n = weir_varint_read(body, len, &offset)) == 0) return -1;
         body += n;
         len -= n;
-        if ((n = weir_varint_read(body, len, &index)) == 0) return -1;
-        body += n;
-        len -= n;
-        if (count < 2 || count > WEIR_MAX_FRAGMENTS || index >= count || len == 0) return -1;
-        /* a fragment is at most a datagram; peers agree on the datagram bound */
-        if (total > count * max_accept(c)) return -1;
+        /* a message is at most WEIR_MAX_FRAGMENTS datagrams of the agreed size */
+        if (len == 0 || total > (uint64_t)WEIR_MAX_FRAGMENTS * max_accept(c) || offset >= total || len > total - offset)
+            return -1;
     }
     if (len > UINT32_MAX) return -1;
 
@@ -2175,40 +2239,37 @@ static int handle_msg(weir_conn *c, uint8_t type, const uint8_t *body, size_t le
     s = rslot_at(c, (uint32_t)lane_id, w, seq);
     if (s->state == RS_COMPLETE || s->state == RS_DELIVERED) return 0;
     if (!frag) {
-        if (s->state != RS_EMPTY) return -1;
-        if (!ralloc_new(c, (uint32_t)len, &alloc)) return -2;
-        c->recv_data += len;
-        memcpy(c->rbuf + c->rallocs[alloc].off, body, len);
-        s->alloc = alloc;
-        s->len = (uint32_t)len;
-        s->frag_count = 1;
-        s->frag_done = 1;
-    } else {
-        if (index + 1 == count) {
-            if (total < len) return -1;
-            offset = (uint32_t)(total - len);
+        if (s->state != RS_EMPTY) {
+            /* the whole message after fragments of it: it may have been re-cut either way */
+            total = s->len;
+            offset = 0;
+            if (len != total) return -1;
         } else {
-            if (index * len + len >= total) return -1;
-            offset = (uint32_t)(index * len);
-        }
-        if (s->state == RS_EMPTY) {
-            if (!ralloc_new(c, (uint32_t)total, &alloc)) return -2;
-            c->recv_data += total; /* the whole message is reserved now, as the sender charged it */
+            if (!ralloc_new(c, (uint32_t)len, &alloc)) return -2;
+            c->recv_data += len;
+            memcpy(c->rbuf + c->rallocs[alloc].off, body, len);
             s->alloc = alloc;
-            s->len = (uint32_t)total;
-            s->frag_count = (uint16_t)count;
-            s->frag_done = 0;
-            memset(s->bitmap, 0, sizeof s->bitmap);
-            s->state = RS_PARTIAL;
-        } else if (s->len != total || s->frag_count != count) {
-            return -1;
+            s->len = (uint32_t)len;
+            s->nranges = 1;
+            s->rng[0][0] = 0;
+            s->rng[0][1] = (uint32_t)len;
+            goto complete;
         }
-        if (s->bitmap[index / 8] & (uint8_t)(1u << (index % 8))) return 0;
-        memcpy(c->rbuf + c->rallocs[s->alloc].off + offset, body, len);
-        s->bitmap[index / 8] |= (uint8_t)(1u << (index % 8));
-        s->frag_done++;
-        if (s->frag_done < s->frag_count) return 0;
     }
+    if (s->state == RS_EMPTY) {
+        if (!ralloc_new(c, (uint32_t)total, &alloc)) return -2;
+        c->recv_data += total; /* the whole message is reserved now, as the sender charged it */
+        s->alloc = alloc;
+        s->len = (uint32_t)total;
+        s->nranges = 0;
+        s->state = RS_PARTIAL;
+    } else if (s->len != total) {
+        return -1;
+    }
+    if (range_add(s, (uint32_t)offset, (uint32_t)(offset + len)) < 0) return -2; /* too torn up: later */
+    memcpy(c->rbuf + c->rallocs[s->alloc].off + offset, body, len);
+    if (!(s->nranges == 1 && s->rng[0][0] == 0 && s->rng[0][1] == s->len)) return 0;
+complete:
     if (mode == WEIR_RELIABLE_UNORDERED) {
         deliver(c, (uint32_t)lane_id, mode, s->alloc);
         s->state = RS_DELIVERED;
