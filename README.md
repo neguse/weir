@@ -129,9 +129,9 @@ from zero, so nothing starves. The module knows nothing about what an id is.
 
 `rt/weir_rt.h` is the only part that touches the operating system. A transport
 (`weir_rt`) puts datagrams in, takes them out and answers its MTU; addresses are opaque
-bytes (family, port, ip). `weir_rt_udp_open` gives a UDP socket, dual stack when bound to
-a v6 address, with DSCP and ECN marks on the IP header and `recvmmsg` / `sendmmsg`
-batches on Linux. `weir_rt_tcp_connect` / `weir_rt_tcp_listen` give a stream carrying
+bytes (family, port, ip). `weir_rt_udp_open` gives a UDP socket, dual stack when bound to a v6 address, with DSCP
+and ECN marks on the IP header (marks are read back on POSIX only; the Windows path
+sends them but reports none) and `recvmmsg` / `sendmmsg` batches on Linux. `weir_rt_tcp_connect` / `weir_rt_tcp_listen` give a stream carrying
 length-framed datagrams for networks where UDP does not pass; the core runs on it
 unchanged, with the head-of-line blocking a stream brings. `weir_rt_server_pump` and
 `weir_rt_client_pump` move everything between a transport and the core in one call;
@@ -183,17 +183,23 @@ peer while data is outstanding, `WEIR_EV_TIMEOUT` is reported and the connection
 ## Configuration
 
 Peers must agree on connection ids, keys, `mtu`, `lane_count` and `reliable_window` out
-of band. The window bounds the sequence span in flight per lane and reliable mode;
-`recv_bytes` should hold a window of messages, otherwise datagrams are refused
-(`packets_refused`) and their contents come again later.
+of band. The window bounds the sequence span in flight per lane and reliable mode. Bytes
+are flow controlled as well: the receiver advertises in FLOW frames how many reliable
+bytes it can take (its free buffer, a quarter kept for unreliable messages), and the
+sender holds fresh reliable messages, whole, at that credit; a message once begun is
+never held, so a receiver never waits on a fragment the sender may not send. The
+handshake carries each side's credit; raw connections start from `initial_peer_credit`.
+A datagram the receiver cannot hold anyway is refused (`packets_refused`) and comes
+again later. `lane_timeout_us` shortens the silence allowed while that lane has data in
+flight, so an input lane can detect a dead peer faster than the connection's
+`peer_timeout_us`.
 
 ## Not here
 
 Decided against or left out, with the reasons in `docs/stance.md`: WebSocket and
 WebTransport transports (TCP is the one fallback), io_uring / RIO / GSO fast paths,
 session record and replay (the simulator reproduces, pcap-ng records), offset-addressed
-fragments (chunks stay `mtu`-sized), byte-level flow control (the reliable window and
-`recv_bytes` bound the receiver instead), a C# wrapper for `rt/` (C# has sockets of its
-own), and heartbeat timing driven by lane priority. Windows and MSVC builds, BSD sockets and
+fragments (chunks stay `mtu`-sized) and a C# wrapper for `rt/` (C# has sockets of its
+own). Windows and MSVC builds, BSD sockets and
 Unity players compile from the same sources but have not been run here; every constant
 is a placeholder until measured on WiFi and cellular links.

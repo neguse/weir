@@ -93,7 +93,7 @@ static int handle_challenge(weir_client *cl, const uint8_t *d, size_t len)
 /* ACCEPT body: status u8, server version u32, cid length u8, cid 8, resume token length u16, token. */
 static int handle_accept(weir_client *cl, const uint8_t *d, size_t len, uint64_t now)
 {
-    uint8_t nonce[12], body[1 + 4 + 1 + WEIR_CID_MAX + 2 + WEIR_TOKEN_SIZE];
+    uint8_t nonce[12], body[WEIR_ACCEPT_BODY];
     size_t blen;
     uint32_t status;
     (void)now;
@@ -116,6 +116,7 @@ static int handle_accept(weir_client *cl, const uint8_t *d, size_t len, uint64_t
     cl->resume_len = (size_t)body[14] | ((size_t)body[15] << 8);
     if (cl->resume_len > WEIR_TOKEN_SIZE) cl->resume_len = 0;
     memcpy(cl->resume, body + 16, WEIR_TOKEN_SIZE);
+    weir_conn_set_peer_credit(cl->conn, weir_ld32(body + 16 + WEIR_TOKEN_SIZE));
     cl->state = WEIR_CLIENT_CONNECTED;
     return WEIR_OK;
 }
@@ -150,7 +151,7 @@ static size_t write_request(weir_client *cl, uint8_t *out, size_t cap)
 
 static size_t write_response(weir_client *cl, uint8_t *out, size_t cap)
 {
-    uint8_t nonce[12];
+    uint8_t nonce[12], body[WEIR_RESPONSE_BODY];
     size_t pos = WEIR_HS_HEADER + WEIR_COOKIE_SIZE;
     if (cap < WEIR_RESPONSE_SIZE) return 0;
     memset(out, 0, WEIR_RESPONSE_SIZE);
@@ -159,8 +160,10 @@ static size_t write_response(weir_client *cl, uint8_t *out, size_t cap)
     weir_st64(out + 5, cl->resp_seq);
     memcpy(out + WEIR_HS_HEADER, cl->cookie, WEIR_COOKIE_SIZE);
     weir_hs_nonce(nonce, WEIR_NONCE_RESPONSE, cl->resp_seq++);
-    /* an empty sealed body: the tag alone proves the client holds the token's key */
-    weir_crypto_default()->seal(NULL, cl->token + WEIR_TOK_C2S, nonce, out, pos, out + pos, 0, out + pos, out + pos);
+    /* the sealed body is our receive credit; the tag proves the client holds the token's key */
+    weir_st32(body, weir_conn_own_credit(cl->conn));
+    weir_crypto_default()->seal(NULL, cl->token + WEIR_TOK_C2S, nonce, out, pos, body, sizeof body, out + pos,
+                                out + pos + sizeof body);
     return WEIR_RESPONSE_SIZE;
 }
 

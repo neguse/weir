@@ -1189,7 +1189,7 @@ static void test_keepalive(void)
     weir_stats_get(p.a, &sa);
     weir_stats_get(p.b, &sb);
     CHECK(sa.packets_sent >= 9 && sa.packets_sent <= 11);
-    CHECK_EQ(sa.ping_bytes_sent, sa.packets_sent * 2);
+    CHECK_EQ(sa.ping_bytes_sent, (sa.packets_sent - 1) * 2); /* the first datagram is the credit advertisement */
     CHECK(sa.packets_acked >= 9);
     CHECK(sb.packets_sent >= 9); /* acks; B's own keepalives are not needed, it sent recently */
     CHECK_EQ(sb.ping_bytes_sent, 0);
@@ -1371,6 +1371,85 @@ static void test_pmtud(void)
     /* configuration: max_mtu below mtu is refused */
     ca.max_mtu = MTU - 1;
     CHECK_EQ(weir_conn_size(&ca), 0);
+}
+
+/* Fresh reliable data stops at the peer's buffer credit instead of being refused there, and
+ * flows again as the peer's application drains its buffer. */
+static void test_flow_control(void)
+{
+    pair p;
+    weir_config ca, cb;
+    weir_signals sg;
+    weir_stats sb;
+    uint8_t payload[1000];
+    weir_event ev[64];
+    size_t n, k, got = 0, i;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    cb.recv_bytes = 16384; /* room for a dozen messages, not the sixty coming */
+    ca.initial_peer_credit = 12288; /* agreed out of band here; the handshake carries it otherwise */
+    pair_open_cfg(&p, &ca, &cb);
+    memset(payload, 6, sizeof payload);
+    for (i = 0; i < 60; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, i), WEIR_OK);
+    run(&p, 200000); /* B's application is not polling */
+    weir_signals_get(p.a, &sg);
+    CHECK_EQ(sg.flow_blocked, 1);
+    CHECK(sg.unsent_bytes > 0);
+    CHECK(sg.credit_bytes < 1000);
+    weir_stats_get(p.b, &sb);
+    CHECK_EQ(sb.packets_refused, 0);
+    CHECK_EQ(sb.packets_dropped, 0);
+    /* the application drains in rounds; each round frees credit and the rest follows */
+    while (got < 60) {
+        n = weir_poll(p.b, ev, 64);
+        for (k = 0; k < n; k++) got += ev[k].type == WEIR_EV_MESSAGE;
+        if (n == 0) break;
+        run(&p, 100000); /* releases the previous batch, advertises, the peer fills again */
+        n = weir_poll(p.b, ev, 64);
+        for (k = 0; k < n; k++) got += ev[k].type == WEIR_EV_MESSAGE;
+        run(&p, 100000);
+    }
+    CHECK_EQ(got, 60);
+    weir_stats_get(p.b, &sb);
+    CHECK_EQ(sb.packets_refused, 0);
+    run(&p, 100000);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 60);
+    weir_signals_get(p.a, &sg);
+    CHECK_EQ(sg.flow_blocked, 0);
+    CHECK_EQ(weir_next_timeout(p.a), WEIR_NO_TIME);
+    pair_close(&p);
+}
+
+/* A lane with a timeout of its own shortens the silence allowed while its data is in flight. */
+static void test_lane_timeout(void)
+{
+    pair p;
+    weir_config ca, cb;
+    uint8_t buf[MTU];
+    uint64_t end;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.lane_count = cb.lane_count = 2;
+    ca.peer_timeout_us = cb.peer_timeout_us = 2000000;
+    ca.lane_timeout_us[0] = 200000;
+    pair_open_cfg(&p, &ca, &cb);
+    CHECK_EQ(sendx(p.a, 1, WEIR_RELIABLE_ORDERED, "slow", 4, 1, 0, 0), WEIR_OK);
+    end = p.now + 500000;
+    while (p.now < end) { /* the peer is dead */
+        p.now += 1000;
+        while (weir_emit(p.a, buf, sizeof buf, p.now) > 0) {
+        }
+    }
+    CHECK_EQ(count_events(p.a, WEIR_EV_TIMEOUT, NULL, 0), 0); /* lane 1 lives with the 2 s default */
+    CHECK_EQ(sendx(p.a, 0, WEIR_UNRELIABLE, "input", 5, 2, 0, 0), WEIR_OK);
+    end = p.now + 500000;
+    while (p.now < end) {
+        p.now += 1000;
+        while (weir_emit(p.a, buf, sizeof buf, p.now) > 0) {
+        }
+    }
+    CHECK_EQ(count_events(p.a, WEIR_EV_TIMEOUT, NULL, 0), 1); /* lane 0's 200 ms applied */
+    pair_close(&p);
 }
 
 /* When a connection ends, what was not acknowledged is reported lost: after our CLOSE, the
@@ -1565,6 +1644,8 @@ static void test_send_aggregation(void)
 
 int main(void)
 {
+    test_flow_control();
+    test_lane_timeout();
     test_unacked_reported_at_end();
     test_key_rotation();
     test_send_aggregation();

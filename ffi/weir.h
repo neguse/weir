@@ -104,7 +104,11 @@ typedef struct weir_config {
     uint32_t lane_count;        /* 1..WEIR_LANES_MAX, same on both peers */
     uint8_t lane_priority[WEIR_LANES_MAX]; /* lower goes first, strictly */
     uint8_t lane_weight[WEIR_LANES_MAX];   /* share of the bytes among lanes of equal priority, 1..255 */
+    uint32_t lane_timeout_us[WEIR_LANES_MAX]; /* while the lane has data in flight, silence this long is
+                                                 WEIR_EV_TIMEOUT even if peer_timeout_us is longer; 0: none */
     uint32_t max_slots;         /* latest-value slots per lane; 0 disables weir_msg.slot */
+    uint32_t initial_peer_credit; /* reliable bytes the peer is assumed to buffer before its first FLOW
+                                     frame tells; its advertisements follow its recv_bytes */
     uint32_t max_chunks;        /* outgoing fragments alive at once */
     uint32_t max_sent_packets;  /* unacknowledged packets tracked for loss detection */
     uint32_t max_sent_refs;     /* fragment references held by tracked packets */
@@ -273,6 +277,8 @@ typedef struct weir_signals {
     uint32_t unsent_bytes;      /* message bytes not yet on the wire */
     uint32_t app_limited;       /* 1 when the application, not the budget, bounded the last round */
     uint32_t at_max;            /* 1 when safe sits at max_rate_bps */
+    uint32_t flow_blocked;      /* 1 while fresh reliable data waits for the peer's buffer credit */
+    uint64_t credit_bytes;      /* reliable bytes the peer can still take */
 } weir_signals;
 
 WEIR_API void weir_budget_get(weir_conn *c, uint64_t now_us, weir_budget *out);

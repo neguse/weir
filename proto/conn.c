@@ -74,6 +74,7 @@ typedef struct msg {
     uint8_t lane;
     uint8_t mode;
     uint8_t live;
+    uint8_t credited; /* its whole length is charged to the peer's credit once its first chunk goes */
 } msg;
 
 typedef struct sent {
@@ -120,6 +121,7 @@ typedef struct queue {
 
 typedef struct lane {
     queue q[2]; /* resend, fresh */
+    uint32_t inflight; /* chunks on the wire: a lane with a timeout of its own watches them */
     uint64_t vtime;
     uint64_t next_seq[4];
     uint32_t mode_head[2]; /* reliable unordered, reliable ordered */
@@ -246,6 +248,16 @@ struct weir_conn {
 
     /* send aggregation: the oldest fresh data waits until this time */
     uint64_t aggregate_until;
+
+    /* byte flow control: fresh reliable bytes stop at the peer's credit; we advertise ours */
+    uint64_t sent_data;     /* reliable payload bytes sent for the first time */
+    uint64_t peer_max_data; /* what the peer allows, cumulative */
+    uint64_t recv_data;     /* reliable payload bytes accepted */
+    uint64_t adv_max_data;  /* what we last advertised */
+    uint32_t rbuf_used;     /* bytes held in the receive buffer */
+    bool flow_blocked;
+    bool flow_due;          /* our credit grew enough that the peer should hear */
+    uint64_t flow_probe_at; /* blocked with nothing in flight: ping for a FLOW frame */
 
     /* path mtu discovery: binary search between what passed and what did not */
     uint32_t pmtu;
@@ -385,6 +397,7 @@ void weir_config_default(weir_config *cfg)
     cfg->rate_fall_us = 100000;
     cfg->rate_rise_us = 500000;
     cfg->pacing_quantum_us = 1000;
+    cfg->initial_peer_credit = 65536;
 }
 
 size_t weir_conn_size(const weir_config *cfg)
@@ -475,7 +488,44 @@ weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uin
     c->pmtu_probe_pn = WEIR_NO_TIME;
     c->pmtu_next = cfg->max_mtu > cfg->mtu ? 0 : WEIR_NO_TIME;
     c->aggregate_until = WEIR_NO_TIME;
+    c->peer_max_data = cfg->initial_peer_credit;
+    c->flow_probe_at = WEIR_NO_TIME;
     return c;
+}
+
+/* ---- byte flow control ----
+ * The receiver advertises recv_data plus three quarters of its free buffer (the rest is
+ * for unreliable messages); the sender never sends fresh reliable bytes past it. */
+
+/* What the ring can still take in one run: allocations are contiguous, so this is the
+ * larger of the room after the head and the room before the tail, not the byte count. */
+static uint64_t rbuf_room(const weir_conn *c)
+{
+    uint32_t head = c->rbuf_head, tail;
+    if (c->ralloc_live_head == WEIR_NONE) return c->rbuf_cap;
+    tail = c->rallocs[c->ralloc_live_head].off;
+    if (head >= tail) return umax(c->rbuf_cap - head, tail > 0 ? tail - 1 : 0);
+    return tail - head - 1;
+}
+
+static uint64_t credit_now(const weir_conn *c) { return c->recv_data + rbuf_room(c) * 3 / 4; }
+
+/* Room grew enough since the last advertisement to be worth a datagram of its own. */
+static bool flow_should_advertise(const weir_conn *c)
+{
+    uint64_t now_credit = credit_now(c);
+    return now_credit > c->adv_max_data && now_credit - c->adv_max_data >= c->rbuf_cap / 8;
+}
+
+/* Effective silence limit: the shortest lane timeout among lanes with data in flight. */
+static uint64_t peer_limit(const weir_conn *c)
+{
+    uint64_t limit = c->cfg.peer_timeout_us ? c->cfg.peer_timeout_us : WEIR_NO_TIME;
+    uint32_t i;
+    for (i = 0; i < c->cfg.lane_count; i++)
+        if (c->lanes[i].inflight > 0 && c->cfg.lane_timeout_us[i] && c->cfg.lane_timeout_us[i] < limit)
+            limit = c->cfg.lane_timeout_us[i];
+    return limit;
 }
 
 /* ---- key rotation ---- */
@@ -606,10 +656,23 @@ static uint64_t ka_timer(const weir_conn *c)
 /* Idle peers are given three intervals of silence before they count as gone. */
 static uint64_t idle_deadline(const weir_conn *c)
 {
-    if (!c->cfg.peer_timeout_us) return WEIR_NO_TIME;
-    if (c->cfg.keepalive_us) return c->last_recv_time + umax(c->cfg.peer_timeout_us, 3 * c->ka_interval);
-    if (c->inflight_ae > 0) return umax(c->waiting_since, c->last_recv_time) + c->cfg.peer_timeout_us;
-    return WEIR_NO_TIME;
+    uint64_t limit = peer_limit(c), idle = WEIR_NO_TIME;
+    if (c->cfg.peer_timeout_us && c->cfg.keepalive_us)
+        idle = c->last_recv_time + umax(c->cfg.peer_timeout_us, 3 * c->ka_interval);
+    if (c->inflight_ae > 0 && limit != WEIR_NO_TIME)
+        idle = umin(idle, umax(c->waiting_since, c->last_recv_time) + limit);
+    return idle;
+}
+
+void weir_conn_set_peer_credit(weir_conn *c, uint32_t bytes)
+{
+    if (c->sent_data == 0) c->peer_max_data = bytes;
+}
+
+uint32_t weir_conn_own_credit(const weir_conn *c)
+{
+    uint64_t credit = credit_now(c);
+    return credit > UINT32_MAX ? UINT32_MAX : (uint32_t)credit;
 }
 
 void weir_conn_note_rebind(weir_conn *c)
@@ -849,6 +912,7 @@ static void chunk_release(weir_conn *c, uint32_t ci)
 {
     chunk *ch = &c->chunks[ci];
     queue_remove(c, ci);
+    if (ch->state == CH_INFLIGHT) c->lanes[c->msgs[ch->msg].lane].inflight--;
     ch->state = CH_FREE;
     ch->next = c->chunk_free;
     c->chunk_free = ci;
@@ -902,6 +966,7 @@ static void chunk_lost(weir_conn *c, uint32_t ci, uint64_t pn)
     if (ch->state != CH_INFLIGHT || ch->last_pn != pn) return;
     if (c->msgs[mi].mode >= WEIR_RELIABLE_UNORDERED) {
         ch->state = CH_QUEUED;
+        c->lanes[c->msgs[mi].lane].inflight--;
         queue_push_sorted(c, Q_RESEND, ci);
     } else {
         chunk_release(c, ci);
@@ -1141,6 +1206,8 @@ void weir_signals_get(const weir_conn *c, weir_signals *out)
     out->unsent_bytes = c->unsent_bytes;
     out->app_limited = c->round_app_limited;
     out->at_max = c->rate_max && c->rate_safe >= c->rate_max;
+    out->flow_blocked = c->flow_blocked;
+    out->credit_bytes = c->peer_max_data > c->sent_data ? c->peer_max_data - c->sent_data : 0;
 }
 
 void weir_set_rate_bounds(weir_conn *c, uint64_t min_bps, uint64_t max_bps)
@@ -1546,6 +1613,7 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
     m->lane = (uint8_t)d->lane;
     m->mode = (uint8_t)d->mode;
     m->live = 1;
+    m->credited = 0;
     m->prev = c->msg_live_tail;
     m->next = WEIR_NONE;
     if (c->msg_live_tail != WEIR_NONE) c->msgs[c->msg_live_tail].next = mi;
@@ -1711,7 +1779,8 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         return hdr + 2 + WEIR_TAG;
     }
     have_data = any_data(c) || c->probe_pending > 0;
-    ack_due = c->ack_pending && c->ack_timer <= now;
+    ack_due = (c->ack_pending && c->ack_timer <= now) || c->flow_due;
+    c->flow_blocked = false;
     pace_refill(c, now);
     if (c->pmtu_next <= now && c->pmtu_probe_pn == WEIR_NO_TIME && c->has_acked && c->pace_credit > 0 &&
         cap >= c->pmtu_probe_size && sent_make_room(c, now)) {
@@ -1768,7 +1837,8 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         }
     }
     if (!have_data && !paced_out && !c->probes_pending) c->round_app_limited = true;
-    if (!have_data && !c->probes_pending && !ack_due && !c->ka_due && !c->rebind_pending && !c->rotate_ping)
+    if (!have_data && !c->probes_pending && !ack_due && !c->ka_due && !c->rebind_pending && !c->rotate_ping &&
+        !(c->flow_probe_at <= now))
         return 0;
     if (c->probes_pending && !sent_make_room(c, now)) {
         force_lose_oldest(c, now);
@@ -1778,6 +1848,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         uint32_t ci = probe_candidate(c);
         if (ci != WEIR_NONE) {
             c->chunks[ci].state = CH_QUEUED;
+            c->lanes[c->msgs[c->chunks[ci].msg].lane].inflight--;
             queue_push_sorted(c, Q_RESEND, ci);
             have_data = true;
         }
@@ -1805,6 +1876,18 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
             c->ae_unacked = 0;
         }
     }
+    /* FLOW rides on every acknowledgement: an advertisement lost with one datagram would
+     * otherwise leave the peer holding back on a limit it has long outgrown */
+    if ((ack_len > 0 || flow_should_advertise(c)) && limit - pos >= 1 + 1 + 8) {
+        uint64_t credit = credit_now(c);
+        out[pos++] = WEIR_FR_FLOW;
+        n = weir_varint_size(credit);
+        out[pos++] = (uint8_t)n;
+        pos += weir_varint_write(out + pos, limit - pos, credit);
+        ack_len += (uint32_t)(2 + n);
+        c->adv_max_data = credit;
+        c->flow_due = false;
+    }
 
     ref_first = c->ref_head;
     while (have_data && !refs_full(c)) {
@@ -1814,6 +1897,15 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         if (li == WEIR_NONE) break;
         ci = lane_next_chunk(c, li, now);
         if (ci == WEIR_NONE) continue; /* only expired messages: the lane is empty now */
+        if (!c->msgs[c->chunks[ci].msg].credited && c->msgs[c->chunks[ci].msg].mode >= WEIR_RELIABLE_UNORDERED &&
+            c->sent_data + c->msgs[c->chunks[ci].msg].len > c->peer_max_data) {
+            /* the peer has no room for the whole message (it reserves it at the first fragment):
+             * this lane's fresh data waits. Messages already begun are never held, or the
+             * receiver could sit on a partial one forever */
+            c->flow_blocked = true;
+            blocked |= 1u << li;
+            continue;
+        }
         n = write_chunk_frame(c, out + pos, limit - pos, ci);
         if (n == 0) {
             blocked |= 1u << li;
@@ -1829,7 +1921,12 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
             ch->sent_once = 1;
             c->unsent_bytes -= ch->len;
         }
+        if (!c->msgs[ch->msg].credited && c->msgs[ch->msg].mode >= WEIR_RELIABLE_UNORDERED) {
+            c->msgs[ch->msg].credited = 1;
+            c->sent_data += c->msgs[ch->msg].len;
+        }
         ch->state = CH_INFLIGHT;
+        l->inflight++;
         ch->last_pn = pn;
         if (c->msgs[ch->msg].slot != 0) *slot_ref(c, &c->msgs[ch->msg]) = WEIR_NONE; /* on the wire: no longer replaceable */
         c->refs[c->ref_head % c->ref_cap].chunk = ci;
@@ -1878,6 +1975,19 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         ping_len += 2;
         ack_eliciting = true;
         if (c->ka_due && !c->probes_pending) c->ka_pn = pn;
+    }
+    if (c->flow_blocked && !ack_eliciting && c->inflight_ae == 0 && limit - pos >= 2) {
+        /* stalled on credit with nothing in flight: ask for an ack, which carries FLOW */
+        if (c->flow_probe_at == WEIR_NO_TIME) c->flow_probe_at = now;
+        if (c->flow_probe_at <= now) {
+            out[pos++] = WEIR_FR_PING;
+            out[pos++] = 0;
+            ping_len += 2;
+            ack_eliciting = true;
+            c->flow_probe_at = now + pto_base(c);
+        }
+    } else if (!c->flow_blocked) {
+        c->flow_probe_at = WEIR_NO_TIME;
     }
     if (ack_eliciting) c->rotate_ping = false;
     if (pos == hdr) return 0;
@@ -1932,7 +2042,8 @@ uint64_t weir_next_timeout(const weir_conn *c)
     } else {
         t = WEIR_NO_TIME;
     }
-    if (c->ka_due || c->rebind_pending || c->rotate_ping) return 0;
+    if (c->ka_due || c->rebind_pending || c->rotate_ping || c->flow_due) return 0;
+    if (c->flow_blocked && c->inflight_ae == 0) t = umin(t, c->flow_probe_at == WEIR_NO_TIME ? 0 : c->flow_probe_at);
     t = umin(t, umin(c->ack_timer, umin(c->loss_timer, c->pto_timer)));
     t = umin(t, umin(ka_timer(c), idle_deadline(c)));
     return t; /* mtu probes ride on traffic: they never wake an idle connection */
@@ -1951,6 +2062,7 @@ static bool ralloc_new(weir_conn *c, uint32_t len, uint32_t *idx)
         return false;
     if (!ev_reserve(c)) return false;
     c->rbuf_head = new_head;
+    c->rbuf_used += len;
     ai = c->ralloc_free;
     a = &c->rallocs[ai];
     c->ralloc_free = a->next;
@@ -1969,6 +2081,7 @@ static bool ralloc_new(weir_conn *c, uint32_t len, uint32_t *idx)
 static void ralloc_release(weir_conn *c, uint32_t ai)
 {
     ralloc *a = &c->rallocs[ai];
+    c->rbuf_used -= a->len;
     if (a->prev != WEIR_NONE) c->rallocs[a->prev].next = a->next;
     else c->ralloc_live_head = a->next;
     if (a->next != WEIR_NONE) c->rallocs[a->next].prev = a->prev;
@@ -2064,6 +2177,7 @@ static int handle_msg(weir_conn *c, uint8_t type, const uint8_t *body, size_t le
     if (!frag) {
         if (s->state != RS_EMPTY) return -1;
         if (!ralloc_new(c, (uint32_t)len, &alloc)) return -2;
+        c->recv_data += len;
         memcpy(c->rbuf + c->rallocs[alloc].off, body, len);
         s->alloc = alloc;
         s->len = (uint32_t)len;
@@ -2079,6 +2193,7 @@ static int handle_msg(weir_conn *c, uint8_t type, const uint8_t *body, size_t le
         }
         if (s->state == RS_EMPTY) {
             if (!ralloc_new(c, (uint32_t)total, &alloc)) return -2;
+            c->recv_data += total; /* the whole message is reserved now, as the sender charged it */
             s->alloc = alloc;
             s->len = (uint32_t)total;
             s->frag_count = (uint16_t)count;
@@ -2155,6 +2270,10 @@ int weir_recv_ecn(weir_conn *c, const void *datagram, size_t len, uint64_t now, 
             ack_seen = true; /* one ACK frame per packet is used; more are skipped */
         } else if (type == WEIR_FR_CLOSE) {
             closing = true;
+        } else if (type == WEIR_FR_FLOW) {
+            uint64_t v;
+            if (weir_varint_read(p, (size_t)flen, &v) == 0) goto drop;
+            if (v > c->peer_max_data) c->peer_max_data = v;
         } else if (type == WEIR_FR_REBIND) {
             uint64_t gen;
             if (weir_varint_read(p, (size_t)flen, &gen) == 0) goto drop;
@@ -2243,6 +2362,8 @@ size_t weir_poll(weir_conn *c, weir_event *out, size_t cap)
         ai = next;
     }
     if (c->ralloc_live_head == WEIR_NONE) c->rbuf_head = 0;
+    /* room freed for a peer that has been sending: tell it without waiting for its next packet */
+    if (!conn_over(c) && c->recv_data > 0 && flow_should_advertise(c)) c->flow_due = true;
     while (n < cap && c->ev_tail < c->ev_head) {
         uint32_t slot = (uint32_t)(c->ev_tail % c->ev_cap);
         out[n] = c->ev[slot];
@@ -2269,3 +2390,4 @@ void weir_stats_get(const weir_conn *c, weir_stats *out)
     out->keepalive_interval_us = (uint32_t)c->ka_interval;
     out->mtu_in_use = c->pmtu;
 }
+

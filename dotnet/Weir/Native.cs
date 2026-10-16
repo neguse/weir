@@ -24,7 +24,9 @@ namespace Weir
         public uint LaneCount;
         public fixed byte LanePriority[16];
         public fixed byte LaneWeight[16];
+        public fixed uint LaneTimeoutUs[16];
         public uint MaxSlots;
+        public uint InitialPeerCredit;
         public uint MaxChunks;
         public uint MaxSentPackets;
         public uint MaxSentRefs;
@@ -63,12 +65,13 @@ namespace Weir
             RemoteCidLen = (byte)cid.Length;
         }
 
-        /// <summary>Priority (lower first) and weight (share among equal priorities) of one lane.</summary>
-        public void SetLane(int lane, byte priority, byte weight)
+        /// <summary>Priority (lower first), weight (share among equal priorities) and silence limit of one lane.</summary>
+        public void SetLane(int lane, byte priority, byte weight, uint timeoutUs = 0)
         {
             if (lane < 0 || lane >= 16) throw new ArgumentOutOfRangeException(nameof(lane));
             fixed (byte* p = LanePriority) p[lane] = priority;
             fixed (byte* w = LaneWeight) w[lane] = weight;
+            fixed (uint* t = LaneTimeoutUs) t[lane] = timeoutUs;
         }
 
         /// <summary>AEAD keys (32 bytes each): send_key seals what we send, recv_key opens what we receive.</summary>
@@ -169,6 +172,8 @@ namespace Weir
         public uint UnsentBytes;
         public uint AppLimited;
         public uint AtMax;
+        public uint FlowBlocked;
+        public ulong CreditBytes;
     }
 
     public enum Ecn : uint

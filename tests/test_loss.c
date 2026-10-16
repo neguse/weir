@@ -105,8 +105,6 @@ static void side_open(side *s, uint8_t who)
      * direction uses a zero-length id. */
     cfg.local_cid_len = who == 0 ? 8 : 0;
     cfg.remote_cid_len = who == 0 ? 0 : 8;
-    /* A window of reliable messages can wait for one lost head; the receive buffer holds it. */
-    cfg.recv_bytes = 4u * 1024u * 1024u;
     cfg.lane_count = 2;
     cfg.lane_priority[1] = 1;
     memset(cfg.local_cid, who, 8);
@@ -120,6 +118,15 @@ static void side_open(side *s, uint8_t who)
     CHECK(s->c != NULL);
 }
 
+/* The first few errors are named, so a failure says what went wrong. */
+static void side_error(side *s, uint32_t who, const char *what, uint64_t a, uint64_t b)
+{
+    if (s->errors < 5)
+        fprintf(stderr, "side %c: %s (%llu, %llu)\n", who == 0 ? 'A' : 'B', what, (unsigned long long)a,
+                (unsigned long long)b);
+    s->errors++;
+}
+
 static void side_poll(side *s, uint32_t who)
 {
     weir_event ev[256];
@@ -128,26 +135,27 @@ static void side_poll(side *s, uint32_t who)
     n = weir_poll(s->c, ev, 256);
     for (i = 0; i < n; i++) {
         const weir_event *e = &ev[i];
-        if (e->lane != lane_of(e->mode)) s->errors++;
+        if (e->type != WEIR_EV_TIMEOUT && e->type != WEIR_EV_CLOSED && e->lane != lane_of(e->mode))
+            side_error(s, who, "lane", e->lane, e->mode);
         if (e->type == WEIR_EV_MESSAGE) {
             const uint8_t *d = base + e->offset;
             uint32_t idx = e->length >= 4 ? msg_idx(d) : 0xffffffffu;
             if (!msg_check(d, e->length, e->mode, idx)) {
-                s->errors++;
+                side_error(s, who, "content", e->mode, idx);
                 continue;
             }
             s->delivered[e->mode]++;
             switch (e->mode) {
             case WEIR_RELIABLE_ORDERED:
-                if (idx != s->next_ordered) s->errors++;
+                if (idx != s->next_ordered) side_error(s, who, "order", idx, s->next_ordered);
                 s->next_ordered = idx + 1;
                 break;
             case WEIR_RELIABLE_UNORDERED:
-                if (idx >= N_UNORDERED || s->seen_unordered[idx]) s->errors++;
+                if (idx >= N_UNORDERED || s->seen_unordered[idx]) side_error(s, who, "unordered twice", idx, 0);
                 else s->seen_unordered[idx] = 1;
                 break;
             case WEIR_UNRELIABLE_SEQUENCED:
-                if (s->has_useq && idx <= s->last_useq) s->errors++;
+                if (s->has_useq && idx <= s->last_useq) side_error(s, who, "sequence", idx, s->last_useq);
                 s->has_useq = 1;
                 s->last_useq = idx;
                 break;
@@ -156,18 +164,19 @@ static void side_poll(side *s, uint32_t who)
             }
         } else if (e->type == WEIR_EV_ACKED || e->type == WEIR_EV_LOST) {
             if (e->mode == WEIR_UNRELIABLE) {
-                if (e->tag >= N_UNREL || s->unrel_resolved[e->tag]) s->errors++;
+                if (e->tag >= N_UNREL || s->unrel_resolved[e->tag]) side_error(s, who, "unreliable twice", e->tag, 0);
                 else s->unrel_resolved[e->tag] = 1;
             } else if (e->mode == WEIR_UNRELIABLE_SEQUENCED) {
-                if (e->tag >= N_USEQ || s->useq_resolved[e->tag]) s->errors++;
+                if (e->tag >= N_USEQ || s->useq_resolved[e->tag]) side_error(s, who, "sequenced twice", e->tag, 0);
                 else s->useq_resolved[e->tag] = 1;
             } else if (e->mode >= WEIR_RELIABLE_UNORDERED) {
-                if (e->type != WEIR_EV_ACKED) s->errors++;
+                if (e->type != WEIR_EV_ACKED) side_error(s, who, "reliable lost", e->tag, e->type);
                 s->acked_reliable++;
             }
+        } else if (e->type == WEIR_EV_TIMEOUT || e->type == WEIR_EV_CLOSED) {
+            side_error(s, who, "connection ended", e->type, 0);
         }
     }
-    (void)who;
 }
 
 static void try_send(side *s, uint32_t mode, uint32_t limit, uint32_t per_tick)

@@ -463,6 +463,67 @@ static void test_close_and_timeout(void)
     world_close(&w);
 }
 
+/* The handshake carries each side's buffer credit: a client that floods a server with a
+ * small buffer is held by flow control, not refused. */
+static void test_handshake_credit(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE], payload[1000];
+    weir_server_event ev = {0, 0, 0, 0, 0};
+    weir_stats st;
+    weir_signals sg;
+    int i;
+    world_open(&w, 4);
+    issue_token(tok, 9101, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    weir_signals_get(weir_client_conn(w.cl[0]), &sg);
+    CHECK(sg.credit_bytes >= 256u * 1024u * 3 / 4 - 1000); /* the server's recv_bytes, not the 64 KB guess */
+    memset(payload, 1, sizeof payload);
+    for (i = 0; i < 400; i++)
+        if (send_text(weir_client_conn(w.cl[0]), "") == WEIR_E_NOSPACE) break;
+    world_close(&w);
+    /* a server with a small buffer */
+    {
+        weir_server_config cfg;
+        size_t n;
+        void *mem;
+        memset(&w, 0, sizeof w);
+        w.now = 1000000;
+        w.wall_s = 1700000000;
+        weir_server_config_default(&cfg);
+        cfg.conn.mtu = MTU;
+        cfg.conn.recv_bytes = 16384;
+        cfg.version = VERSION;
+        cfg.max_clients = 2;
+        cfg.requests_per_second = 100;
+        memcpy(cfg.server_key, server_key, 32);
+        n = weir_server_size(&cfg);
+        mem = alloc16(n, &w.sv_raw);
+        w.sv = weir_server_init(mem, n, &cfg, seed, w.now);
+        CHECK(w.sv != NULL);
+    }
+    issue_token(tok, 9102, w.wall_s + 30, VERSION, 2);
+    client_open(&w, 0, tok, VERSION);
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    weir_signals_get(weir_client_conn(w.cl[0]), &sg);
+    CHECK(sg.credit_bytes <= 16384);
+    {
+        weir_msg m;
+        memset(&m, 0, sizeof m);
+        m.mode = WEIR_RELIABLE_ORDERED;
+        for (i = 0; i < 60; i++) CHECK_EQ(weir_send(weir_client_conn(w.cl[0]), &m, payload, sizeof payload), WEIR_OK);
+    }
+    run(&w, 300000);
+    weir_stats_get(weir_server_conn(w.sv, ev.client), &st);
+    CHECK_EQ(st.packets_refused, 0);
+    weir_signals_get(weir_client_conn(w.cl[0]), &sg);
+    CHECK_EQ(sg.flow_blocked, 1);
+    world_close(&w);
+}
+
 /* CE marks on what the server receives come back to the client in acks. */
 static void test_server_ecn(void)
 {
@@ -565,6 +626,7 @@ int main(void)
     test_rebind();
     test_close_and_timeout();
     test_server_ecn();
+    test_handshake_credit();
     test_junk();
     test_rate_limit();
     return check_done("test_handshake");

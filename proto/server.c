@@ -22,6 +22,7 @@ typedef struct slot {
     uint8_t user[WEIR_USER_DATA];
     uint8_t s2c[32];
     uint8_t resume[WEIR_TOKEN_SIZE];
+    uint32_t credit; /* what the client said it buffers */
 } slot;
 
 typedef struct replay {
@@ -205,6 +206,7 @@ static size_t write_accept(weir_server *sv, uint8_t *out, size_t cap, const uint
         body[14] = (uint8_t)WEIR_TOKEN_SIZE;
         body[15] = (uint8_t)(WEIR_TOKEN_SIZE >> 8);
         memcpy(body + 16, sl->resume, WEIR_TOKEN_SIZE);
+        weir_st32(body + 16 + WEIR_TOKEN_SIZE, weir_conn_own_credit(sl->conn));
     }
     out[0] = WEIR_HS_ACCEPT;
     weir_st32(out + 1, sv->cfg.version);
@@ -226,7 +228,8 @@ static void finish_slot(weir_server *sv, uint32_t i, uint32_t reason)
 /* A verified client: give it a connection, a resume token and an ACCEPT. */
 static size_t accept_client(weir_server *sv, uint64_t client_id, const uint8_t *c2s, const uint8_t *s2c,
                             const uint8_t *user, const uint8_t *addr, size_t addr_len, uint64_t token_mac,
-                            uint64_t token_expire_s, uint64_t now, uint64_t wall_s, uint8_t *reply, size_t cap)
+                            uint64_t token_expire_s, uint32_t credit, uint64_t now, uint64_t wall_s, uint8_t *reply,
+                            size_t cap)
 {
     uint32_t i = find_client(sv, client_id), free_slot = WEIR_NONE;
     weir_config cc;
@@ -265,6 +268,7 @@ static size_t accept_client(weir_server *sv, uint64_t client_id, const uint8_t *
     memcpy(cc.send_key, s2c, 32);
     memcpy(cc.recv_key, c2s, 32);
     sl->conn = weir_conn_init(sv->conn_base + sv->conn_size * free_slot, sv->conn_size, &cc, now);
+    if (credit) weir_conn_set_peer_credit(sl->conn, credit);
     server_random(sv, random, sizeof random);
     weir_token_build(sl->resume, sv->cfg.server_key, sv->cfg.version, 1, wall_s + sv->cfg.resume_lifetime_s, client_id,
                      user, random);
@@ -291,7 +295,7 @@ static size_t handle_request(weir_server *sv, const uint8_t *d, size_t len, cons
     if (wall_s > expire_s || replay_seen(sv, mac, wall_s))
         return write_accept(sv, reply, cap, plain + 44, WEIR_DENY_TOKEN, 0);
     if (core[0] == 1) /* resume token: issued here, short-lived, single use: no challenge */
-        return accept_client(sv, client_id, plain + 12, plain + 44, plain + 76, addr, addr_len, mac, expire_s, now,
+        return accept_client(sv, client_id, plain + 12, plain + 44, plain + 76, addr, addr_len, mac, expire_s, 0, now,
                              wall_s, reply, cap);
     /* CHALLENGE: a cookie holding the token's content, bound to the source address */
     if (cap < WEIR_HS_HEADER + WEIR_COOKIE_SIZE + 16) return 0;
@@ -324,7 +328,7 @@ static size_t handle_response(weir_server *sv, const uint8_t *d, size_t len, con
                               uint64_t now, uint64_t wall_s, uint8_t *reply, size_t cap)
 {
     const uint8_t *cookie = d + WEIR_HS_HEADER;
-    uint8_t plain[WEIR_COOKIE_PLAIN], nonce[12];
+    uint8_t plain[WEIR_COOKIE_PLAIN], nonce[12], body[WEIR_RESPONSE_BODY];
     size_t sealed_at = WEIR_HS_HEADER + WEIR_COOKIE_SIZE;
     uint64_t issued;
     if (len != WEIR_RESPONSE_SIZE || weir_ld32(d + 1) != sv->cfg.version) return 0;
@@ -336,10 +340,11 @@ static size_t handle_response(weir_server *sv, const uint8_t *d, size_t len, con
     issued = weir_ld64(plain + 169);
     if (now < issued || now - issued > sv->cfg.handshake_timeout_us) return 0;
     weir_hs_nonce(nonce, WEIR_NONCE_RESPONSE, weir_ld64(d + 5));
-    if (weir_crypto_default()->open(NULL, plain + 8, nonce, d, sealed_at, d + sealed_at, 0, d + sealed_at, reply) != 0)
+    if (weir_crypto_default()->open(NULL, plain + 8, nonce, d, sealed_at, d + sealed_at, sizeof body,
+                                    d + sealed_at + sizeof body, body) != 0)
         return 0;
     return accept_client(sv, weir_ld64(plain), plain + 8, plain + 40, plain + 72, addr, addr_len, weir_ld64(plain + 177),
-                         weir_ld64(plain + 185), now, wall_s, reply, cap);
+                         weir_ld64(plain + 185), weir_ld32(body), now, wall_s, reply, cap);
 }
 
 int weir_server_recv(weir_server *sv, const void *datagram, size_t len, const uint8_t *addr, size_t addr_len,

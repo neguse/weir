@@ -30,6 +30,7 @@
 #define WEIR_FR_ACK 0x02u
 #define WEIR_FR_CLOSE 0x03u
 #define WEIR_FR_REBIND 0x04u /* the server moved the client to a new source address */
+#define WEIR_FR_FLOW 0x05u   /* body: varint, the total reliable bytes the sender may have sent */
 #define WEIR_FR_MSG 0x10u /* 0x10..0x17: low bits below */
 #define WEIR_FR_MSG_MASK 0xF8u
 #define WEIR_FR_MSG_RELIABLE 0x01u
@@ -140,7 +141,8 @@ static inline void weir_st64(uint8_t *p, uint64_t v)
 #define WEIR_TOK_SEALED 109
 /* Cookie: client_id, c2s, s2c, user data, addr_len, addr, issued_us, token_mac, token_expire_s */
 #define WEIR_COOKIE_PLAIN (8 + 32 + 32 + WEIR_USER_DATA + 1 + WEIR_ADDR_MAX + 8 + 8 + 8)
-#define WEIR_ACCEPT_BODY (1 + 4 + 1 + WEIR_CID_MAX + 2 + WEIR_TOKEN_SIZE)
+#define WEIR_ACCEPT_BODY (1 + 4 + 1 + WEIR_CID_MAX + 2 + WEIR_TOKEN_SIZE + 4) /* ... and the server's credit */
+#define WEIR_RESPONSE_BODY 4 /* the client's credit */
 #define WEIR_COOKIE_SIZE (8 + WEIR_COOKIE_PLAIN + 16)
 
 void weir_hs_nonce(uint8_t *nonce, uint32_t kind, uint64_t seq);
@@ -153,5 +155,8 @@ int weir_token_open(const uint8_t *core, const uint8_t *server_key, uint8_t *pla
 void weir_conn_set_remote_cid(weir_conn *c, const uint8_t *cid, uint8_t len);
 bool weir_conn_closed(const weir_conn *c);
 void weir_conn_note_rebind(weir_conn *c);
+/* Byte credit learned in the handshake: what the peer buffers, and what we advertise first. */
+void weir_conn_set_peer_credit(weir_conn *c, uint32_t bytes);
+uint32_t weir_conn_own_credit(const weir_conn *c);
 
 #endif
