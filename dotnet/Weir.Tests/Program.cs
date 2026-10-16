@@ -101,6 +101,8 @@ Check(resolved == Unreliable, $"resolved {resolved} of {Unreliable} unreliable t
 var stats = a.Stats;
 Check(stats.PacketsLost > 0, "losses were detected");
 Check(stats.PacketsAcked > 0, "acks processed");
+Check(stats.PacketsRefused == 0 && b.Stats.PacketsRefused == 0, "no datagram refused for lack of space");
+Check(a.Stats.PacketsDropped == 0 && b.Stats.PacketsDropped == 0, "no datagram dropped");
 Check(a.Send(DeliveryMode.Unreliable, new byte[Mtu], 0) == Result.TooBig, "oversized unreliable rejected");
 Console.WriteLine($"dotnet loopback: ordered={nextExpected}/{Ordered} unreliable={resolved}/{Unreliable} " +
                   $"sent={stats.PacketsSent} acked={stats.PacketsAcked} lost={stats.PacketsLost} " +

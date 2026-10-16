@@ -7,6 +7,7 @@ namespace Weir;
 /// One Weir connection. The native state lives in memory this object owns; nothing is
 /// allocated after construction. Events are polled into a native array and exposed as a
 /// span, so a frame costs a handful of native calls regardless of message count.
+/// Not thread-safe: drive each connection from one thread at a time.
 /// </summary>
 public sealed unsafe class Connection : IDisposable
 {
@@ -48,7 +49,7 @@ public sealed unsafe class Connection : IDisposable
             NativeMemory.AlignedFree(_mem);
             throw new ArgumentException("weir_conn_init failed", nameof(config));
         }
-        _eventCapacity = checked((int)(cfg.MaxMessages + cfg.MaxRecvMessages));
+        _eventCapacity = checked((int)Native.weir_event_capacity(_conn));
         _events = (WeirEvent*)NativeMemory.Alloc((nuint)_eventCapacity * (nuint)sizeof(WeirEvent));
         _recvBase = Native.weir_recv_base(_conn);
     }
@@ -134,5 +135,8 @@ public sealed unsafe class Connection : IDisposable
         _events = null;
         _mem = null;
         _conn = null;
+        GC.SuppressFinalize(this);
     }
+
+    ~Connection() => Dispose();
 }

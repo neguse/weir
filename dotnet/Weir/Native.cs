@@ -14,6 +14,7 @@ public unsafe struct WeirConfig
     public uint SendBytes;
     public uint RecvBytes;
     public uint MaxMessages;
+    public uint ReliableWindow;
     public uint MaxChunks;
     public uint MaxSentPackets;
     public uint MaxSentRefs;
@@ -24,6 +25,7 @@ public unsafe struct WeirConfig
     public uint PacketThreshold;
     public uint TimeThresholdNum;
     public uint PtoBackoffMax;
+    public uint PeerTimeoutUs;
 
     /// <summary>Connection id expected on datagrams we receive (0 to 8 bytes).</summary>
     public void SetLocalCid(ReadOnlySpan<byte> cid)
@@ -60,8 +62,10 @@ public struct WeirStats
     public ulong PacketsSent;
     public ulong PacketsAcked;
     public ulong PacketsLost;
+    public ulong PacketsLostSpurious;
     public ulong PacketsReceived;
     public ulong PacketsDropped;
+    public ulong PacketsRefused;
     public ulong BytesSent;
     public ulong PayloadBytesSent;
     public ulong BytesReceived;
@@ -88,6 +92,7 @@ public enum EventType : uint
     Message = 1,
     Acked = 2,
     Lost = 3,
+    Timeout = 4,
 }
 
 public enum Result
@@ -97,6 +102,7 @@ public enum Result
     TooBig = -2,
     NoSpace = -3,
     Dropped = -4,
+    Closed = -5,
 }
 
 internal static unsafe partial class Native
@@ -126,6 +132,9 @@ internal static unsafe partial class Native
 
     [LibraryImport(Lib)]
     public static partial nuint weir_poll(void* c, WeirEvent* output, nuint cap);
+
+    [LibraryImport(Lib)]
+    public static partial nuint weir_event_capacity(void* c);
 
     [LibraryImport(Lib)]
     public static partial byte* weir_recv_base(void* c);

@@ -31,11 +31,12 @@ static void test_pn(void)
     } cases[] = {
         {0, false, 0},        {0, false, 1},        {0, false, 300},      {5, true, 6},       {5, true, 200},
         {5, true, 1000},      {100000, true, 100001}, {100000, true, 170000}, {1u << 20, true, (1u << 20) + 5000000},
+        {0, true, (uint64_t)1 << 30}, /* four-byte packet number */
     };
     size_t i;
     for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         uint8_t buf[4];
-        unsigned len = weir_pn_len(cases[i].pn, cases[i].has_acked, cases[i].largest_acked);
+        uint32_t len = weir_pn_len(cases[i].pn, cases[i].has_acked, cases[i].largest_acked);
         uint64_t largest_recv, lo, hi;
         CHECK(len >= 1 && len <= 4);
         weir_pn_write(buf, cases[i].pn, len);

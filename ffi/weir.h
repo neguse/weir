@@ -36,14 +36,19 @@ enum weir_result {
     WEIR_OK = 0,
     WEIR_E_INVALID = -1, /* bad argument */
     WEIR_E_TOOBIG = -2,  /* message exceeds the limit for its mode */
-    WEIR_E_NOSPACE = -3, /* buffers full: retry after acks arrive or events are polled */
-    WEIR_E_DROPPED = -4  /* datagram not accepted: malformed, duplicate, or not ours */
+    WEIR_E_NOSPACE = -3, /* send: buffers or the reliable window are full, retry after acks or polls;
+                            recv: no room for the datagram, it is not acknowledged and the peer resends */
+    WEIR_E_DROPPED = -4, /* datagram not accepted: malformed, duplicate, or not ours */
+    WEIR_E_CLOSED = -5   /* the connection reported WEIR_EV_TIMEOUT and no longer sends */
 };
 
 enum weir_event_type {
     WEIR_EV_MESSAGE = 1, /* payload at weir_recv_base() + offset, valid until the next weir_poll */
     WEIR_EV_ACKED = 2,   /* the message carrying tag reached the peer */
-    WEIR_EV_LOST = 3     /* an unreliable message carrying tag was declared lost; nothing is resent */
+    WEIR_EV_LOST = 3,    /* an unreliable message carrying tag was declared lost; nothing is resent.
+                            A late ack can still prove it arrived (weir_stats.packets_lost_spurious) */
+    WEIR_EV_TIMEOUT = 4  /* nothing from the peer for peer_timeout_us while data was outstanding;
+                            reported once, after which weir_emit sends nothing */
 };
 
 /* All structs are blittable: fixed-width fields, no pointers. */
@@ -63,7 +68,9 @@ typedef struct weir_config {
     uint16_t mtu;               /* max datagram size we emit */
     uint32_t send_bytes;        /* outgoing message buffer */
     uint32_t recv_bytes;        /* incoming message buffer */
-    uint32_t max_messages;      /* outgoing messages alive at once; also the receive window per reliable mode */
+    uint32_t max_messages;      /* outgoing messages alive at once, all modes */
+    uint32_t reliable_window;   /* per reliable mode: sequence span allowed in flight on send and buffered
+                                   on receive. Peers must use the same value. */
     uint32_t max_chunks;        /* outgoing fragments alive at once */
     uint32_t max_sent_packets;  /* unacknowledged packets tracked for loss detection */
     uint32_t max_sent_refs;     /* fragment references held by tracked packets */
@@ -74,14 +81,18 @@ typedef struct weir_config {
     uint32_t packet_threshold;   /* packets reordered before a loss is declared */
     uint32_t time_threshold_num; /* time threshold = max(srtt, latest_rtt) * num / 8 */
     uint32_t pto_backoff_max;    /* probe timeout doubles per expiry up to 2^this */
+    uint32_t peer_timeout_us;    /* WEIR_EV_TIMEOUT after this long without any datagram from the peer
+                                    while data is outstanding; 0 disables */
 } weir_config;
 
 typedef struct weir_stats {
     uint64_t packets_sent;
     uint64_t packets_acked;
     uint64_t packets_lost;
+    uint64_t packets_lost_spurious; /* declared lost, then acknowledged after all */
     uint64_t packets_received;
-    uint64_t packets_dropped;
+    uint64_t packets_dropped; /* malformed, duplicate or not ours */
+    uint64_t packets_refused; /* WEIR_E_NOSPACE on receive */
     uint64_t bytes_sent;         /* datagram bytes, headers and acks included */
     uint64_t payload_bytes_sent; /* message bytes only, retransmissions included */
     uint64_t bytes_received;
@@ -109,7 +120,9 @@ WEIR_API weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config 
 /* Queue a message. tag is handed back in WEIR_EV_ACKED / WEIR_EV_LOST. */
 WEIR_API int weir_send(weir_conn *c, uint32_t mode, const void *data, size_t len, uint64_t tag);
 
-/* Feed one received datagram. */
+/* Feed one received datagram. WEIR_OK, WEIR_E_DROPPED, or WEIR_E_NOSPACE when the receive
+ * buffer is full: the datagram is then not acknowledged and its reliable contents come
+ * again once events have been polled. */
 WEIR_API int weir_recv(weir_conn *c, const void *datagram, size_t len, uint64_t now_us);
 
 /* Run timers and build the next datagram to send. Returns its length, 0 if there is
@@ -123,6 +136,9 @@ WEIR_API uint64_t weir_next_timeout(const weir_conn *c);
 /* Drain pending events into out. Message payloads handed out by the previous call
  * are released by this call. Returns the number of events written. */
 WEIR_API size_t weir_poll(weir_conn *c, weir_event *out, size_t cap);
+
+/* Most events that can be pending at once; a weir_poll with this cap drains everything. */
+WEIR_API size_t weir_event_capacity(const weir_conn *c);
 
 WEIR_API const uint8_t *weir_recv_base(const weir_conn *c);
 

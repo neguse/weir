@@ -43,10 +43,10 @@ size_t weir_varint_size(uint64_t v);
 size_t weir_varint_write(uint8_t *out, size_t cap, uint64_t v);
 size_t weir_varint_read(const uint8_t *in, size_t len, uint64_t *v);
 
-unsigned weir_pn_len(uint64_t pn, bool has_acked, uint64_t largest_acked);
-void weir_pn_write(uint8_t *out, uint64_t pn, unsigned len);
-uint64_t weir_pn_read(const uint8_t *in, unsigned len);
-uint64_t weir_pn_decode(bool has_received, uint64_t largest_received, uint64_t truncated, unsigned len);
+uint32_t weir_pn_len(uint64_t pn, bool has_acked, uint64_t largest_acked);
+void weir_pn_write(uint8_t *out, uint64_t pn, uint32_t len);
+uint64_t weir_pn_read(const uint8_t *in, uint32_t len);
+uint64_t weir_pn_decode(bool has_received, uint64_t largest_received, uint64_t truncated, uint32_t len);
 
 /* Writes a whole ACK frame from descending ranges, as many as fit. 0 if none fit. */
 size_t weir_ack_write(uint8_t *out, size_t cap, const weir_range *r, uint32_t n, uint64_t ack_delay_us);

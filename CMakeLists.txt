@@ -12,7 +12,11 @@ option(WEIR_SANITIZE "Build everything with AddressSanitizer and UndefinedBehavi
 option(WEIR_FUZZ "Build the libFuzzer harness (clang only)" OFF)
 option(WEIR_DOTNET "Run the C# loopback test against the shared library (needs dotnet)" OFF)
 
-set(WEIR_WARNINGS -Wall -Wextra -Wconversion -Wsign-conversion -Wvla -Wshadow -Wstrict-prototypes -pedantic -Werror)
+if(MSVC)
+  set(WEIR_WARNINGS /W4 /WX)
+else()
+  set(WEIR_WARNINGS -Wall -Wextra -Wconversion -Wsign-conversion -Wvla -Wshadow -Wstrict-prototypes -pedantic -Werror)
+endif()
 set(WEIR_PROTO_SOURCES proto/wire.c proto/conn.c)
 
 if(WEIR_SANITIZE)
@@ -22,7 +26,10 @@ endif()
 
 # proto/ compiled once; the static and shared libraries share the objects.
 add_library(weir_proto OBJECT ${WEIR_PROTO_SOURCES})
-target_compile_options(weir_proto PRIVATE ${WEIR_WARNINGS} -fvisibility=hidden)
+target_compile_options(weir_proto PRIVATE ${WEIR_WARNINGS})
+if(NOT MSVC)
+  target_compile_options(weir_proto PRIVATE -fvisibility=hidden)
+endif()
 target_compile_definitions(weir_proto PRIVATE WEIR_SHARED WEIR_BUILD)
 set_target_properties(weir_proto PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(weir_proto PUBLIC ffi)
@@ -33,10 +40,6 @@ target_include_directories(weir_static PUBLIC ffi)
 
 add_library(weir SHARED $<TARGET_OBJECTS:weir_proto>)
 target_include_directories(weir PUBLIC ffi)
-
-# Same sources with freestanding flags, only to prove they need nothing from libc.
-add_library(weir_freestanding OBJECT EXCLUDE_FROM_ALL ${WEIR_PROTO_SOURCES})
-target_compile_options(weir_freestanding PRIVATE ${WEIR_WARNINGS} -ffreestanding -fno-stack-protector -fno-sanitize=all)
 
 add_library(weir_sim STATIC sim/sim.c)
 target_compile_options(weir_sim PRIVATE ${WEIR_WARNINGS})
@@ -51,8 +54,12 @@ foreach(t test_wire test_conn test_loss)
 endforeach()
 
 if(NOT WIN32)
+  # Same sources with freestanding flags, only to prove they need nothing from libc.
+  add_library(weir_freestanding OBJECT EXCLUDE_FROM_ALL ${WEIR_PROTO_SOURCES})
+  target_compile_options(weir_freestanding PRIVATE ${WEIR_WARNINGS} -ffreestanding -fno-stack-protector -fno-sanitize=all)
   add_test(NAME freestanding
-           COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_freestanding.sh $<TARGET_OBJECTS:weir_freestanding>)
+           COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_freestanding.sh $<TARGET_OBJECTS:weir_freestanding>
+           COMMAND_EXPAND_LISTS)
   set_tests_properties(freestanding PROPERTIES FIXTURES_REQUIRED freestanding_objects)
   add_test(NAME build_freestanding
            COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target weir_freestanding)

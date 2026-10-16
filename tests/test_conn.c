@@ -158,7 +158,13 @@ static void test_limits(void)
     cfg_for(&bad, 1);
     bad.local_cid_len = 9;
     CHECK_EQ(weir_conn_size(&bad), 0);
-    CHECK(weir_conn_init((uint8_t *)p.a + 1, 1u << 20, &p.cfg, 0) == NULL); /* misaligned */
+    {
+        void *raw;
+        size_t size = weir_conn_size(&p.cfg);
+        uint8_t *mem = (uint8_t *)alloc16(size + 16, &raw);
+        CHECK(weir_conn_init(mem + 1, size, &p.cfg, 0) == NULL); /* misaligned */
+        free(raw);
+    }
     pair_close(&p);
 }
 
@@ -342,7 +348,6 @@ static void test_backpressure(void)
     cfg_for(&cb, 0xB1);
     ca.send_bytes = 4096;
     ca.max_messages = 4;
-    cb.max_messages = 4; /* receive window follows max_messages */
     pair_open_cfg(&p, &ca, &cb);
     memset(data, 7, sizeof data);
     while (weir_send(p.a, WEIR_RELIABLE_ORDERED, data, sizeof data, (uint64_t)sent) == WEIR_OK) sent++;
@@ -374,6 +379,263 @@ static void test_fragmentation(void)
     pair_close(&p);
 }
 
+/* Polls until empty, counting events of one type. */
+static int drain(weir_conn *c, uint32_t type)
+{
+    weir_event ev[64];
+    size_t n, i;
+    int count = 0;
+    while ((n = weir_poll(c, ev, 64)) > 0)
+        for (i = 0; i < n; i++) count += ev[i].type == type;
+    return count;
+}
+
+static void test_spurious_loss(void)
+{
+    pair p;
+    uint8_t pk[4][MTU], buf[MTU];
+    size_t n[4], m, i;
+    weir_event ev[8];
+    weir_stats st;
+    pair_open(&p);
+    for (i = 0; i < 4; i++) {
+        CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "r", 1, i), WEIR_OK);
+        n[i] = emit_one(p.a, pk[i], p.now);
+    }
+    /* packet 0 is delayed; the three behind it arrive and trip the packet threshold */
+    for (i = 1; i < 4; i++) CHECK_EQ(weir_recv(p.b, pk[i], n[i], p.now), WEIR_OK);
+    p.now += p.cfg.max_ack_delay_us;
+    m = emit_one(p.b, buf, p.now);
+    CHECK_EQ(weir_recv(p.a, buf, m, p.now), WEIR_OK);
+    weir_stats_get(p.a, &st);
+    CHECK_EQ(st.packets_lost, 1);
+    CHECK_EQ(st.packets_acked, 3);
+    CHECK_EQ(weir_next_timeout(p.a), 0); /* its chunk is queued for resend */
+    /* then packet 0 arrives after all: the resend is withdrawn and the loss counted as spurious */
+    CHECK_EQ(weir_recv(p.b, pk[0], n[0], p.now), WEIR_OK);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 4);
+    m = emit_one(p.b, buf, p.now);
+    CHECK_EQ(weir_recv(p.a, buf, m, p.now), WEIR_OK);
+    weir_stats_get(p.a, &st);
+    CHECK_EQ(st.packets_lost_spurious, 1);
+    CHECK_EQ(weir_emit(p.a, buf, MTU, p.now), 0);
+    CHECK_EQ(weir_poll(p.a, ev, 8), 4);
+    for (i = 0; i < 4; i++) CHECK_EQ(ev[i].type, WEIR_EV_ACKED);
+    CHECK_EQ(ev[0].tag, 1);
+    CHECK_EQ(ev[2].tag, 3);
+    CHECK_EQ(ev[3].tag, 0);
+    /* the same reordering again is now within the adapted thresholds */
+    for (i = 0; i < 4; i++) {
+        CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "r", 1, 10 + i), WEIR_OK);
+        n[i] = emit_one(p.a, pk[i], p.now);
+    }
+    for (i = 1; i < 4; i++) CHECK_EQ(weir_recv(p.b, pk[i], n[i], p.now), WEIR_OK);
+    p.now += p.cfg.max_ack_delay_us;
+    m = emit_one(p.b, buf, p.now);
+    CHECK_EQ(weir_recv(p.a, buf, m, p.now), WEIR_OK);
+    weir_stats_get(p.a, &st);
+    CHECK_EQ(st.packets_lost, 1);
+    CHECK_EQ(weir_recv(p.b, pk[0], n[0], p.now), WEIR_OK);
+    run(&p, p.cfg.max_ack_delay_us + 2000);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 4);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 4);
+    weir_stats_get(p.a, &st);
+    CHECK_EQ(st.packets_lost, 1);
+    CHECK_EQ(st.packets_lost_spurious, 1);
+    pair_close(&p);
+}
+
+static void test_tracking_limits(void)
+{
+    pair p;
+    weir_config ca, cb;
+    uint8_t pk[4][MTU], buf[MTU];
+    size_t n[4], m, i;
+    weir_stats st;
+
+    /* every tracked packet in flight: sending stops until a probe evicts the oldest */
+    cfg_for(&ca, 0xC0);
+    cfg_for(&cb, 0xC1);
+    ca.max_sent_packets = 4;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 4; i++) {
+        CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "r", 1, i), WEIR_OK);
+        n[i] = emit_one(p.a, pk[i], p.now);
+    }
+    CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "r", 1, 4), WEIR_OK);
+    CHECK_EQ(weir_emit(p.a, buf, MTU, p.now), 0);
+    CHECK(weir_next_timeout(p.a) > p.now && weir_next_timeout(p.a) != UINT64_MAX);
+    while (weir_next_timeout(p.a) > p.now) p.now += 1000;
+    m = emit_one(p.a, buf, p.now); /* the probe carries the evicted packet's data and the new message */
+    CHECK_EQ(weir_recv(p.b, buf, m, p.now), WEIR_OK);
+    for (i = 1; i < 4; i++) CHECK_EQ(weir_recv(p.b, pk[i], n[i], p.now), WEIR_OK);
+    run(&p, p.cfg.max_ack_delay_us + 2000);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 5);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 5);
+    weir_stats_get(p.a, &st);
+    CHECK(st.packets_lost >= 1);
+    CHECK(st.pto_count >= 1);
+    pair_close(&p);
+
+    /* every chunk reference in use: the fifth message waits for an ack */
+    cfg_for(&ca, 0xC2);
+    cfg_for(&cb, 0xC3);
+    ca.max_sent_refs = 4;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 5; i++) CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "r", 1, i), WEIR_OK);
+    m = emit_one(p.a, buf, p.now);
+    CHECK_EQ(weir_recv(p.b, buf, m, p.now), WEIR_OK);
+    CHECK_EQ(weir_emit(p.a, buf, MTU, p.now), 0);
+    CHECK(weir_next_timeout(p.a) > p.now);
+    run(&p, 2 * p.cfg.max_ack_delay_us + 4000); /* two ack round trips */
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 5);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 5);
+    pair_close(&p);
+}
+
+static void test_reliable_window(void)
+{
+    pair p;
+    weir_config ca, cb;
+    uint8_t pk[4][MTU], buf[MTU];
+    size_t n[4], m, i;
+    weir_stats st;
+
+    /* the window is measured from the oldest unacknowledged message, not the live count */
+    cfg_for(&ca, 0xD0);
+    cfg_for(&cb, 0xD1);
+    ca.reliable_window = cb.reliable_window = 4;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 4; i++) {
+        CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "r", 1, i), WEIR_OK);
+        n[i] = emit_one(p.a, pk[i], p.now);
+    }
+    for (i = 1; i < 4; i++) CHECK_EQ(weir_recv(p.b, pk[i], n[i], p.now), WEIR_OK);
+    p.now += p.cfg.max_ack_delay_us;
+    m = emit_one(p.b, buf, p.now);
+    CHECK_EQ(weir_recv(p.a, buf, m, p.now), WEIR_OK);
+    CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "r", 1, 4), WEIR_E_NOSPACE);
+    CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_UNORDERED, "u", 1, 9), WEIR_OK); /* other modes are unaffected */
+    run(&p, 50000);
+    CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "r", 1, 4), WEIR_OK);
+    run(&p, p.cfg.max_ack_delay_us + 2000);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 6);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 6);
+    weir_stats_get(p.b, &st);
+    CHECK_EQ(st.packets_refused, 0);
+    pair_close(&p);
+
+    /* a peer with a smaller window refuses what does not fit, drops the duplicate, and
+     * still receives everything once the head arrives */
+    cfg_for(&ca, 0xD2);
+    cfg_for(&cb, 0xD3);
+    ca.reliable_window = 8;
+    cb.reliable_window = 2;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 3; i++) {
+        CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "r", 1, i), WEIR_OK);
+        n[i] = emit_one(p.a, pk[i], p.now);
+    }
+    CHECK_EQ(weir_recv(p.b, pk[1], n[1], p.now), WEIR_OK);
+    CHECK_EQ(weir_recv(p.b, pk[2], n[2], p.now), WEIR_E_NOSPACE);
+    CHECK_EQ(weir_recv(p.b, pk[2], n[2], p.now), WEIR_E_DROPPED);
+    CHECK_EQ(weir_recv(p.b, pk[0], n[0], p.now), WEIR_OK);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 2);
+    run(&p, 2000000);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 1);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 3);
+    weir_stats_get(p.b, &st);
+    CHECK_EQ(st.packets_refused, 1);
+    CHECK_EQ(st.packets_dropped, 1);
+    pair_close(&p);
+}
+
+static void test_poll_small_cap(void)
+{
+    pair p;
+    weir_event ev[2];
+    size_t i;
+    pair_open(&p);
+    CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "a", 1, 0), WEIR_OK);
+    CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "b", 1, 0), WEIR_OK);
+    CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "c", 1, 0), WEIR_OK);
+    pump(&p);
+    for (i = 0; i < 3; i++) {
+        CHECK_EQ(weir_poll(p.b, ev, 1), 1);
+        CHECK_EQ(ev[0].length, 1);
+        CHECK_EQ(weir_recv_base(p.b)[ev[0].offset], 'a' + i);
+    }
+    CHECK_EQ(weir_poll(p.b, ev, 1), 0);
+    CHECK_EQ(weir_event_capacity(p.b), p.cfg.max_messages + p.cfg.max_recv_messages + 1);
+    pair_close(&p);
+}
+
+/* Every other packet of 2000 goes missing: far more gaps than an ACK frame tracks, so
+ * the receiver forgets the oldest. A packet from the forgotten region must be dropped
+ * rather than acknowledged blindly. With 1000 packets unacknowledged the sender uses
+ * two-byte packet numbers, so the late packet still decodes to its true number. */
+static void test_ack_range_overflow(void)
+{
+    pair p;
+    weir_config ca, cb;
+    static uint8_t held[1000][64];
+    static size_t held_n[1000];
+    uint8_t buf[MTU];
+    size_t n, i;
+    weir_stats st;
+    cfg_for(&ca, 0xF0);
+    cfg_for(&cb, 0xF1);
+    ca.max_messages = ca.max_chunks = ca.max_sent_packets = ca.reliable_window = 4096;
+    cb.reliable_window = cb.max_recv_messages = 4096;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 2000; i++) {
+        CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "x", 1, i), WEIR_OK);
+        n = emit_one(p.a, buf, p.now);
+        CHECK(n <= sizeof held[0]);
+        if (i % 2 == 0) {
+            CHECK_EQ(weir_recv(p.b, buf, n, p.now), WEIR_OK);
+        } else {
+            memcpy(held[i / 2], buf, n);
+            held_n[i / 2] = n;
+        }
+    }
+    run(&p, 2000000);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 2000);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 2000);
+    CHECK_EQ(weir_recv(p.b, held[500], held_n[500], p.now), WEIR_E_DROPPED); /* packet 1001 */
+    weir_stats_get(p.b, &st);
+    CHECK_EQ(st.packets_dropped, 1);
+    CHECK_EQ(st.packets_refused, 0);
+    pair_close(&p);
+}
+
+static void test_peer_timeout(void)
+{
+    pair p;
+    weir_config ca, cb;
+    uint8_t buf[MTU];
+    weir_event ev[8];
+    cfg_for(&ca, 0xE0);
+    cfg_for(&cb, 0xE1);
+    ca.peer_timeout_us = 2000000;
+    pair_open_cfg(&p, &ca, &cb);
+    CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "r", 1, 1), WEIR_OK);
+    CHECK(emit_one(p.a, buf, p.now) > 0);
+    CHECK(weir_next_timeout(p.a) <= p.now + 2000000);
+    /* the peer never answers: probes stop and the timeout is reported once */
+    while (p.now < 1000000 + 3000000) {
+        p.now += 10000;
+        weir_emit(p.a, buf, MTU, p.now);
+    }
+    CHECK_EQ(weir_poll(p.a, ev, 8), 1);
+    CHECK_EQ(ev[0].type, WEIR_EV_TIMEOUT);
+    CHECK_EQ(weir_send(p.a, WEIR_RELIABLE_ORDERED, "r", 1, 2), WEIR_E_CLOSED);
+    CHECK_EQ(weir_emit(p.a, buf, MTU, p.now), 0);
+    CHECK_EQ(weir_next_timeout(p.a), UINT64_MAX);
+    CHECK_EQ(weir_next_timeout(p.b), UINT64_MAX); /* nothing outstanding: no timeout without data */
+    pair_close(&p);
+}
+
 int main(void)
 {
     test_reliable_roundtrip();
@@ -384,5 +646,11 @@ int main(void)
     test_loss_notify_and_pto();
     test_backpressure();
     test_fragmentation();
+    test_spurious_loss();
+    test_tracking_limits();
+    test_reliable_window();
+    test_poll_small_cap();
+    test_ack_range_overflow();
+    test_peer_timeout();
     return check_done("test_conn");
 }

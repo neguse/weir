@@ -88,6 +88,8 @@ static void side_open(side *s, uint8_t who)
      * direction uses a zero-length id. */
     cfg.local_cid_len = who == 0 ? 8 : 0;
     cfg.remote_cid_len = who == 0 ? 0 : 8;
+    /* A window of reliable messages can wait for one lost head; the receive buffer holds it. */
+    cfg.recv_bytes = 4u * 1024u * 1024u;
     memset(cfg.local_cid, who, 8);
     memset(cfg.remote_cid, who ^ 1u, 8);
     size = weir_conn_size(&cfg);
@@ -180,7 +182,6 @@ static int run_scenario(const scenario *sc)
     uint32_t i, done = 0;
     weir_stats sa, sb;
     int before = check_failures;
-    int progress = getenv("WEIR_TEST_PROGRESS") != NULL;
     side_open(&a, 0);
     side_open(&b, 1);
     sim_link_init(&link_ab, &sc->link, sc->seed);
@@ -205,23 +206,17 @@ static int run_scenario(const scenario *sc)
             for (i = 0; i < N_USEQ; i++) resolved += a.useq_resolved[i];
             if (resolved == N_UNREL + N_USEQ) break;
         }
-        if (progress && now % 10000000 == 0) {
-            weir_stats_get(a.c, &sa);
-            printf("  %s t=%3llus ordered=%u unordered=%u sent=%llu acked=%llu lost=%llu queued=%u\n", sc->name,
-                   (unsigned long long)(now / 1000000), b.delivered[WEIR_RELIABLE_ORDERED],
-                   a.delivered[WEIR_RELIABLE_UNORDERED], (unsigned long long)sa.packets_sent,
-                   (unsigned long long)sa.packets_acked, (unsigned long long)sa.packets_lost, sa.queued_bytes);
-        }
     }
     weir_stats_get(a.c, &sa);
     weir_stats_get(b.c, &sb);
-    printf("%-16s t=%6.1fs  A: sent=%llu acked=%llu lost=%llu payload=%llu srtt=%llums  B: ordered=%u/%u "
-           "nospace=%u  A: unordered=%u/%u  link loss=%llu/%llu qdrop=%llu\n",
+    printf("%-16s t=%6.1fs  A: sent=%llu acked=%llu lost=%llu spurious=%llu payload=%llu srtt=%llums  "
+           "B: ordered=%u/%u refused=%u  A: unordered=%u/%u  link loss=%llu/%llu qdrop=%llu\n",
            sc->name, (double)now / 1e6, (unsigned long long)sa.packets_sent, (unsigned long long)sa.packets_acked,
-           (unsigned long long)sa.packets_lost, (unsigned long long)sa.payload_bytes_sent,
-           (unsigned long long)sa.smoothed_rtt_us / 1000, b.delivered[WEIR_RELIABLE_ORDERED], N_ORDERED, b.nospace,
-           a.delivered[WEIR_RELIABLE_UNORDERED], N_UNORDERED, (unsigned long long)link_ab.lost,
-           (unsigned long long)link_ab.pushed, (unsigned long long)link_ab.queue_dropped);
+           (unsigned long long)sa.packets_lost, (unsigned long long)sa.packets_lost_spurious,
+           (unsigned long long)sa.payload_bytes_sent, (unsigned long long)sa.smoothed_rtt_us / 1000,
+           b.delivered[WEIR_RELIABLE_ORDERED], N_ORDERED, b.nospace, a.delivered[WEIR_RELIABLE_UNORDERED],
+           N_UNORDERED, (unsigned long long)link_ab.lost, (unsigned long long)link_ab.pushed,
+           (unsigned long long)link_ab.queue_dropped);
     CHECK(done);
     CHECK_EQ(a.errors, 0);
     CHECK_EQ(b.errors, 0);
@@ -230,6 +225,12 @@ static int run_scenario(const scenario *sc)
     CHECK_EQ(a.delivered[WEIR_RELIABLE_UNORDERED], N_UNORDERED);
     CHECK_EQ(sa.queued_bytes, 0);
     CHECK_EQ(sb.queued_bytes, 0);
+    /* the simulator never duplicates or corrupts: every datagram is accepted */
+    CHECK_EQ(sa.packets_dropped, 0);
+    CHECK_EQ(sb.packets_dropped, 0);
+    CHECK_EQ(sa.packets_refused, 0);
+    CHECK_EQ(sb.packets_refused, 0);
+    CHECK_EQ(b.nospace, 0);
     CHECK(b.delivered[WEIR_UNRELIABLE] <= N_UNREL);
     CHECK(b.delivered[WEIR_UNRELIABLE_SEQUENCED] <= N_USEQ);
     if (sc->link.loss_permille == 0 && sc->link.bandwidth_bps == 0) {
@@ -237,23 +238,34 @@ static int run_scenario(const scenario *sc)
         if (sc->link.jitter_us == 0) { /* reordering drops stale sequenced messages and may look like loss */
             CHECK_EQ(b.delivered[WEIR_UNRELIABLE_SEQUENCED], N_USEQ);
             CHECK_EQ(sa.packets_lost, 0);
+        } else { /* reordering alone: the thresholds adapt and under 1% is declared lost */
+            CHECK(sa.packets_lost * 100 < sa.packets_sent);
+            CHECK(sa.packets_lost_spurious > 0);
         }
     } else {
         CHECK(sa.packets_lost > 0);
     }
-    /* Once the trailing probes for lost acks are done the link goes quiet: no ack
-     * ping-pong, no keepalive traffic. Probe backoff can stretch over several seconds. */
+    /* Once the trailing probes for lost acks are done both sides report nothing pending
+     * and the link goes quiet: no ack ping-pong, no keepalive traffic. */
     {
-        uint64_t end = now + 13000000, quiet_start = now + 10000000;
-        uint64_t sent_a = 0, sent_b = 0;
-        while (now < end) {
+        uint64_t idle_deadline = now + 60000000, end;
+        uint64_t sent_a, sent_b;
+        while (now < idle_deadline &&
+               (weir_next_timeout(a.c) != UINT64_MAX || weir_next_timeout(b.c) != UINT64_MAX || link_ab.count ||
+                link_ba.count)) {
             now += TICK_US;
-            if (now == quiet_start) {
-                weir_stats_get(a.c, &sa);
-                weir_stats_get(b.c, &sb);
-                sent_a = sa.packets_sent;
-                sent_b = sb.packets_sent;
-            }
+            pump(&a, &link_ab, now);
+            pump(&b, &link_ba, now);
+            deliver(&link_ab, &b, now);
+            deliver(&link_ba, &a, now);
+        }
+        CHECK(now < idle_deadline);
+        weir_stats_get(a.c, &sa);
+        weir_stats_get(b.c, &sb);
+        sent_a = sa.packets_sent;
+        sent_b = sb.packets_sent;
+        for (end = now + 3000000; now < end;) {
+            now += TICK_US;
             pump(&a, &link_ab, now);
             pump(&b, &link_ba, now);
             deliver(&link_ab, &b, now);

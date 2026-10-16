@@ -19,8 +19,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     weir_event ev[64];
     if (!mem) {
         weir_config_default(&cfg);
-        cfg.local_cid_len = 0; /* nothing to guess before the packet number */
-        cfg.remote_cid_len = 0;
         cfg.send_bytes = 16384;
         cfg.recv_bytes = 16384;
         cfg.max_messages = 16;
@@ -31,6 +29,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         mem_len = weir_conn_size(&cfg);
         mem = (void *)(((uintptr_t)malloc(mem_len + 16) + 15u) & ~(uintptr_t)15u);
     }
+    if (size < 1) return 0;
+    cfg.local_cid_len = (uint8_t)(data[0] % 9); /* the ids themselves stay zero */
+    cfg.remote_cid_len = (uint8_t)((data[0] >> 4) % 9);
+    pos = 1;
     c = weir_conn_init(mem, mem_len, &cfg, now);
     while (pos + 2 <= size) {
         uint8_t op = data[pos] & 7;

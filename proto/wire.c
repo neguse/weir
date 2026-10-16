@@ -40,11 +40,11 @@ size_t weir_varint_read(const uint8_t *in, size_t len, uint64_t *v)
     return n;
 }
 
-unsigned weir_pn_len(uint64_t pn, bool has_acked, uint64_t largest_acked)
+uint32_t weir_pn_len(uint64_t pn, bool has_acked, uint64_t largest_acked)
 {
     uint64_t num_unacked = has_acked ? pn - largest_acked : pn + 1;
-    unsigned bits = 1; /* one spare bit beyond RFC 9000 A.2 so late reordered packets still decode */
-    unsigned bytes;
+    uint32_t bits = 1; /* one spare bit beyond RFC 9000 A.2 so late reordered packets still decode */
+    uint32_t bytes;
     while (num_unacked) {
         bits++;
         num_unacked >>= 1;
@@ -55,25 +55,25 @@ unsigned weir_pn_len(uint64_t pn, bool has_acked, uint64_t largest_acked)
     return bytes;
 }
 
-void weir_pn_write(uint8_t *out, uint64_t pn, unsigned len)
+void weir_pn_write(uint8_t *out, uint64_t pn, uint32_t len)
 {
     uint8_t tmp[4];
-    unsigned i;
+    uint32_t i;
     for (i = 0; i < len; i++) tmp[i] = (uint8_t)((pn >> (8u * (len - 1 - i))) & 0xffu);
     memcpy(out, tmp, len);
 }
 
-uint64_t weir_pn_read(const uint8_t *in, unsigned len)
+uint64_t weir_pn_read(const uint8_t *in, uint32_t len)
 {
     uint8_t tmp[4];
     uint64_t x = 0;
-    unsigned i;
+    uint32_t i;
     memcpy(tmp, in, len);
     for (i = 0; i < len; i++) x = (x << 8) | tmp[i];
     return x;
 }
 
-uint64_t weir_pn_decode(bool has_received, uint64_t largest_received, uint64_t truncated, unsigned len)
+uint64_t weir_pn_decode(bool has_received, uint64_t largest_received, uint64_t truncated, uint32_t len)
 {
     uint64_t expected = has_received ? largest_received + 1 : 0;
     uint64_t win = (uint64_t)1 << (8u * len);

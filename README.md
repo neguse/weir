@@ -33,11 +33,28 @@ length fixed per direction), truncated packet number, then frames. Each frame is
 type, varint length, body; unknown types are skipped and still acknowledged.
 First bytes 4..7 are reserved for handshake packets carrying a version.
 
-Frames: PADDING 0x00, PING 0x01, ACK 0x02 (QUIC-style ranges and ack delay),
-MSG 0x10..0x17 (bit 0 reliable, bit 1 ordered or sequenced, bit 2 fragmented).
+Frames: PADDING 0x00, PING 0x01, ACK 0x02 (QUIC-style ranges and ack delay; one per
+packet is processed), MSG 0x10..0x17 (bit 0 reliable, bit 1 ordered or sequenced,
+bit 2 fragmented).
+
+## Loss detection
+
+RACK/PTO as in RFC 9002, with the reordering tolerance of RFC 8985: a packet acknowledged
+after it was declared lost counts as a spurious loss (`packets_lost_spurious`), widens the
+time threshold by `min_rtt / 4` per RTT, and the packet threshold follows the largest
+reordering seen. Both relax after 16 loss rounds without new evidence. Probe timeouts
+back off to `2^pto_backoff_max`; after `peer_timeout_us` without any datagram from the
+peer while data is outstanding, `WEIR_EV_TIMEOUT` is reported and the connection stops.
+
+## Configuration
+
+Peers must agree on connection ids, `mtu` and `reliable_window` out of band. The window
+bounds the sequence span in flight per reliable mode; `recv_bytes` should hold a window
+of messages, otherwise datagrams are refused (`packets_refused`) and their contents come
+again later.
 
 ## Not in this milestone
 
 Encryption, lanes, handshake and connection tokens, congestion control and the send
-budget API, keepalive, PMTUD, runtime socket drivers. Peers must agree on the
-connection ids and on `max_messages` (the receive window) out of band for now.
+budget API, byte-level flow control, keepalive, PMTUD, runtime socket drivers, Unity
+`DllImport` bindings. Windows and MSVC builds are untested.
