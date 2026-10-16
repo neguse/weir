@@ -52,6 +52,12 @@ add_library(weir_sync STATIC ${WEIR_SYNC_SOURCES})
 target_compile_options(weir_sync PRIVATE ${WEIR_WARNINGS})
 target_include_directories(weir_sync PUBLIC sync ffi)
 
+# Everything in one static library, for players that link statically (Unity IL2CPP on
+# iOS and consoles: DllImport("__Internal")).
+add_library(weir_full STATIC $<TARGET_OBJECTS:weir_proto> ${WEIR_RT_SOURCES} ${WEIR_SYNC_SOURCES})
+target_compile_options(weir_full PRIVATE ${WEIR_WARNINGS})
+target_include_directories(weir_full PUBLIC ffi rt sync)
+
 add_library(weir SHARED $<TARGET_OBJECTS:weir_proto> ${WEIR_RT_SOURCES} ${WEIR_SYNC_SOURCES})
 target_compile_options(weir PRIVATE ${WEIR_WARNINGS})
 target_compile_definitions(weir PRIVATE WEIR_SHARED WEIR_BUILD)
@@ -103,6 +109,9 @@ if(WEIR_DOTNET)
   add_test(NAME dotnet_loopback
            COMMAND dotnet run --project ${CMAKE_CURRENT_SOURCE_DIR}/dotnet/Weir.Tests/Weir.Tests.csproj)
   set_tests_properties(dotnet_loopback PROPERTIES ENVIRONMENT "WEIR_NATIVE_LIB=$<TARGET_FILE:weir>")
+  # The same sources as a Unity player sees them (netstandard 2.1, C# 9, Unity defines).
+  add_test(NAME dotnet_unity_compile
+           COMMAND dotnet build -nologo -v q ${CMAKE_CURRENT_SOURCE_DIR}/dotnet/Weir.UnityCheck/Weir.UnityCheck.csproj)
 endif()
 
 if(WEIR_FUZZ)

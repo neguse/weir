@@ -20,6 +20,16 @@ dotnet/      C# wrapper (LibraryImport) and its loopback tests
 Design choices with their rationale and what would overturn them are in `docs/stance.md`
 (Japanese); conventions for contributors and coding agents are in `AGENTS.md`.
 
+## Unity
+
+The C# sources in `dotnet/Weir` compile in Unity 2021.2 or later without changes: under
+`UNITY_5_3_OR_NEWER` the imports are `DllImport` (generated into `NativeImports.cs` by
+`dotnet/gen_imports.py`, which also emits the `LibraryImport` form for .NET) and memory
+comes from `Marshal`. Desktop players load the shared library `weir` from `Plugins/`;
+iOS, tvOS, visionOS and WebGL players link `libweir_full.a` statically through
+`__Internal`. Trace hooks must be `[UnmanagedCallersOnly]` static methods, which IL2CPP
+supports as of that version.
+
 ## Build and test
 
 ```
@@ -178,4 +188,4 @@ of band. The window bounds the sequence span in flight per lane and reliable mod
 
 ## Not yet
 
-Unity `DllImport` bindings. Windows and MSVC builds are untested.
+Windows and MSVC builds, and Unity players, are untested here.

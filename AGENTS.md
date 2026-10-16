@@ -6,7 +6,7 @@
 ## ソースオブトゥルース
 
 - 設計の現在地: `docs/stance.md`。選択・根拠・確信度・覆す条件が書いてある。覆す条件に当たる情報を見つけたら、従わずに指摘する
-- API 契約: `ffi/weir.h`。`dotnet/Weir/Native.cs` はその鏡で、ヘッダを変えたら同じコミットで直す
+- API 契約: `ffi/weir.h`。`dotnet/Weir/Native.cs`（構造体と列挙）と `dotnet/gen_imports.py`（関数の表、`NativeImports.cs` を生成する）はその鏡で、ヘッダを変えたら同じコミットで直す。`NativeImports.cs` は手で編集せず生成し直す
 - 利用者向け: `README.md`（英語）
 
 ## レイヤ
@@ -16,7 +16,7 @@
 - `sync/`: 優先度アキュムレータ。`proto/` と同じ規約の freestanding で、`ffi/weir.h` の結果コード以外は何も知らない
 - `sim/`: 決定論ネットシミュレータ。テスト専用
 - `ffi/`: 公開ヘッダ一枚
-- `dotnet/`: C# ラッパーとループバックテスト
+- `dotnet/`: C# ラッパーとループバックテスト。`Weir.UnityCheck` は Unity 相当の条件（netstandard 2.1、C# 9、UNITY 定義）で同じソースをコンパイルするだけの検査
 - `tests/`: 単体・ロス 50% マイルストーン・fuzz・freestanding 検査
 
 依存は下から上へ流れない。`proto/` が `sim/` や `dotnet/` を知ったら設計ミス。
@@ -27,10 +27,12 @@
 cmake -S . -B build -G Ninja -DWEIR_SANITIZE=ON && cmake --build build && ctest --test-dir build --output-on-failure
 cmake -S . -B build-clang -G Ninja -DCMAKE_C_COMPILER=clang -DWEIR_SANITIZE=ON && cmake --build build-clang && ctest --test-dir build-clang
 cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DWEIR_DOTNET=ON && cmake --build build-release && ctest --test-dir build-release
+python3 dotnet/gen_imports.py > dotnet/Weir/NativeImports.cs
 cmake -S . -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DWEIR_FUZZ=ON && cmake --build build-fuzz && ./build-fuzz/fuzz_recv -max_total_time=60 -max_len=4096 && ./build-fuzz/fuzz_server -max_total_time=60 -max_len=4096
 ```
 
-- 完了条件は 3 つのビルドで ctest 全通過。`weir_recv` に届く経路を触ったら `fuzz_recv`、ハンドシェイクを触ったら `fuzz_server` も 60 s 通す
+- 完了条件は 3 つのビルドで ctest 全通過（release は dotnet のループバックと Unity 相当コンパイルを含む）。`weir_recv` に届く経路を触ったら `fuzz_recv`、ハンドシェイクを触ったら `fuzz_server` も 60 s 通す
+- C# は .NET（LibraryImport）と Unity（DllImport、Marshal）の両方でコンパイルできる形を保つ。C# 9 と netstandard 2.1 に収まらない構文（file-scoped namespace、暗黙 using、NativeMemory）は使わない
 - `freestanding` テストの出力に memcpy / memmove / memset / memcmp 以外が出たら失敗
 - 損失検出・タイマー・ウィンドウ・レート制御を触ったら、test_loss の統計（完了時間、spurious、refused、qdrop）を変更前後で比べて報告する
 - 完了報告にはコマンドと結果を書く。未検証のものはそう書く
