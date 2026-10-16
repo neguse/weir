@@ -13,6 +13,9 @@
 #include "weir_rt.h"
 
 #ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602 /* Windows 8: registered I/O */
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 typedef SOCKET weir_sock;

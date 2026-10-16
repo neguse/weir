@@ -79,6 +79,18 @@ WEIR_API size_t weir_rt_uring_recv_batch(weir_rt_uring *u, uint8_t *bufs, size_t
 WEIR_API size_t weir_rt_uring_send_batch(weir_rt_uring *u, const uint8_t *bufs, const size_t *lens,
                                          const uint8_t *addrs, const size_t *addr_lens, size_t count);
 
+/* ---- registered I/O (Windows 8+) ----
+ * The Windows counterpart of the ring above: NULL where the RIO extension is absent
+ * (older Windows, wine, every other platform). Written against the documented API and
+ * built with mingw-w64; it has not run here, so treat it as a shape to validate. */
+typedef struct weir_rt_rio weir_rt_rio;
+WEIR_API weir_rt_rio *weir_rt_rio_open(weir_rt *udp, uint32_t entries);
+WEIR_API void weir_rt_rio_close(weir_rt_rio *r);
+WEIR_API size_t weir_rt_rio_recv_batch(weir_rt_rio *r, uint8_t *bufs, size_t *lens, uint8_t *addrs,
+                                       size_t *addr_lens, uint32_t *ecns, size_t count);
+WEIR_API size_t weir_rt_rio_send_batch(weir_rt_rio *r, const uint8_t *bufs, const size_t *lens,
+                                       const uint8_t *addrs, const size_t *addr_lens, size_t count);
+
 /* ---- TCP ----
  * A fallback where UDP does not pass: each datagram goes as a 2-byte big-endian length and
  * its bytes. One stream is one peer; addresses are the peer's, ECN is ignored. */
@@ -134,6 +146,31 @@ WEIR_API int weir_pcap_reader_keys(const weir_pcap_reader *r, uint8_t *send_key,
 WEIR_API void weir_pcap_close_read(weir_pcap_reader *r);
 WEIR_API size_t weir_pcap_replay(weir_pcap_reader *r, weir_conn *c, const uint8_t *to, size_t to_len,
                                  size_t *accepted);
+
+/* ---- session record and replay ----
+ * weir_rec_open starts a recording; the application then calls the weir_rec_* forms of
+ * the connection's API, which do the call and write it down (time, bytes, results).
+ * weir_replay builds a connection from the recorded configuration in mem (at least
+ * weir_replay_size bytes, 16-byte aligned), runs every call again and compares every
+ * datagram and event that comes out: 0 when identical, 1 at the first divergence (its
+ * record index in at), -1 for a file it cannot read. Keys are in the configuration, so a
+ * recording is as sensitive as the session was. */
+typedef struct weir_rec weir_rec;
+WEIR_API weir_rec *weir_rec_open(const char *path, const weir_config *cfg, uint64_t now_us);
+WEIR_API void weir_rec_close(weir_rec *r);
+WEIR_API int weir_rec_send(weir_rec *r, weir_conn *c, const weir_msg *m, const void *data, size_t len);
+WEIR_API int weir_rec_recv(weir_rec *r, weir_conn *c, const void *datagram, size_t len, uint64_t now_us);
+WEIR_API int weir_rec_recv_ecn(weir_rec *r, weir_conn *c, const void *datagram, size_t len, uint64_t now_us,
+                               uint32_t ecn);
+WEIR_API size_t weir_rec_emit(weir_rec *r, weir_conn *c, void *out, size_t cap, uint64_t now_us);
+WEIR_API size_t weir_rec_poll(weir_rec *r, weir_conn *c, weir_event *out, size_t cap);
+WEIR_API void weir_rec_conn_close(weir_rec *r, weir_conn *c);
+WEIR_API void weir_rec_resume(weir_rec *r, weir_conn *c, uint64_t now_us);
+WEIR_API int weir_rec_rotate_keys(weir_rec *r, weir_conn *c);
+WEIR_API void weir_rec_set_rate_bounds(weir_rec *r, weir_conn *c, uint64_t min_bps, uint64_t max_bps);
+WEIR_API int weir_rec_probe(weir_rec *r, weir_conn *c, uint32_t bytes);
+WEIR_API size_t weir_replay_size(const char *path);
+WEIR_API int weir_replay(const char *path, void *mem, size_t mem_len, uint64_t *at);
 
 #ifdef __cplusplus
 }

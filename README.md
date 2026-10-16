@@ -39,8 +39,8 @@ cmake --build build && ctest --test-dir build --output-on-failure
 ```
 
 Options: `WEIR_SANITIZE` (ASan + UBSan), `WEIR_FUZZ` (clang libFuzzer targets
-`fuzz_recv` and `fuzz_server`), `WEIR_DOTNET` (runs `dotnet/Weir.Tests` against the
-shared library).
+`fuzz_recv`, `fuzz_server`, `fuzz_ws` and `fuzz_pcap`), `WEIR_DOTNET` (runs
+`dotnet/Weir.Tests` against the shared library).
 The `freestanding` test fails if `proto/` needs any symbol beyond memcpy, memmove,
 memset and memcmp.
 
@@ -145,7 +145,11 @@ sends on an io_uring so a batch costs one system call or none. `weir_rt_server_p
 pcap-ng capture (datagrams inside synthetic IP + UDP headers, keys in a local block);
 `weir_pcap_open_read` reads one back and `weir_pcap_replay` feeds one endpoint's incoming
 datagrams into a fresh connection at their recorded times, so the receive side of a
-session, decryption included, runs again.
+session, decryption included, runs again. `weir_rec_open` records a whole session at the
+API instead, sends included, and `weir_replay` runs it again on a fresh connection and
+compares every datagram and event that comes out, byte for byte. `weir_rt_rio_open` is
+the Windows registered I/O counterpart of the ring; it is built with mingw-w64 but has
+not run here (wine has no RIO).
 Linux is tested; the Windows and BSD paths compile against the same sources but are not.
 
 ## Path MTU
@@ -206,9 +210,7 @@ flight, so an input lane can detect a dead peer faster than the connection's
 
 ## Not here
 
-Decided against or left out, with the reasons in `docs/stance.md`: a WebTransport
-transport (it needs TLS and QUIC, which the core never carries), Windows RIO (no machine
-to run it on here) and replay of a session's sends (only its receives replay; the
-simulator reproduces the rest). Windows and MSVC builds, BSD sockets and
+Decided against, with the reason in `docs/stance.md`: a WebTransport transport (it
+needs TLS and QUIC, which the core never carries). Windows and MSVC builds, BSD sockets and
 Unity players compile from the same sources but have not been run here; every constant
 is a placeholder until measured on WiFi and cellular links.

@@ -29,9 +29,12 @@ cmake -S . -B build-clang -G Ninja -DCMAKE_C_COMPILER=clang -DWEIR_SANITIZE=ON &
 cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DWEIR_DOTNET=ON && cmake --build build-release && ctest --test-dir build-release
 python3 dotnet/gen_imports.py > dotnet/Weir/NativeImports.cs
 cmake -S . -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DWEIR_FUZZ=ON && cmake --build build-fuzz && ./build-fuzz/fuzz_recv -max_total_time=60 -max_len=4096 && ./build-fuzz/fuzz_server -max_total_time=60 -max_len=4096
+./build-fuzz/fuzz_ws -max_total_time=60 -max_len=4096 && ./build-fuzz/fuzz_pcap -max_total_time=60 -max_len=8192
+cmake -S . -B build-mingw -G Ninja -DCMAKE_TOOLCHAIN_FILE=<mingw toolchain> -DCMAKE_BUILD_TYPE=Release && cmake --build build-mingw && (cd build-mingw && for t in test_wire test_crypto test_sync test_conn test_handshake test_rt; do wine ./$t.exe; done)
 ```
 
-- 完了条件は 3 つのビルドで ctest 全通過（release は dotnet のループバックと Unity 相当コンパイルを含む）。`weir_recv` に届く経路を触ったら `fuzz_recv`、ハンドシェイクを触ったら `fuzz_server` も 60 s 通す
+- 完了条件は 3 つのビルドで ctest 全通過（release は dotnet のループバックと Unity 相当コンパイルを含む）。`weir_recv` に届く経路を触ったら `fuzz_recv`、ハンドシェイクを触ったら `fuzz_server`、WebSocket や pcap-ng の読み戻しを触ったらそれぞれの fuzz も 60 s 通す
+- `rt/` を触ったら mingw-w64 でクロスビルドし wine でテストを回す（toolchain ファイルは `CMAKE_SYSTEM_NAME Windows` と `x86_64-w64-mingw32-gcc` の 2 行）
 - C# は .NET（LibraryImport）と Unity（DllImport、Marshal）の両方でコンパイルできる形を保つ。C# 9 と netstandard 2.1 に収まらない構文（file-scoped namespace、暗黙 using、NativeMemory）は使わない
 - `freestanding` テストの出力に memcpy / memmove / memset / memcmp 以外が出たら失敗
 - 損失検出・タイマー・ウィンドウ・レート制御を触ったら、test_loss の統計（完了時間、spurious、refused、qdrop）を変更前後で比べて報告する
@@ -56,7 +59,7 @@ RTT・閾値・タイムアウト・バックオフ・予約バイトなどの�
 
 - `tests/test_conn.c`: 直結ループバックで意味論を固定する。1 テスト 1 性質、名前は性質。設定はペーシングが効かない高レートにしてあり、ペーシングと予算は専用のケースで見る
 - `tests/test_handshake.c`: クライアントとサーバーの直結。トークン・拒否・再開・リバインド・切断
-- `tests/test_rt.c`: loopback の実ソケット。UDP（dual stack・ECN・バッチ・GSO）、TCP の枠付け、WebSocket、io_uring、各運搬路の上でのハンドシェイクと切断、pcap-ng の書き出しと読み戻しとリプレイ
+- `tests/test_rt.c`: loopback の実ソケット。UDP（dual stack・ECN・バッチ・GSO）、TCP の枠付け、WebSocket、io_uring、RIO（Windows 実機でのみ実体）、各運搬路の上でのハンドシェイクと切断、pcap-ng の書き出しと読み戻しとリプレイ、セッションの記録と再生
 - `tests/test_sync.c`: 優先度アキュムレータの順序・予算・飢餓なし・更新と削除
 - `tests/test_loss.c`: 決定論シミュレータで到達性と静穏性。seed 固定で flaky を許さない。確率的に稀な失敗は seed スイープで炙り出し、原因を直してからスイープ側にも seed を足す
 - `tests/fuzz_recv.c`: libFuzzer。パーサが全状態に到達する脚本形式

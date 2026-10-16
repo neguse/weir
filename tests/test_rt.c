@@ -579,6 +579,116 @@ static void test_pcap_replay(void)
     free(rb2);
 }
 
+/* A recorded session replays identically; a tampered recording is caught at its record. */
+static void test_record_replay(void)
+{
+    const char *path = "test_rt_session.rec";
+    weir_config ca, cb;
+    weir_conn *a, *b;
+    void *ra, *rb, *rm;
+    size_t sa, sb, need;
+    uint8_t buf[MTU];
+    uint64_t now = 1000000, at;
+    weir_rec *rec;
+    weir_event ev[16];
+    weir_msg m;
+    int tick;
+    size_t n;
+    weir_config_default(&ca);
+    weir_config_default(&cb);
+    ca.mtu = cb.mtu = MTU;
+    ca.local_cid_len = cb.remote_cid_len = 4;
+    ca.remote_cid_len = cb.local_cid_len = 4;
+    memset(ca.local_cid, 1, 4);
+    memset(cb.remote_cid, 1, 4);
+    memset(ca.remote_cid, 2, 4);
+    memset(cb.local_cid, 2, 4);
+    memset(ca.send_key, 3, 32);
+    memset(cb.recv_key, 3, 32);
+    memset(ca.recv_key, 4, 32);
+    memset(cb.send_key, 4, 32);
+    sa = weir_conn_size(&ca);
+    sb = weir_conn_size(&cb);
+    a = weir_conn_init(alloc16(sa, &ra), sa, &ca, now);
+    b = weir_conn_init(alloc16(sb, &rb), sb, &cb, now);
+    rec = weir_rec_open(path, &ca, now);
+    CHECK(a && b && rec);
+    memset(&m, 0, sizeof m);
+    for (tick = 0; tick < 40; tick++) {
+        now += 10000;
+        if (tick < 8) {
+            m.mode = tick & 1 ? WEIR_RELIABLE_ORDERED : WEIR_UNRELIABLE;
+            m.tag = (uint64_t)tick;
+            memset(buf, tick, 200);
+            CHECK_EQ(weir_rec_send(rec, a, &m, buf, 200), WEIR_OK);
+        }
+        if (tick == 20) weir_rec_set_rate_bounds(rec, a, 0, 8000000);
+        if (tick == 21) CHECK_EQ(weir_rec_probe(rec, a, 300), WEIR_OK);
+        while ((n = weir_rec_emit(rec, a, buf, sizeof buf, now)) > 0) CHECK_EQ(weir_recv(b, buf, n, now), WEIR_OK);
+        while ((n = weir_emit(b, buf, sizeof buf, now)) > 0) CHECK_EQ(weir_rec_recv(rec, a, buf, n, now), WEIR_OK);
+        weir_rec_poll(rec, a, ev, 16);
+        weir_poll(b, ev, 16);
+    }
+    weir_rec_conn_close(rec, a);
+    while ((n = weir_rec_emit(rec, a, buf, sizeof buf, now)) > 0) {
+    }
+    weir_rec_poll(rec, a, ev, 16);
+    weir_rec_close(rec);
+    need = weir_replay_size(path);
+    CHECK_EQ(need, sa);
+    CHECK_EQ(weir_replay(path, alloc16(need, &rm), need, &at), 0);
+    free(rm);
+    /* flip a payload byte of one emitted datagram: the replay diverges there */
+    {
+        FILE *f = fopen(path, "r+b");
+        long size;
+        CHECK(f != NULL);
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            size = ftell(f);
+            fseek(f, size / 2, SEEK_SET);
+            fputc(0x5a, f);
+            fclose(f);
+        }
+        CHECK(weir_replay(path, alloc16(need, &rm), need, &at) != 0);
+        free(rm);
+    }
+    CHECK_EQ(weir_replay("no_such_file.rec", NULL, 0, &at), (uint64_t)-1);
+    remove(path);
+    free(ra);
+    free(rb);
+}
+
+/* Registered I/O: only on Windows 8+ with the extension; elsewhere the open says no. */
+static void test_rio(void)
+{
+    weir_rt *a = udp_on("127.0.0.1:0", 0);
+    weir_rt_rio *r = weir_rt_rio_open(a, 32);
+    if (r) {
+        static uint8_t bufs[16][MTU];
+        size_t lens[16], addr_lens[16], got = 0, k;
+        uint8_t addrs[16][WEIR_ADDR_MAX], aa[WEIR_ADDR_MAX];
+        uint32_t ecns[16];
+        size_t alen = weir_rt_local_addr(a, aa, sizeof aa);
+        int i;
+        for (k = 0; k < 4; k++) {
+            memset(bufs[k], (int)(0x30 + k), 100);
+            lens[k] = 100;
+            memcpy(addrs[k], aa, alen);
+            addr_lens[k] = alen;
+        }
+        CHECK_EQ(weir_rt_rio_send_batch(r, &bufs[0][0], lens, &addrs[0][0], addr_lens, 4), 4);
+        for (i = 0; i < 100 && got < 4; i++) {
+            size_t n = weir_rt_rio_recv_batch(r, &bufs[0][0], lens, &addrs[0][0], addr_lens, ecns, 16);
+            got += n;
+            if (n == 0) nap_ms(10);
+        }
+        CHECK_EQ(got, 4);
+        weir_rt_rio_close(r);
+    }
+    weir_rt_close(a);
+}
+
 static void test_pcap(void)
 {
     const char *path = "test_rt.pcapng";
@@ -623,6 +733,8 @@ int main(void)
     test_ws();
     test_uring();
     test_pcap_replay();
+    test_record_replay();
+    test_rio();
     test_pcap();
     return check_done("test_rt");
 }
