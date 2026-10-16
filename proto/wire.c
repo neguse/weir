@@ -86,29 +86,36 @@ uint64_t weir_pn_decode(bool has_received, uint64_t largest_received, uint64_t t
     return candidate;
 }
 
-size_t weir_ack_write(uint8_t *out, size_t cap, const weir_range *r, uint32_t n, uint64_t ack_delay_us)
+size_t weir_ack_write(uint8_t *out, size_t cap, const weir_range *r, uint32_t n, uint64_t ack_delay_us,
+                      const uint64_t *ecn)
 {
-    uint8_t body[WEIR_MAX_RANGES * 16 + 32];
-    size_t bl = 0, count_pos, hdr;
+    uint8_t body[WEIR_MAX_RANGES * 16 + 64];
+    size_t bl = 0, count_pos, hdr, tail = 0;
     uint32_t i, count = 0;
     if (n == 0 || n > WEIR_MAX_RANGES) return 0;
+    if (ecn) tail = weir_varint_size(ecn[0]) + weir_varint_size(ecn[1]) + weir_varint_size(ecn[2]);
     bl += weir_varint_write(body + bl, sizeof body - bl, r[0].hi);
     bl += weir_varint_write(body + bl, sizeof body - bl, ack_delay_us);
     count_pos = bl; /* two-byte varint, patched once the count is known */
     bl += 2;
     bl += weir_varint_write(body + bl, sizeof body - bl, r[0].hi - r[0].lo);
-    if (1 + weir_varint_size(bl) + bl > cap) return 0;
+    if (1 + weir_varint_size(bl + tail) + bl + tail > cap) return 0;
     for (i = 1; i < n; i++) {
         uint64_t gap = r[i - 1].lo - r[i].hi - 2;
         uint64_t len = r[i].hi - r[i].lo;
         size_t add = weir_varint_size(gap) + weir_varint_size(len);
-        if (1 + weir_varint_size(bl + add) + bl + add > cap) break;
+        if (1 + weir_varint_size(bl + add + tail) + bl + add + tail > cap) break;
         bl += weir_varint_write(body + bl, sizeof body - bl, gap);
         bl += weir_varint_write(body + bl, sizeof body - bl, len);
         count++;
     }
     body[count_pos] = (uint8_t)(0x40u | (count >> 8));
     body[count_pos + 1] = (uint8_t)(count & 0xffu);
+    if (ecn) { /* ECT(0), ECT(1), CE counts, as in a QUIC ACK_ECN frame */
+        bl += weir_varint_write(body + bl, sizeof body - bl, ecn[0]);
+        bl += weir_varint_write(body + bl, sizeof body - bl, ecn[1]);
+        bl += weir_varint_write(body + bl, sizeof body - bl, ecn[2]);
+    }
     out[0] = WEIR_FR_ACK;
     hdr = 1 + weir_varint_write(out + 1, cap - 1, bl);
     memcpy(out + hdr, body, bl);
@@ -138,6 +145,22 @@ int weir_ack_open(weir_ack_reader *r, const uint8_t *body, size_t len)
     r->next_lo = r->largest - r->first_range;
     r->first = true;
     return 0;
+}
+
+/* After the ranges: ECN counts if present. Returns -1 if the trailer is malformed. */
+int weir_ack_ecn(weir_ack_reader *r)
+{
+    size_t n;
+    uint32_t i;
+    r->has_ecn = false;
+    if (r->len == 0) return 0;
+    for (i = 0; i < 3; i++) {
+        if ((n = weir_varint_read(r->p, r->len, &r->ecn[i])) == 0) return -1;
+        r->p += n;
+        r->len -= n;
+    }
+    r->has_ecn = true;
+    return r->len == 0 ? 0 : -1;
 }
 
 int weir_ack_next(weir_ack_reader *r, uint64_t *lo, uint64_t *hi)

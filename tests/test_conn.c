@@ -58,6 +58,9 @@ static void cfg_for(weir_config *cfg, uint8_t who)
     memset(cfg->remote_cid, who ^ 1u, 8);
     memset(cfg->send_key, who, 32);
     memset(cfg->recv_key, who ^ 1u, 32);
+    /* these cases move many datagrams at one instant; pacing has its own cases */
+    cfg->initial_rate_bps = cfg->min_rate_bps = 800000000;
+    cfg->pacing_quantum_us = 1000000;
 }
 
 /* Seals a hand-built packet in place as its sender would; returns the new length. */
@@ -932,8 +935,243 @@ static void test_lane_config(void)
     CHECK(weir_conn_size(&cfg) > 0);
 }
 
+static void pair_open_rates(pair *p, uint64_t initial, uint64_t min, uint64_t max)
+{
+    weir_config ca, cb;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.initial_rate_bps = cb.initial_rate_bps = initial;
+    ca.min_rate_bps = cb.min_rate_bps = min;
+    ca.max_rate_bps = cb.max_rate_bps = max;
+    ca.pacing_quantum_us = cb.pacing_quantum_us = 1000;
+    pair_open_cfg(p, &ca, &cb);
+}
+
+/* Data leaves at the controlled rate plus a quarter, in quanta; acks are not held. */
+static void test_pacing(void)
+{
+    pair p;
+    uint8_t payload[1000], buf[MTU];
+    uint64_t window_bytes = 0, window_end, total = 0, started;
+    size_t n, i;
+    pair_open_rates(&p, 800000, 800000, 800000); /* 100 KB/s, at max: pace at 125 KB/s */
+    memset(payload, 1, sizeof payload);
+    for (i = 0; i < 50; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_UNORDERED, payload, sizeof payload, i), WEIR_OK);
+    started = p.now;
+    window_end = p.now + 100000;
+    while (total < 50000 && p.now < started + 2000000) {
+        while ((n = weir_emit(p.a, buf, sizeof buf, p.now)) > 0) {
+            CHECK_EQ(weir_recv(p.b, buf, n, p.now), WEIR_OK);
+            window_bytes += n;
+            total += n;
+        }
+        {
+            uint64_t t = weir_next_timeout(p.a);
+            CHECK(t > p.now || total >= 50000 + 2000);
+            CHECK(t <= p.now + 20000);
+        }
+        while ((n = weir_emit(p.b, buf, sizeof buf, p.now)) > 0) CHECK_EQ(weir_recv(p.a, buf, n, p.now), WEIR_OK);
+        p.now += 1000;
+        if (p.now >= window_end) {
+            CHECK(window_bytes <= 12500 + 3 * MTU); /* one quantum of burst and one packet of overshoot */
+            CHECK(window_bytes > 0);
+            window_bytes = 0;
+            window_end += 100000;
+        }
+    }
+    CHECK(p.now - started >= 300000); /* 50 KB at 125 KB/s: not before 0.4 s minus the first burst */
+    CHECK(p.now - started <= 600000);
+    run(&p, 50000);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 50);
+    pair_close(&p);
+}
+
+/* The budget is the rate times the time elapsed, in payload bytes, less what is already
+ * queued; probe is a quarter of safe and nothing at max. */
+static void test_budget(void)
+{
+    pair p;
+    weir_budget b;
+    weir_signals sg;
+    uint8_t buf[MTU], payload[400];
+    pair_open_rates(&p, 640000, 640000, 640000); /* 80 KB/s */
+    weir_budget_get(p.a, p.now, &b);
+    CHECK_EQ(b.safe_bytes, 0);
+    p.now += 10000;
+    weir_budget_get(p.a, p.now, &b); /* 800 bytes of datagrams, about 85% payload */
+    CHECK(b.safe_bytes >= 600 && b.safe_bytes <= 700);
+    CHECK_EQ(b.probe_bytes, 0);
+    weir_signals_get(p.a, &sg);
+    CHECK_EQ(sg.at_max, 1);
+    CHECK_EQ(sg.rate_safe_bps, 640000);
+    CHECK_EQ(sg.rate_probe_bps, 0);
+    memset(payload, 2, sizeof payload);
+    CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, payload, sizeof payload, 1), WEIR_OK);
+    weir_budget_get(p.a, p.now, &b); /* queued but unsent: not offered twice */
+    CHECK(b.safe_bytes >= 200 && b.safe_bytes <= 300);
+    weir_signals_get(p.a, &sg);
+    CHECK_EQ(sg.unsent_bytes, 400);
+    CHECK(weir_emit(p.a, buf, sizeof buf, p.now) > 0); /* the datagram is charged, overhead included */
+    weir_budget_get(p.a, p.now, &b);
+    CHECK(b.safe_bytes >= 250 && b.safe_bytes <= 350);
+    weir_signals_get(p.a, &sg);
+    CHECK_EQ(sg.unsent_bytes, 0);
+    p.now += 1000000; /* a quiet second accumulates only the cap, not a second's worth */
+    weir_budget_get(p.a, p.now, &b);
+    CHECK(b.safe_bytes <= 80000 * 50 / 1000 + 100);
+    pair_close(&p);
+    pair_open_rates(&p, 640000, 64000, 0); /* no ceiling: probe is offered */
+    p.now += 10000;
+    weir_budget_get(p.a, p.now, &b);
+    CHECK(b.safe_bytes >= 600 && b.safe_bytes <= 700);
+    CHECK(b.probe_bytes >= 150 && b.probe_bytes <= 175);
+    weir_signals_get(p.a, &sg);
+    CHECK_EQ(sg.at_max, 0);
+    CHECK_EQ(sg.rate_probe_bps, 160000);
+    weir_set_rate_bounds(p.a, 0, 320000); /* a ceiling below the current rate clamps it */
+    weir_signals_get(p.a, &sg);
+    CHECK_EQ(sg.rate_safe_bps, 320000);
+    CHECK_EQ(sg.rate_probe_bps, 0);
+    CHECK_EQ(sg.at_max, 1);
+    weir_set_rate_bounds(p.a, 0, 0); /* back to the configured bounds */
+    weir_signals_get(p.a, &sg);
+    CHECK_EQ(sg.at_max, 0);
+    CHECK_EQ(sg.rate_probe_bps, 80000);
+    pair_close(&p);
+}
+
+/* weir_probe pads packets out; padding is acknowledged and counted apart from payload. */
+static void test_probe_padding(void)
+{
+    pair p;
+    weir_stats st;
+    pair_open(&p);
+    CHECK_EQ(weir_probe(p.a, 5000), WEIR_OK);
+    CHECK_EQ(weir_next_timeout(p.a), 0);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "x", 1, 1), WEIR_OK);
+    run(&p, 50000);
+    weir_stats_get(p.a, &st);
+    CHECK_EQ(st.padding_bytes_sent, 5000);
+    CHECK(st.ping_bytes_sent > 0); /* padding alone travels with a PING */
+    CHECK_EQ(st.payload_bytes_sent, 1);
+    CHECK_EQ(st.packets_acked, st.packets_sent);
+    CHECK_EQ(st.bytes_sent, st.payload_bytes_sent + st.retransmit_bytes_sent + st.header_bytes_sent +
+                                st.ack_bytes_sent + st.ping_bytes_sent + st.padding_bytes_sent);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1);
+    CHECK_EQ(weir_next_timeout(p.a), WEIR_NO_TIME);
+    pair_close(&p);
+}
+
+/* A resent chunk counts as retransmission, not payload. */
+static void test_stats_split(void)
+{
+    pair p;
+    weir_stats st;
+    uint8_t buf[MTU], payload[300];
+    size_t n;
+    pair_open(&p);
+    memset(payload, 3, sizeof payload);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, 1), WEIR_OK);
+    n = weir_emit(p.a, buf, sizeof buf, p.now);
+    CHECK(n > 0); /* lost */
+    run(&p, 2000000);
+    weir_stats_get(p.a, &st);
+    CHECK_EQ(st.payload_bytes_sent, 300);
+    CHECK(st.retransmit_bytes_sent >= 300);
+    CHECK(st.header_bytes_sent > 0);
+    CHECK_EQ(st.bytes_sent, st.payload_bytes_sent + st.retransmit_bytes_sent + st.header_bytes_sent +
+                                st.ack_bytes_sent + st.ping_bytes_sent + st.padding_bytes_sent);
+    weir_stats_get(p.b, &st);
+    CHECK(st.ack_bytes_sent > 0);
+    CHECK_EQ(st.bytes_sent, st.payload_bytes_sent + st.retransmit_bytes_sent + st.header_bytes_sent +
+                                st.ack_bytes_sent + st.ping_bytes_sent + st.padding_bytes_sent);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1);
+    pair_close(&p);
+}
+
+static uint64_t trace_counts[8];
+
+static void count_trace(void *ctx, uint32_t kind, uint64_t now_us, uint64_t a, uint64_t b)
+{
+    (void)ctx, (void)now_us, (void)a;
+    if (kind < 8) trace_counts[kind]++;
+    if (kind == WEIR_TR_DROPPED && b == 1) trace_counts[7]++;
+}
+
+static void test_trace(void)
+{
+    pair p;
+    weir_stats sa, sb;
+    uint8_t buf[MTU];
+    size_t n;
+    pair_open(&p);
+    memset(trace_counts, 0, sizeof trace_counts);
+    weir_conn_set_trace(p.a, count_trace, NULL);
+    weir_conn_set_trace(p.b, count_trace, NULL);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "t", 1, 1), WEIR_OK);
+    n = weir_emit(p.a, buf, sizeof buf, p.now);
+    CHECK_EQ(weir_recv(p.b, buf, n, p.now), WEIR_OK);
+    CHECK_EQ(weir_recv(p.b, buf, n, p.now), WEIR_E_DROPPED); /* duplicate */
+    run(&p, 50000);
+    weir_stats_get(p.a, &sa);
+    weir_stats_get(p.b, &sb);
+    CHECK_EQ(trace_counts[WEIR_TR_SENT], sa.packets_sent + sb.packets_sent);
+    CHECK_EQ(trace_counts[WEIR_TR_RECEIVED], sa.packets_received + sb.packets_received);
+    CHECK(trace_counts[WEIR_TR_ACKED] >= 1);
+    CHECK_EQ(trace_counts[WEIR_TR_DROPPED], 1);
+    CHECK_EQ(trace_counts[7], 1);
+    weir_conn_set_trace(p.a, NULL, NULL);
+    pair_close(&p);
+}
+
+/* CE marks on what B receives come back in its acks and cut A's rate. */
+static void test_ecn(void)
+{
+    pair p;
+    weir_signals sg;
+    uint8_t buf[MTU], payload[500];
+    size_t n;
+    uint64_t end;
+    int ce = 0;
+    pair_open_rates(&p, 640000, 64000, 0);
+    memset(payload, 4, sizeof payload);
+    end = p.now + 1500000;
+    while (p.now < end) {
+        if (p.now % 10000 == 0) send1(p.a, WEIR_UNRELIABLE, payload, sizeof payload, 0);
+        while ((n = weir_emit(p.a, buf, sizeof buf, p.now)) > 0) {
+            CHECK_EQ(weir_recv_ecn(p.b, buf, n, p.now, p.now < end - 500000 ? WEIR_ECN_ECT0 : WEIR_ECN_CE), WEIR_OK);
+            if (p.now >= end - 500000) ce++;
+        }
+        while ((n = weir_emit(p.b, buf, sizeof buf, p.now)) > 0) CHECK_EQ(weir_recv(p.a, buf, n, p.now), WEIR_OK);
+        p.now += 1000;
+        if (p.now == end - 500000) {
+            weir_signals_get(p.a, &sg);
+            CHECK_EQ(sg.ecn_ce_permille, 0);
+            CHECK(sg.rate_safe_bps >= 640000); /* clean rounds never lower the rate */
+        }
+    }
+    CHECK(ce > 0);
+    weir_signals_get(p.a, &sg);
+    CHECK(sg.ecn_ce_permille > 0);
+    CHECK(sg.rate_safe_bps < 640000);
+    {
+        weir_stats st;
+        weir_stats_get(p.b, &st);
+        CHECK_EQ(st.packets_ce, (uint64_t)ce);
+    }
+    drain(p.a, WEIR_EV_ACKED);
+    drain(p.b, WEIR_EV_MESSAGE);
+    pair_close(&p);
+}
+
 int main(void)
 {
+    test_pacing();
+    test_budget();
+    test_probe_padding();
+    test_stats_split();
+    test_trace();
+    test_ecn();
     test_lane_priority();
     test_lane_weights();
     test_lane_independence();

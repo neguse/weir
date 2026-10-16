@@ -108,6 +108,19 @@ for (int tick = 0; tick < 60_000 && !(nextExpected == Ordered && resolved == Unr
 }
 
 Check(nextExpected == Ordered, $"delivered {nextExpected} of {Ordered} ordered messages");
+{
+    var sig = a.Signals;
+    Check(sig.RateSafeBps > 0, "signals carry a rate"); // rtt is 0 here: both ends run in the same instant
+    var budget = a.Budget(now + 10_000);
+    Check(budget.SafeBytes > 0, "a budget is offered");
+    a.SetRateBounds(0, 1_000_000);
+    Check(a.Signals.RateSafeBps <= 1_000_000, "a ceiling clamps the safe rate");
+    a.SetRateBounds(0, 0);
+    Check(a.Probe(100) == Result.Ok, "probe accepted");
+    var st = a.Stats;
+    Check(st.BytesSent == st.PayloadBytesSent + st.RetransmitBytesSent + st.HeaderBytesSent + st.AckBytesSent +
+                          st.PingBytesSent + st.PaddingBytesSent, "byte categories add up");
+}
 Check(resolved == Unreliable, $"resolved {resolved} of {Unreliable} unreliable tags");
 var stats = a.Stats;
 Check(stats.PacketsLost > 0, "losses were detected");

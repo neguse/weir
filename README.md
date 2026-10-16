@@ -76,6 +76,31 @@ there (NAT rebind), at most once per `rebind_interval_us`. Either side ends a co
 with CLOSE (`weir_conn_close`, `weir_client_close`, `weir_server_disconnect`); the peer
 reports `WEIR_EV_CLOSED`.
 
+## Send budget and rate control
+
+`weir_budget_get` returns how many payload bytes the application may hand over now:
+`safe_bytes` is what the network has carried without queueing, `probe_bytes` what it may
+try on top (a quarter of safe, zero at `max_rate_bps`). Overhead is already taken off and
+what is queued but unsent is not offered twice. The transport drops nothing: data beyond
+the budget queues and leaves at the controlled rate (pacing in `pacing_quantum_us`
+bursts); acks, probes and CLOSE are never held.
+
+The rate is delay-based. A round is the packets sent until the one in flight at its start
+is acknowledged. At the end of a round the rate the round sent at is the estimate; the
+lowest rtt sample of the round above the path's minimum is queueing delay. Queueing delay
+with a flat or rising trend, ECN CE marks, or losses backed by some delay cut the target
+to 7/8 of the estimate; otherwise the target is 5/4 of it, never below the current rate
+while the application was the limit. The safe rate follows the target with `rate_fall_us`
+or `rate_rise_us`, the two tuning constants. Two probe timeouts in a row halve it.
+`weir_signals_get` exposes rtt, queueing delay, trend, loss and CE rates, the three rates,
+queue depths and whether the application was the limit. `weir_set_rate_bounds` changes
+the bounds at run time; `weir_probe` sends padding to use the probe budget.
+
+`weir_recv_ecn` takes the datagram's ECN codepoint; CE counts travel back in ACK frames.
+`weir_conn_set_trace` installs a hook called for every packet sent, received, acked,
+lost or dropped and every rate change. `weir_stats` splits bytes sent into payload,
+retransmissions, headers and tags, acks, pings and padding.
+
 ## Loss detection
 
 RACK/PTO as in RFC 9002, with the reordering tolerance of RFC 8985: a packet acknowledged
@@ -94,5 +119,5 @@ of band. The window bounds the sequence span in flight per lane and reliable mod
 
 ## Not yet
 
-Congestion control and the send budget API, keepalive, PMTUD, runtime socket drivers,
-Unity `DllImport` bindings. Windows and MSVC builds are untested.
+Keepalive, PMTUD, runtime socket drivers, Unity `DllImport` bindings. Windows and MSVC
+builds are untested.

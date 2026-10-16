@@ -49,8 +49,10 @@ void weir_pn_write(uint8_t *out, uint64_t pn, uint32_t len);
 uint64_t weir_pn_read(const uint8_t *in, uint32_t len);
 uint64_t weir_pn_decode(bool has_received, uint64_t largest_received, uint64_t truncated, uint32_t len);
 
-/* Writes a whole ACK frame from descending ranges, as many as fit. 0 if none fit. */
-size_t weir_ack_write(uint8_t *out, size_t cap, const weir_range *r, uint32_t n, uint64_t ack_delay_us);
+/* Writes a whole ACK frame from descending ranges, as many as fit, with ECN counts
+ * (ECT0, ECT1, CE) when ecn is given. 0 if none fit. */
+size_t weir_ack_write(uint8_t *out, size_t cap, const weir_range *r, uint32_t n, uint64_t ack_delay_us,
+                      const uint64_t *ecn);
 
 typedef struct weir_ack_reader {
     const uint8_t *p;
@@ -60,11 +62,14 @@ typedef struct weir_ack_reader {
     uint64_t remaining;
     uint64_t first_range;
     uint64_t next_lo;
+    uint64_t ecn[3];
     bool first;
+    bool has_ecn;
 } weir_ack_reader;
 
 int weir_ack_open(weir_ack_reader *r, const uint8_t *body, size_t len);
 int weir_ack_next(weir_ack_reader *r, uint64_t *lo, uint64_t *hi);
+int weir_ack_ecn(weir_ack_reader *r);
 
 /* Received packet numbers as merged ranges, descending. Overflow drops the lowest
  * range and raises floor: packets below it have unknown status and must be dropped. */

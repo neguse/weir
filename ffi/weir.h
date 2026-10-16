@@ -113,7 +113,17 @@ typedef struct weir_config {
                                     often enough that a lossy but live peer answers within peer_timeout_us */
     uint32_t peer_timeout_us;    /* WEIR_EV_TIMEOUT after this long without any datagram from the peer
                                     while data is outstanding; 0 disables */
+    /* Send rate control. The budget tracks the rate the network confirmed, between min and
+     * max (0: no max). It falls with the fall time constant when queueing delay or ECN
+     * marks appear, and rises with the rise one as deliveries prove more is fine. */
+    uint64_t initial_rate_bps;
+    uint64_t min_rate_bps;
+    uint64_t max_rate_bps;
+    uint32_t rate_fall_us;
+    uint32_t rate_rise_us;
+    uint32_t pacing_quantum_us; /* data leaves at the controlled rate in bursts this long */
 } weir_config;
+
 
 typedef struct weir_stats {
     uint64_t packets_sent;
@@ -123,8 +133,14 @@ typedef struct weir_stats {
     uint64_t packets_received;
     uint64_t packets_dropped; /* malformed, duplicate or not ours */
     uint64_t packets_refused; /* WEIR_E_NOSPACE on receive */
-    uint64_t bytes_sent;         /* datagram bytes, headers and acks included */
-    uint64_t payload_bytes_sent; /* message bytes only, retransmissions included */
+    uint64_t packets_ce;      /* received with ECN CE */
+    uint64_t bytes_sent;      /* datagram bytes: the sum of the six below */
+    uint64_t payload_bytes_sent;    /* message bytes on their first trip */
+    uint64_t retransmit_bytes_sent; /* message bytes sent again */
+    uint64_t header_bytes_sent;     /* packet headers, frame headers and AEAD tags */
+    uint64_t ack_bytes_sent;
+    uint64_t ping_bytes_sent;    /* probes and keepalives */
+    uint64_t padding_bytes_sent; /* weir_probe */
     uint64_t bytes_received;
     uint64_t messages_sent;
     uint64_t messages_delivered;
@@ -175,6 +191,8 @@ WEIR_API int weir_send(weir_conn *c, const weir_msg *m, const void *data, size_t
  * buffer is full: the datagram is then not acknowledged and its reliable contents come
  * again once events have been polled. */
 WEIR_API int weir_recv(weir_conn *c, const void *datagram, size_t len, uint64_t now_us);
+/* Same, with the datagram's ECN codepoint (enum weir_ecn); CE marks reach the peer's rate control. */
+WEIR_API int weir_recv_ecn(weir_conn *c, const void *datagram, size_t len, uint64_t now_us, uint32_t ecn);
 
 /* Run timers and build the next datagram to send. Returns its length, 0 if there is
  * nothing to send right now. cap must be at least cfg.mtu. Call until it returns 0. */
@@ -194,6 +212,57 @@ WEIR_API size_t weir_event_capacity(const weir_conn *c);
 WEIR_API const uint8_t *weir_recv_base(const weir_conn *c);
 
 WEIR_API void weir_stats_get(const weir_conn *c, weir_stats *out);
+
+/* Bytes the application may hand to weir_send since the last call: safe is what the
+ * network has carried without queueing, probe is what it may try on top. Both are
+ * payload bytes, header, tag and ack overhead already taken off. Probe is zero at
+ * max_rate_bps. */
+typedef struct weir_budget {
+    uint32_t safe_bytes;
+    uint32_t probe_bytes;
+} weir_budget;
+
+/* What the rate control sees. Rates are bits per second. */
+typedef struct weir_signals {
+    uint64_t rtt_us;
+    uint64_t min_rtt_us;
+    uint64_t queue_delay_us;    /* rtt above the minimum seen: queueing somewhere on the path */
+    uint64_t jitter_us;         /* rtt variation */
+    uint64_t one_way_us;        /* rtt / 2: no clock sync, so an estimate */
+    int64_t trend_us_per_s;     /* slope of recent rtt samples; positive while a queue builds */
+    uint64_t rate_est_bps;      /* delivery rate the acks proved */
+    uint64_t rate_safe_bps;
+    uint64_t rate_probe_bps;
+    uint32_t loss_permille;     /* packets declared lost in the last round */
+    uint32_t ecn_ce_permille;   /* packets the peer received marked CE in the last round */
+    uint32_t queued_bytes;      /* message bytes not yet acknowledged */
+    uint32_t unsent_bytes;      /* message bytes not yet on the wire */
+    uint32_t app_limited;       /* 1 when the application, not the budget, bounded the last round */
+    uint32_t at_max;            /* 1 when safe sits at max_rate_bps */
+} weir_signals;
+
+WEIR_API void weir_budget_get(weir_conn *c, uint64_t now_us, weir_budget *out);
+WEIR_API void weir_signals_get(const weir_conn *c, weir_signals *out);
+/* Both 0 keep the configured bounds. max 0 means no ceiling. */
+WEIR_API void weir_set_rate_bounds(weir_conn *c, uint64_t min_bps, uint64_t max_bps);
+/* Asks for bytes of padding to go out, paced like data, so the probe budget gets used
+ * when the application has nothing worth sending. */
+WEIR_API int weir_probe(weir_conn *c, uint32_t bytes);
+
+/* Trace hook: called from inside weir_* with no allocation; must not call back in. */
+enum weir_trace_kind {
+    WEIR_TR_SENT = 1,     /* a = packet number, b = bytes */
+    WEIR_TR_RECEIVED = 2, /* a = packet number, b = bytes */
+    WEIR_TR_ACKED = 3,    /* a = packet number, b = rtt sample or 0 */
+    WEIR_TR_LOST = 4,     /* a = packet number, b = 1 if later found spurious */
+    WEIR_TR_DROPPED = 5,  /* a = bytes, b = 0 malformed or unauthenticated, 1 duplicate, 2 refused */
+    WEIR_TR_RATE = 6      /* a = safe bps, b = probe bps */
+};
+typedef void (*weir_trace_fn)(void *ctx, uint32_t kind, uint64_t now_us, uint64_t a, uint64_t b);
+WEIR_API void weir_conn_set_trace(weir_conn *c, weir_trace_fn fn, void *ctx);
+
+/* ECN codepoint of a received datagram, from the IP header, for weir_recv_ecn. */
+enum weir_ecn { WEIR_ECN_NONE = 0, WEIR_ECN_ECT1 = 1, WEIR_ECN_ECT0 = 2, WEIR_ECN_CE = 3 };
 
 /* ---- connect tokens ----
  * The token issuer (a backend the server trusts) and the server share server_key. A token

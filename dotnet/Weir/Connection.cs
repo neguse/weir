@@ -97,6 +97,60 @@ public sealed unsafe class Connection : IDisposable
         }
     }
 
+    /// <summary>Receive with the datagram's ECN codepoint; CE marks reach the peer's rate control.</summary>
+    public Result Receive(ReadOnlySpan<byte> datagram, ulong nowUs, Ecn ecn)
+    {
+        ThrowIfDisposed();
+        fixed (byte* p = datagram)
+        {
+            return (Result)Native.weir_recv_ecn(_conn, p, (nuint)datagram.Length, nowUs, (uint)ecn);
+        }
+    }
+
+    /// <summary>Payload bytes that may be sent since the last call: safe, and probe on top.</summary>
+    public WeirBudget Budget(ulong nowUs)
+    {
+        ThrowIfDisposed();
+        WeirBudget b;
+        Native.weir_budget_get(_conn, nowUs, &b);
+        return b;
+    }
+
+    public WeirSignals Signals
+    {
+        get
+        {
+            ThrowIfDisposed();
+            WeirSignals s;
+            Native.weir_signals_get(_conn, &s);
+            return s;
+        }
+    }
+
+    /// <summary>Both 0 restore the configured bounds; max 0 means no ceiling.</summary>
+    public void SetRateBounds(ulong minBps, ulong maxBps)
+    {
+        ThrowIfDisposed();
+        Native.weir_set_rate_bounds(_conn, minBps, maxBps);
+    }
+
+    /// <summary>Asks for padding to go out, paced like data, to use the probe budget.</summary>
+    public Result Probe(uint bytes)
+    {
+        ThrowIfDisposed();
+        return (Result)Native.weir_probe(_conn, bytes);
+    }
+
+    /// <summary>
+    /// Installs a trace hook. The function must be an [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    /// static method (also MonoPInvokeCallback under Unity); it runs inside native calls and must not call back in.
+    /// </summary>
+    public void SetTrace(delegate* unmanaged[Cdecl]<void*, uint, ulong, ulong, ulong, void> fn, void* ctx)
+    {
+        ThrowIfDisposed();
+        Native.weir_conn_set_trace(_conn, fn, ctx);
+    }
+
     /// <summary>Builds the next datagram into buffer. Returns 0 when there is nothing to send.</summary>
     public int Emit(Span<byte> buffer, ulong nowUs)
     {

@@ -32,6 +32,12 @@ public unsafe struct WeirConfig
     public uint TimeThresholdNum;
     public uint PtoBackoffMax;
     public uint PeerTimeoutUs;
+    public ulong InitialRateBps;
+    public ulong MinRateBps;
+    public ulong MaxRateBps;
+    public uint RateFallUs;
+    public uint RateRiseUs;
+    public uint PacingQuantumUs;
 
     /// <summary>Connection id expected on datagrams we receive (0 to 8 bytes).</summary>
     public void SetLocalCid(ReadOnlySpan<byte> cid)
@@ -104,8 +110,14 @@ public struct WeirStats
     public ulong PacketsReceived;
     public ulong PacketsDropped;
     public ulong PacketsRefused;
+    public ulong PacketsCe;
     public ulong BytesSent;
     public ulong PayloadBytesSent;
+    public ulong RetransmitBytesSent;
+    public ulong HeaderBytesSent;
+    public ulong AckBytesSent;
+    public ulong PingBytesSent;
+    public ulong PaddingBytesSent;
     public ulong BytesReceived;
     public ulong MessagesSent;
     public ulong MessagesDelivered;
@@ -115,6 +127,53 @@ public struct WeirStats
     public ulong LatestRttUs;
     public uint PtoCount;
     public uint QueuedBytes;
+}
+
+/// <summary>Mirror of weir_budget: payload bytes the application may send now.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct WeirBudget
+{
+    public uint SafeBytes;
+    public uint ProbeBytes;
+}
+
+/// <summary>Mirror of weir_signals. Rates are bits per second.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct WeirSignals
+{
+    public ulong RttUs;
+    public ulong MinRttUs;
+    public ulong QueueDelayUs;
+    public ulong JitterUs;
+    public ulong OneWayUs;
+    public long TrendUsPerS;
+    public ulong RateEstBps;
+    public ulong RateSafeBps;
+    public ulong RateProbeBps;
+    public uint LossPermille;
+    public uint EcnCePermille;
+    public uint QueuedBytes;
+    public uint UnsentBytes;
+    public uint AppLimited;
+    public uint AtMax;
+}
+
+public enum Ecn : uint
+{
+    None = 0,
+    Ect1 = 1,
+    Ect0 = 2,
+    Ce = 3,
+}
+
+public enum TraceKind : uint
+{
+    Sent = 1,
+    Received = 2,
+    Acked = 3,
+    Lost = 4,
+    Dropped = 5,
+    Rate = 6,
 }
 
 public enum DeliveryMode : uint
@@ -257,6 +316,25 @@ internal static unsafe partial class Native
 
     [LibraryImport(Lib)]
     public static partial void weir_conn_close(void* c);
+
+    [LibraryImport(Lib)]
+    public static partial int weir_recv_ecn(void* c, byte* datagram, nuint len, ulong nowUs, uint ecn);
+
+    [LibraryImport(Lib)]
+    public static partial void weir_budget_get(void* c, ulong nowUs, WeirBudget* output);
+
+    [LibraryImport(Lib)]
+    public static partial void weir_signals_get(void* c, WeirSignals* output);
+
+    [LibraryImport(Lib)]
+    public static partial void weir_set_rate_bounds(void* c, ulong minBps, ulong maxBps);
+
+    [LibraryImport(Lib)]
+    public static partial int weir_probe(void* c, uint bytes);
+
+    [LibraryImport(Lib)]
+    public static partial void weir_conn_set_trace(void* c, delegate* unmanaged[Cdecl]<void*, uint, ulong, ulong, ulong, void> fn,
+                                                   void* ctx);
 
     public const int TokenSize = 265;
     public const int AddrMax = 32;

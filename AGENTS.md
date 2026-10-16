@@ -30,7 +30,7 @@ cmake -S . -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DWEIR_FUZZ=ON && cma
 
 - 完了条件は 3 つのビルドで ctest 全通過。`weir_recv` に届く経路を触ったら `fuzz_recv`、ハンドシェイクを触ったら `fuzz_server` も 60 s 通す
 - `freestanding` テストの出力に memcpy / memmove / memset / memcmp 以外が出たら失敗
-- 損失検出・タイマー・ウィンドウを触ったら、test_loss の統計（完了時間、spurious、refused）を変更前後で比べて報告する
+- 損失検出・タイマー・ウィンドウ・レート制御を触ったら、test_loss の統計（完了時間、spurious、refused、qdrop）を変更前後で比べて報告する
 - 完了報告にはコマンドと結果を書く。未検証のものはそう書く
 
 ## proto/ のコード規約
@@ -50,7 +50,7 @@ RTT・閾値・タイムアウト・バックオフ・予約バイトなどの�
 
 ## テスト規約
 
-- `tests/test_conn.c`: 直結ループバックで意味論を固定する。1 テスト 1 性質、名前は性質
+- `tests/test_conn.c`: 直結ループバックで意味論を固定する。1 テスト 1 性質、名前は性質。設定はペーシングが効かない高レートにしてあり、ペーシングと予算は専用のケースで見る
 - `tests/test_handshake.c`: クライアントとサーバーの直結。トークン・拒否・再開・リバインド・切断
 - `tests/test_loss.c`: 決定論シミュレータで到達性と静穏性。seed 固定で flaky を許さない。確率的に稀な失敗は seed スイープで炙り出し、原因を直してからスイープ側にも seed を足す
 - `tests/fuzz_recv.c`: libFuzzer。パーサが全状態に到達する脚本形式

@@ -263,6 +263,11 @@ static int run_scenario(const scenario *sc)
     } else {
         CHECK(sa.packets_lost > 0);
     }
+    /* a bandwidth limit shows up as queueing delay before the queue overflows: the rate
+     * control keeps the queue short, so the link drops next to nothing */
+    if (sc->link.bandwidth_bps) CHECK(link_ab.queue_dropped * 100 < link_ab.pushed);
+    CHECK_EQ(sa.bytes_sent, sa.payload_bytes_sent + sa.retransmit_bytes_sent + sa.header_bytes_sent +
+                                sa.ack_bytes_sent + sa.ping_bytes_sent + sa.padding_bytes_sent);
     /* Once the trailing probes for lost acks are done both sides report nothing pending
      * and the link goes quiet: no ack ping-pong, no keepalive traffic. */
     {

@@ -101,7 +101,7 @@ static void test_ack_frame(void)
     size_t n, i;
     weir_ack_reader rd;
     uint64_t lo, hi;
-    n = weir_ack_write(buf, sizeof buf, r, 4, 1234);
+    n = weir_ack_write(buf, sizeof buf, r, 4, 1234, NULL);
     CHECK(n > 0);
     CHECK_EQ(buf[0], WEIR_FR_ACK);
     CHECK_EQ(buf[1], n - 2); /* length varint, single byte */
@@ -116,13 +116,35 @@ static void test_ack_frame(void)
     CHECK_EQ(weir_ack_next(&rd, &lo, &hi), 0);
 
     /* truncation keeps the newest ranges */
-    n = weir_ack_write(buf, 9, r, 4, 1234); /* room for the header and first range only */
+    n = weir_ack_write(buf, 9, r, 4, 1234, NULL); /* room for the header and first range only */
     CHECK(n > 0 && n <= 9);
     CHECK_EQ(weir_ack_open(&rd, buf + 2, n - 2), 0);
     CHECK_EQ(weir_ack_next(&rd, &lo, &hi), 1);
     CHECK_EQ(hi, 100);
     CHECK_EQ(weir_ack_next(&rd, &lo, &hi), 0);
-    CHECK_EQ(weir_ack_write(buf, 3, r, 4, 1234), 0);
+    CHECK_EQ(weir_ack_write(buf, 3, r, 4, 1234, NULL), 0);
+    {
+        uint64_t ecn[3] = {5, 0, 70000};
+        n = weir_ack_write(buf, sizeof buf, r, 4, 1234, ecn);
+        CHECK(n > 0);
+        CHECK_EQ(weir_ack_open(&rd, buf + 2, n - 2), 0);
+        while (weir_ack_next(&rd, &lo, &hi) == 1) {
+        }
+        CHECK_EQ(weir_ack_ecn(&rd), 0);
+        CHECK(rd.has_ecn);
+        CHECK_EQ(rd.ecn[0], 5);
+        CHECK_EQ(rd.ecn[2], 70000);
+        n = weir_ack_write(buf, sizeof buf, r, 4, 1234, NULL);
+        CHECK_EQ(weir_ack_open(&rd, buf + 2, n - 2), 0);
+        while (weir_ack_next(&rd, &lo, &hi) == 1) {
+        }
+        CHECK_EQ(weir_ack_ecn(&rd), 0);
+        CHECK(!rd.has_ecn);
+        CHECK_EQ(weir_ack_open(&rd, buf + 2, n - 1), 0); /* one stray byte after the ranges */
+        while (weir_ack_next(&rd, &lo, &hi) == 1) {
+        }
+        CHECK_EQ(weir_ack_ecn(&rd), -1);
+    }
 
     /* malformed: first range larger than largest */
     buf[0] = 5;
