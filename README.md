@@ -186,6 +186,12 @@ of band. The window bounds the sequence span in flight per lane and reliable mod
 `recv_bytes` should hold a window of messages, otherwise datagrams are refused
 (`packets_refused`) and their contents come again later.
 
-## Not yet
+## Not here
 
-Windows and MSVC builds, and Unity players, are untested here.
+Decided against or left out, with the reasons in `docs/stance.md`: WebSocket and
+WebTransport transports (TCP is the one fallback), io_uring / RIO / GSO fast paths,
+session record and replay (the simulator reproduces, pcap-ng records), offset-addressed
+fragments (chunks stay `mtu`-sized), a C# wrapper for `rt/` (C# has sockets of its own),
+and heartbeat timing driven by lane priority. Windows and MSVC builds, BSD sockets and
+Unity players compile from the same sources but have not been run here; every constant
+is a placeholder until measured on WiFi and cellular links.
