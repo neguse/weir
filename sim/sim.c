@@ -24,6 +24,10 @@ int sim_link_push(sim_link *l, uint64_t now_us, const void *data, size_t len)
     sim_packet *p = NULL;
     if (len > SIM_PACKET_MAX) return -1;
     l->pushed++;
+    if (l->cfg.max_datagram && len > l->cfg.max_datagram) {
+        l->lost++; /* too big for the path: silently gone, like a black hole */
+        return 1;
+    }
     if (l->cfg.loss_permille > 0 && (sim_rand(&l->rng) % 1000) < l->cfg.loss_permille) {
         l->lost++;
         return 1;

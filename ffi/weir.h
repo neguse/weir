@@ -90,7 +90,11 @@ typedef struct weir_config {
     uint8_t remote_cid_len;
     uint8_t send_key[32]; /* AEAD key for datagrams we send; the peer's recv_key */
     uint8_t recv_key[32]; /* AEAD key for datagrams we receive */
-    uint16_t mtu;         /* max datagram size we emit and accept, AEAD tag included */
+    uint16_t mtu;         /* datagram size that always passes: what we emit until probing proves more,
+                             and the chunk size messages are cut into. AEAD tag included */
+    uint16_t max_mtu;     /* above mtu: probe the path with padded PINGs up to this size and emit
+                             datagrams that large once one was acknowledged (DPLPMTUD). Datagrams up
+                             to this size are accepted. 0: no probing */
     uint32_t send_bytes;        /* outgoing message buffer */
     uint32_t recv_bytes;        /* incoming message buffer */
     uint32_t max_messages;      /* outgoing messages alive at once, all modes */
@@ -158,6 +162,8 @@ typedef struct weir_stats {
     uint32_t queued_bytes;          /* message bytes not yet acknowledged */
     uint32_t keepalive_interval_us; /* the interval in use, after learning */
     uint32_t rebinds;               /* times the peer reported our address changed */
+    uint32_t mtu_in_use;            /* largest datagram the path carried, from mtu up to max_mtu */
+    uint32_t mtu_probes;            /* probe datagrams sent */
 } weir_stats;
 
 typedef struct weir_conn weir_conn;
@@ -208,7 +214,9 @@ WEIR_API int weir_recv(weir_conn *c, const void *datagram, size_t len, uint64_t 
 WEIR_API int weir_recv_ecn(weir_conn *c, const void *datagram, size_t len, uint64_t now_us, uint32_t ecn);
 
 /* Run timers and build the next datagram to send. Returns its length, 0 if there is
- * nothing to send right now. cap must be at least cfg.mtu. Call until it returns 0. */
+ * nothing to send right now. cap must be at least cfg.mtu; datagrams larger than that
+ * (probing, or an mtu already proven) are only built when cap holds them. Call until it
+ * returns 0. */
 WEIR_API size_t weir_emit(weir_conn *c, void *out, size_t cap, uint64_t now_us);
 
 /* Time (us) at which weir_emit should be called next; 0 if it should be called now;

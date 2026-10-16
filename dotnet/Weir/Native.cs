@@ -13,6 +13,7 @@ public unsafe struct WeirConfig
     public fixed byte SendKey[32];
     public fixed byte RecvKey[32];
     public ushort Mtu;
+    public ushort MaxMtu;
     public uint SendBytes;
     public uint RecvBytes;
     public uint MaxMessages;
@@ -131,6 +132,8 @@ public struct WeirStats
     public uint QueuedBytes;
     public uint KeepaliveIntervalUs;
     public uint Rebinds;
+    public uint MtuInUse;
+    public uint MtuProbes;
 }
 
 /// <summary>Mirror of weir_budget: payload bytes the application may send now.</summary>

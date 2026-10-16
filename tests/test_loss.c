@@ -41,7 +41,10 @@ typedef struct scenario {
     const char *name;
     uint64_t seed;
     sim_link_config link;
+    uint32_t max_mtu; /* probe the path up to this; 0 leaves the datagram size at MTU */
 } scenario;
+
+static uint32_t current_max_mtu;
 
 static sim_link link_ab, link_ba;
 
@@ -97,6 +100,7 @@ static void side_open(side *s, uint8_t who)
     void *mem;
     weir_config_default(&cfg);
     cfg.mtu = MTU;
+    cfg.max_mtu = (uint16_t)current_max_mtu;
     /* A is the server: its id travels on every client packet; the server -> client
      * direction uses a zero-length id. */
     cfg.local_cid_len = who == 0 ? 8 : 0;
@@ -180,7 +184,7 @@ static void try_send(side *s, uint32_t mode, uint32_t limit, uint32_t per_tick)
 
 static void pump(side *from, sim_link *link, uint64_t now)
 {
-    uint8_t buf[MTU];
+    uint8_t buf[SIM_PACKET_MAX];
     size_t n;
     while ((n = weir_emit(from->c, buf, sizeof buf, now)) > 0) CHECK(sim_link_push(link, now, buf, n) >= 0);
 }
@@ -200,6 +204,7 @@ static int run_scenario(const scenario *sc)
     uint32_t i, done = 0;
     weir_stats sa, sb;
     int before = check_failures;
+    current_max_mtu = sc->max_mtu;
     side_open(&a, 0);
     side_open(&b, 1);
     sim_link_init(&link_ab, &sc->link, sc->seed);
@@ -227,11 +232,11 @@ static int run_scenario(const scenario *sc)
     }
     weir_stats_get(a.c, &sa);
     weir_stats_get(b.c, &sb);
-    printf("%-16s t=%6.1fs  A: sent=%llu acked=%llu lost=%llu spurious=%llu payload=%llu srtt=%llums  "
+    printf("%-16s t=%6.1fs  A: sent=%llu acked=%llu lost=%llu spurious=%llu payload=%llu srtt=%llums mtu=%u  "
            "B: ordered=%u/%u refused=%u  A: unordered=%u/%u  link loss=%llu/%llu qdrop=%llu\n",
            sc->name, (double)now / 1e6, (unsigned long long)sa.packets_sent, (unsigned long long)sa.packets_acked,
            (unsigned long long)sa.packets_lost, (unsigned long long)sa.packets_lost_spurious,
-           (unsigned long long)sa.payload_bytes_sent, (unsigned long long)sa.smoothed_rtt_us / 1000,
+           (unsigned long long)sa.payload_bytes_sent, (unsigned long long)sa.smoothed_rtt_us / 1000, sa.mtu_in_use,
            b.delivered[WEIR_RELIABLE_ORDERED], N_ORDERED, b.nospace, a.delivered[WEIR_RELIABLE_UNORDERED],
            N_UNORDERED, (unsigned long long)link_ab.lost, (unsigned long long)link_ab.pushed,
            (unsigned long long)link_ab.queue_dropped);
@@ -266,6 +271,16 @@ static int run_scenario(const scenario *sc)
     /* a bandwidth limit shows up as queueing delay before the queue overflows: the rate
      * control keeps the queue short, so the link drops next to nothing */
     if (sc->link.bandwidth_bps) CHECK(link_ab.queue_dropped * 100 < link_ab.pushed);
+    /* the datagram size settles just under what the path carries, and never above it;
+     * random loss can look like a black hole and is allowed to fall back */
+    if (sc->max_mtu) {
+        uint32_t path = sc->link.max_datagram ? sc->link.max_datagram : sc->max_mtu;
+        CHECK(sa.mtu_in_use <= path);
+        if (sc->link.loss_permille == 0) CHECK(sa.mtu_in_use + 16 > path);
+        CHECK(sa.mtu_probes > 0);
+    } else {
+        CHECK_EQ(sa.mtu_in_use, MTU);
+    }
     CHECK_EQ(sa.bytes_sent, sa.payload_bytes_sent + sa.retransmit_bytes_sent + sa.header_bytes_sent +
                                 sa.ack_bytes_sent + sa.ping_bytes_sent + sa.padding_bytes_sent);
     /* Once the trailing probes for lost acks are done both sides report nothing pending
@@ -307,13 +322,16 @@ static int run_scenario(const scenario *sc)
 int main(void)
 {
     static const scenario scenarios[] = {
-        {"loss50", 1, {40000, 20000, 500, 0, 0}},
-        {"loss50-seed2", 2, {40000, 20000, 500, 0, 0}},
-        {"loss50-lan", 3, {1000, 500, 500, 0, 0}},
-        {"loss50-highrtt", 4, {150000, 50000, 500, 0, 0}},
-        {"loss30-bw2m", 5, {30000, 5000, 300, 2000000, 20000}},
-        {"reorder-only", 6, {40000, 20000, 0, 0, 0}},
-        {"lossless", 7, {40000, 0, 0, 0, 0}},
+        {"loss50", 1, {40000, 20000, 500, 0, 0, 0}, 0},
+        {"loss50-seed2", 2, {40000, 20000, 500, 0, 0, 0}, 0},
+        {"loss50-lan", 3, {1000, 500, 500, 0, 0, 0}, 0},
+        {"loss50-highrtt", 4, {150000, 50000, 500, 0, 0, 0}, 0},
+        {"loss30-bw2m", 5, {30000, 5000, 300, 2000000, 20000, 0}, 0},
+        {"reorder-only", 6, {40000, 20000, 0, 0, 0, 0}, 0},
+        {"lossless", 7, {40000, 0, 0, 0, 0, 0}, 0},
+        {"pmtu1500", 8, {40000, 0, 0, 0, 0, 0}, 1500},
+        {"pmtu-hole1300", 9, {40000, 20000, 0, 0, 0, 1300}, 1500},
+        {"loss50-pmtu", 10, {40000, 20000, 500, 0, 0, 1400}, 1500},
     };
     size_t i;
     uint64_t seed;

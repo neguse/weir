@@ -46,7 +46,7 @@ typedef struct weir_rt_udp_config {
     uint8_t bind_len;
     uint8_t dscp;    /* 0..63, set on every datagram; WAN may strip it */
     uint8_t ecn;     /* 1: mark datagrams ECT(0) and read marks on receive */
-    uint32_t mtu;    /* what weir_rt_mtu reports; 0 for 1200 */
+    uint32_t mtu;    /* largest datagram sent or received through it: the core's max_mtu. 0 for 1200 */
     uint32_t recv_buffer;
     uint32_t send_buffer;
 } weir_rt_udp_config;

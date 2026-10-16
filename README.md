@@ -117,6 +117,18 @@ unchanged, with the head-of-line blocking a stream brings. `weir_rt_server_pump`
 pcap-ng capture (datagrams inside synthetic IP + UDP headers, keys in a local block).
 Linux is tested; the Windows and BSD paths compile against the same sources but are not.
 
+## Path MTU
+
+`mtu` (1200) is the datagram size that always passes and the size messages are cut into.
+With `max_mtu` above it, the connection probes the path with padded PINGs, first at
+`max_mtu`, then by binary search between what passed and what did not, and emits datagrams
+as large as the last size that was acknowledged (`mtu_in_use`); a larger datagram packs
+more messages, the chunks themselves stay `mtu`-sized. Six large data datagrams lost in a
+row with none acknowledged drop the size back to `mtu`; a minute later the search starts
+again, riding on traffic, never waking an idle connection. Datagrams up to `max_mtu` are
+accepted; the runtime sets don't-fragment so that oversized probes vanish instead of being
+split.
+
 ## Keepalive and sleep
 
 With `keepalive_us` set, a PING goes out after that long without sending anything, so NAT
@@ -145,4 +157,4 @@ of band. The window bounds the sequence span in flight per lane and reliable mod
 
 ## Not yet
 
-PMTUD, Unity `DllImport` bindings. Windows and MSVC builds are untested.
+Unity `DllImport` bindings. Windows and MSVC builds are untested.

@@ -206,6 +206,21 @@ weir_rt *weir_rt_udp_open(const weir_rt_udp_config *cfg)
         if (v6) setsockopt(t->fd, IPPROTO_IPV6, IPV6_TCLASS, (const char *)&tos, sizeof tos);
         setsockopt(t->fd, IPPROTO_IP, IP_TOS, (const char *)&tos, sizeof tos); /* v4 peers of a dual-stack socket */
     }
+    /* Oversized datagrams must vanish, not fragment, or mtu probes would prove nothing. */
+#if defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DO)
+    {
+        int df = IP_PMTUDISC_DO;
+        setsockopt(t->fd, IPPROTO_IP, IP_MTU_DISCOVER, &df, sizeof df);
+#if defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_DO)
+        if (v6) {
+            int df6 = IPV6_PMTUDISC_DO;
+            setsockopt(t->fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &df6, sizeof df6);
+        }
+#endif
+    }
+#elif defined(IP_DONTFRAG)
+    setsockopt(t->fd, IPPROTO_IP, IP_DONTFRAG, (const char *)&one, sizeof one);
+#endif
 #ifndef _WIN32
     if (t->ecn) { /* read marks back; absent on platforms without the option */
 #ifdef IP_RECVTOS

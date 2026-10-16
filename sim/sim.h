@@ -15,6 +15,7 @@ typedef struct sim_link_config {
     uint32_t loss_permille; /* 0..1000 */
     uint64_t bandwidth_bps; /* 0 = unlimited */
     uint32_t queue_bytes;   /* bottleneck queue, tail-drop; only with bandwidth_bps > 0 */
+    uint32_t max_datagram;  /* larger datagrams vanish, as on a path with a smaller mtu; 0 = SIM_PACKET_MAX */
 } sim_link_config;
 
 typedef struct sim_packet {

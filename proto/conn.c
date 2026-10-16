@@ -29,6 +29,10 @@
 #define WEIR_LOSS_SIGNAL_PERMILLE 100
 #define WEIR_MIN_RTT_WINDOW_US 10000000 /* the path's base rtt is forgotten after this long */
 #define WEIR_REBIND_REPEATS 3           /* packets that carry REBIND after an address change */
+#define WEIR_PMTU_STEP 16               /* the search stops when the range is this narrow */
+#define WEIR_PMTU_RETRY_US 60000000     /* after a black hole, or to look for a larger path, probe again */
+#define WEIR_PMTU_PROBE_PINGS 3         /* a probe is given up after this many losses at one size */
+#define WEIR_PMTU_HOLE_LOSSES 6         /* large data datagrams lost in a row with none acknowledged */
 #define WEIR_SLEEP_MIN_US 10000000      /* a gap between calls this long is a sleep, if no timeout says sooner */
 
 enum { CH_FREE = 0, CH_QUEUED = 1, CH_INFLIGHT = 2 };
@@ -79,6 +83,7 @@ typedef struct sent {
     uint32_t ref_count;
     uint32_t bytes;
     uint8_t state;
+    uint8_t probe; /* an mtu probe: its fate sets the search range */
 } sent;
 
 typedef struct tsample {
@@ -229,6 +234,16 @@ struct weir_conn {
     uint64_t rebind_gen;      /* sent: numbers each address change so repeats are told apart */
     uint64_t rebind_seen;     /* received: the last generation acted on */
 
+    /* path mtu discovery: binary search between what passed and what did not */
+    uint32_t pmtu;
+    uint32_t pmtu_lo;
+    uint32_t pmtu_hi;
+    uint32_t pmtu_probe_size;
+    uint32_t pmtu_fails;
+    uint64_t pmtu_probe_pn; /* probe in flight, or WEIR_NO_TIME */
+    uint64_t pmtu_next;     /* when to probe next, WEIR_NO_TIME when the search is over */
+    uint32_t pmtu_hole;     /* large data datagrams lost since one was acknowledged */
+
     uint8_t *rbuf;
     uint32_t rbuf_cap;
     uint32_t rbuf_head;
@@ -270,6 +285,7 @@ static uint64_t umax(uint64_t a, uint64_t b) { return a > b ? a : b; }
 static uint64_t umin(uint64_t a, uint64_t b) { return a < b ? a : b; }
 static int64_t pace_cap(const weir_conn *c);
 static void set_pto_timer(weir_conn *c);
+static sent *sent_at(weir_conn *c, uint32_t i);
 
 static uint32_t header_max(const weir_config *cfg) { return 1u + cfg->remote_cid_len + 4u; }
 
@@ -279,6 +295,7 @@ static bool compute_layout(const weir_config *cfg, layout *L)
     uint32_t i;
     if (cfg->local_cid_len > WEIR_CID_MAX || cfg->remote_cid_len > WEIR_CID_MAX) return false;
     if (cfg->mtu < WEIR_MIN_MTU) return false;
+    if (cfg->max_mtu && cfg->max_mtu < cfg->mtu) return false;
     if (cfg->send_bytes == 0 || cfg->recv_bytes == 0 || cfg->max_messages == 0 || cfg->reliable_window == 0 ||
         cfg->max_chunks == 0 || cfg->max_sent_packets < 2 || cfg->max_sent_refs == 0 || cfg->max_recv_messages == 0)
         return false;
@@ -296,7 +313,7 @@ static bool compute_layout(const weir_config *cfg, layout *L)
     for (i = 0; i < cfg->lane_count; i++)
         if (cfg->lane_weight[i] == 0) return false;
     L->scratch = o;
-    o += ALIGN16(cfg->mtu);
+    o += ALIGN16(cfg->max_mtu > cfg->mtu ? cfg->max_mtu : cfg->mtu);
     L->sbuf = o;
     o += ALIGN16(cfg->send_bytes);
     L->msgs = o;
@@ -435,7 +452,62 @@ weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uin
     c->last_call_time = now_us;
     c->ka_interval = cfg->keepalive_us;
     c->ka_pn = WEIR_NO_TIME;
+    c->pmtu = cfg->mtu;
+    c->pmtu_lo = cfg->mtu;
+    c->pmtu_hi = cfg->max_mtu > cfg->mtu ? cfg->max_mtu : cfg->mtu;
+    c->pmtu_probe_size = c->pmtu_hi; /* the first probe tries the maximum: usually it passes */
+    c->pmtu_probe_pn = WEIR_NO_TIME;
+    c->pmtu_next = cfg->max_mtu > cfg->mtu ? 0 : WEIR_NO_TIME;
     return c;
+}
+
+/* ---- path mtu ---- */
+
+static uint32_t max_accept(const weir_conn *c) { return c->cfg.max_mtu > c->cfg.mtu ? c->cfg.max_mtu : c->cfg.mtu; }
+
+static void pmtu_plan(weir_conn *c, uint64_t now)
+{
+    if (c->pmtu_hi - c->pmtu_lo < WEIR_PMTU_STEP) { /* settled: look again later for a larger path */
+        c->pmtu_next = c->pmtu < c->cfg.max_mtu ? now + WEIR_PMTU_RETRY_US : WEIR_NO_TIME;
+        c->pmtu_lo = c->pmtu;
+        c->pmtu_hi = c->cfg.max_mtu;
+        c->pmtu_probe_size = c->cfg.max_mtu;
+        return;
+    }
+    c->pmtu_probe_size = (c->pmtu_lo + c->pmtu_hi + 1) / 2;
+    c->pmtu_next = now;
+}
+
+static void pmtu_probe_result(weir_conn *c, uint32_t size, bool passed, uint64_t now)
+{
+    c->pmtu_probe_pn = WEIR_NO_TIME;
+    if (passed) {
+        c->pmtu = size;
+        c->pmtu_lo = size;
+        c->pmtu_fails = 0;
+    } else if (++c->pmtu_fails < WEIR_PMTU_PROBE_PINGS) {
+        c->pmtu_next = now; /* the same size again: one loss proves little */
+        return;
+    } else {
+        c->pmtu_hi = size - 1;
+        c->pmtu_fails = 0;
+    }
+    pmtu_plan(c, now);
+}
+
+/* Data in large datagrams stopped getting through (probes alone prove nothing: their
+ * loss is the search at work): back to the size that always passes. */
+static void pmtu_black_hole(weir_conn *c, uint64_t now)
+{
+    c->pmtu_hole = 0;
+    if (c->pmtu == c->cfg.mtu) return;
+    c->pmtu = c->cfg.mtu;
+    c->pmtu_lo = c->cfg.mtu;
+    c->pmtu_hi = c->cfg.max_mtu;
+    c->pmtu_probe_size = c->cfg.max_mtu;
+    c->pmtu_fails = 0;
+    c->pmtu_probe_pn = WEIR_NO_TIME;
+    c->pmtu_next = now + WEIR_PMTU_RETRY_US;
 }
 
 /* ---- keepalive ---- */
@@ -490,6 +562,7 @@ static void conn_resume(weir_conn *c, uint64_t now)
     c->loss_timer = WEIR_NO_TIME;
     c->ka_due = c->cfg.keepalive_us > 0; /* the binding is probably gone: say hello now */
     c->pto_count = 0;
+    if (c->cfg.max_mtu > c->cfg.mtu && c->pmtu_probe_pn == WEIR_NO_TIME) c->pmtu_next = now; /* new path, maybe */
 }
 
 void weir_conn_resume(weir_conn *c, uint64_t now_us)
@@ -1080,6 +1153,7 @@ static void sent_push(weir_conn *c, uint64_t pn, uint64_t now, uint64_t ref_firs
     s->ref_count = ref_count;
     s->bytes = bytes;
     s->state = state;
+    s->probe = 0;
     c->sent_count++;
 }
 
@@ -1099,6 +1173,11 @@ static void packet_resolved(weir_conn *c, sent *s, bool acked)
     s->state = acked ? PK_DONE : PK_LOST;
     c->inflight_ae--;
     c->inflight_bytes -= s->bytes;
+    if (s->probe && s->pn == c->pmtu_probe_pn) pmtu_probe_result(c, s->bytes, acked, s->time_sent);
+    if (!s->probe && s->bytes > c->cfg.mtu) { /* large data: lost in a row means the path shrank */
+        if (acked) c->pmtu_hole = 0;
+        else if (++c->pmtu_hole >= WEIR_PMTU_HOLE_LOSSES) pmtu_black_hole(c, s->time_sent);
+    }
     resolve_refs(c, s, acked);
     if (acked) {
         c->st.packets_acked++;
@@ -1113,6 +1192,10 @@ static void packet_resolved(weir_conn *c, sent *s, bool acked)
 static void packet_spurious(weir_conn *c, sent *s, uint64_t now)
 {
     s->state = PK_DONE;
+    if (s->probe && s->bytes > c->pmtu) { /* the probe did get through after all */
+        c->pmtu = s->bytes;
+        c->pmtu_lo = s->bytes;
+    }
     resolve_refs(c, s, true);
     c->st.packets_lost_spurious++;
     trace(c, WEIR_TR_LOST, now, s->pn, 1);
@@ -1284,7 +1367,9 @@ static void forget_inflight(weir_conn *c, uint64_t now)
     uint32_t i;
     for (i = 0; i < c->sent_count; i++) {
         sent *s = sent_at(c, i);
-        if (s->state == PK_INFLIGHT) s->state = PK_DONE;
+        if (s->state != PK_INFLIGHT) continue;
+        s->state = PK_DONE;
+        if (s->probe && s->pn == c->pmtu_probe_pn) pmtu_probe_result(c, s->bytes, false, now); /* unanswered: too big */
     }
     c->inflight_ae = 0;
     c->inflight_bytes = 0;
@@ -1533,6 +1618,48 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
     have_data = any_data(c) || c->probe_pending > 0;
     ack_due = c->ack_pending && c->ack_timer <= now;
     pace_refill(c, now);
+    if (c->pmtu_next <= now && c->pmtu_probe_pn == WEIR_NO_TIME && c->has_acked && c->pace_credit > 0 &&
+        cap >= c->pmtu_probe_size && sent_make_room(c, now)) {
+        /* an mtu probe: PING and padding alone, so its loss costs nothing but itself */
+        size_t want;
+        pn = c->next_pn;
+        pn_len = weir_pn_len(pn, c->has_acked, c->largest_acked);
+        hdr = 1u + c->cfg.remote_cid_len + pn_len;
+        out[0] = (uint8_t)(WEIR_FIRST_SHORT | (pn_len - 1));
+        memcpy(out + 1, c->cfg.remote_cid, c->cfg.remote_cid_len);
+        weir_pn_write(out + hdr - pn_len, pn, pn_len);
+        pos = hdr;
+        out[pos++] = WEIR_FR_PING;
+        out[pos++] = 0;
+        want = c->pmtu_probe_size - WEIR_TAG - pos - 3;
+        out[pos++] = WEIR_FR_PADDING;
+        pos += weir_varint_write(out + pos, 2, want);
+        memset(out + pos, 0, want);
+        pos += want;
+        packet_nonce(nonce, pn);
+        c->crypto.seal(c->crypto.ctx, c->cfg.send_key, nonce, out, hdr, out + hdr, pos - hdr, out + hdr, out + pos);
+        pos += WEIR_TAG;
+        c->next_pn++;
+        if (c->inflight_ae == 0) c->waiting_since = now;
+        sent_push(c, pn, now, c->ref_head, 0, (uint32_t)pos, PK_INFLIGHT);
+        c->sent[(c->sent_tail + c->sent_count - 1) % c->sent_cap].probe = 1;
+        c->inflight_ae++;
+        c->inflight_bytes += (uint32_t)pos;
+        c->last_ae_sent = now;
+        set_pto_timer(c);
+        c->pace_credit -= (int64_t)pos;
+        c->pmtu_probe_pn = pn;
+        c->pmtu_next = WEIR_NO_TIME; /* until this one is resolved */
+        c->last_send_time = now;
+        c->st.packets_sent++;
+        c->st.mtu_probes++;
+        c->st.bytes_sent += pos;
+        c->st.ping_bytes_sent += 2;
+        c->st.padding_bytes_sent += want;
+        c->st.header_bytes_sent += pos - 2 - want;
+        trace(c, WEIR_TR_SENT, now, pn, pos);
+        return pos;
+    }
     if (have_data && !c->probes_pending && c->pace_credit <= 0) {
         have_data = false; /* data waits for the pacer; acks and probes do not */
         paced_out = true;
@@ -1552,7 +1679,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         }
     }
     if (have_data && (!sent_make_room(c, now) || refs_full(c))) have_data = false;
-    limit = c->cfg.mtu - WEIR_TAG;
+    limit = (cap < c->pmtu ? (uint32_t)cap : c->pmtu) - WEIR_TAG;
     pn = c->next_pn;
     pn_len = weir_pn_len(pn, c->has_acked, c->largest_acked);
     out[0] = (uint8_t)(WEIR_FIRST_SHORT | (pn_len - 1));
@@ -1698,7 +1825,7 @@ uint64_t weir_next_timeout(const weir_conn *c)
     if (c->ka_due || c->rebind_pending) return 0;
     t = umin(t, umin(c->ack_timer, umin(c->loss_timer, c->pto_timer)));
     t = umin(t, umin(ka_timer(c), idle_deadline(c)));
-    return t;
+    return t; /* mtu probes ride on traffic: they never wake an idle connection */
 }
 
 /* ---- receive side ---- */
@@ -1802,8 +1929,8 @@ static int handle_msg(weir_conn *c, uint8_t type, const uint8_t *body, size_t le
         body += n;
         len -= n;
         if (count < 2 || count > WEIR_MAX_FRAGMENTS || index >= count || len == 0) return -1;
-        /* fragments never exceed the sender's mtu, which peers share for now */
-        if (total > count * c->cfg.mtu) return -1;
+        /* a fragment is at most a datagram; peers agree on the datagram bound */
+        if (total > count * max_accept(c)) return -1;
     }
     if (len > UINT32_MAX) return -1;
 
@@ -1883,7 +2010,7 @@ int weir_recv_ecn(weir_conn *c, const void *datagram, size_t len, uint64_t now, 
     bool ack_eliciting = false, ack_seen = false, closing = false, rebound = false;
     if (!c || !datagram) return WEIR_E_INVALID;
     c->st.bytes_received += len;
-    if (len < 1 || len > c->cfg.mtu || conn_over(c)) goto drop;
+    if (len < 1 || len > max_accept(c) || conn_over(c)) goto drop;
     note_call(c, now);
     first = in[0];
     if ((first & WEIR_FIRST_SHORT_MASK) != WEIR_FIRST_SHORT || (first & WEIR_FIRST_KEY_PHASE)) goto drop;
@@ -2029,4 +2156,5 @@ void weir_stats_get(const weir_conn *c, weir_stats *out)
     out->latest_rtt_us = c->latest_rtt;
     out->queued_bytes = c->queued_bytes;
     out->keepalive_interval_us = (uint32_t)c->ka_interval;
+    out->mtu_in_use = c->pmtu;
 }

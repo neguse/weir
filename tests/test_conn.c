@@ -1281,8 +1281,98 @@ static void test_sleep_resume(void)
     pair_close(&p);
 }
 
+/* Pumps with buffers large enough for probes; drops datagrams above path_max. */
+static int pump_mtu(pair *p, uint32_t path_max)
+{
+    uint8_t buf[1500];
+    size_t n;
+    int moved = 0;
+    while ((n = weir_emit(p->a, buf, sizeof buf, p->now)) > 0) {
+        if (n <= path_max) CHECK_EQ(weir_recv(p->b, buf, n, p->now), WEIR_OK);
+        moved++;
+    }
+    while ((n = weir_emit(p->b, buf, sizeof buf, p->now)) > 0) {
+        if (n <= path_max) CHECK_EQ(weir_recv(p->a, buf, n, p->now), WEIR_OK);
+        moved++;
+    }
+    return moved;
+}
+
+static void run_mtu(pair *p, uint64_t duration_us, uint32_t path_max)
+{
+    uint64_t end = p->now + duration_us;
+    while (p->now < end) {
+        p->now += 1000;
+        pump_mtu(p, path_max);
+    }
+}
+
+/* Probes raise the datagram size to what the path carries; a black hole drops it back. */
+static void test_pmtud(void)
+{
+    pair p;
+    weir_config ca, cb;
+    weir_stats st;
+    uint8_t payload[100], buf[1500];
+    size_t n, i;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.max_mtu = cb.max_mtu = 1500;
+    ca.keepalive_us = cb.keepalive_us = 50000; /* steady acks let losses be seen without probe timeouts */
+    pair_open_cfg(&p, &ca, &cb);
+    weir_stats_get(p.a, &st);
+    CHECK_EQ(st.mtu_in_use, MTU);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "hi", 2, 1), WEIR_OK);
+    run_mtu(&p, 100000, 1500);
+    weir_stats_get(p.a, &st);
+    CHECK_EQ(st.mtu_in_use, 1500);
+    CHECK(st.mtu_probes >= 1);
+    CHECK_EQ(st.packets_lost, 0);
+    memset(payload, 9, sizeof payload);
+    /* messages are cut at mtu, so a larger datagram packs more of them */
+    for (i = 0; i < 40; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, 2 + i), WEIR_OK);
+    n = weir_emit(p.a, buf, sizeof buf, p.now);
+    CHECK(n > MTU);
+    CHECK_EQ(weir_recv(p.b, buf, n, p.now), WEIR_OK);
+    run_mtu(&p, 100000, 1500);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 41);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 41);
+    /* a smaller buffer from the caller caps the datagram without disturbing anything */
+    for (i = 0; i < 40; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, 100 + i), WEIR_OK);
+    run(&p, 100000);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 40);
+    weir_stats_get(p.a, &st);
+    CHECK_EQ(st.mtu_in_use, 1500);
+    pair_close(&p);
+
+    /* the path only carries 1300: the search settles just under it */
+    pair_open_cfg(&p, &ca, &cb);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "hi", 2, 1), WEIR_OK);
+    run_mtu(&p, 6000000, 1300);
+    weir_stats_get(p.a, &st);
+    CHECK(st.mtu_in_use <= 1300);
+    CHECK(st.mtu_in_use > 1300 - 16);
+    CHECK(st.mtu_probes >= 4);
+    for (i = 0; i < 40; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, 2 + i), WEIR_OK);
+    run_mtu(&p, 500000, 1300);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 41);
+    /* then the path shrinks under 1200: large data datagrams vanish until three losses in a
+     * row bring the size back to mtu, which always passes */
+    for (i = 0; i < 40; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, 100 + i), WEIR_OK);
+    run_mtu(&p, 5000000, MTU);
+    weir_stats_get(p.a, &st);
+    CHECK_EQ(st.mtu_in_use, MTU);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 40);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 81);
+    pair_close(&p);
+    /* configuration: max_mtu below mtu is refused */
+    ca.max_mtu = MTU - 1;
+    CHECK_EQ(weir_conn_size(&ca), 0);
+}
+
 int main(void)
 {
+    test_pmtud();
     test_keepalive();
     test_keepalive_learning();
     test_idle_timeout();
