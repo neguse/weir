@@ -154,6 +154,7 @@ struct weir_conn {
     msg *msgs;
     uint32_t msg_cap;
     uint32_t msg_free;
+    uint32_t msg_free_count;
     uint32_t msg_live_head;
     uint32_t msg_live_tail;
     chunk *chunks;
@@ -477,6 +478,7 @@ weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uin
     c->msg_cap = cfg->max_messages;
     for (i = 0; i < c->msg_cap; i++) c->msgs[i].next = i + 1 < c->msg_cap ? i + 1 : WEIR_NONE;
     c->msg_free = 0;
+    c->msg_free_count = c->msg_cap;
     c->msg_live_head = c->msg_live_tail = WEIR_NONE;
     for (i = 0; i < WEIR_LANES_MAX; i++) {
         lane *l = &c->lanes[i];
@@ -999,6 +1001,7 @@ static void msg_finish(weir_conn *c, uint32_t mi, uint32_t ev_type)
     if (m->slot != 0 && *slot_ref(c, m) == mi) *slot_ref(c, m) = WEIR_NONE;
     m->next = c->msg_free;
     c->msg_free = mi;
+    c->msg_free_count++;
     if (c->msg_live_head == WEIR_NONE) c->sbuf_head = 0;
 }
 
@@ -1410,10 +1413,48 @@ static void budget_spend(weir_conn *c, uint64_t bytes)
     c->budget_probe = c->budget_probe > b ? c->budget_probe - b : 0;
 }
 
+/* What the ring of outgoing messages spans, from the oldest alive to the newest: the room of
+ * those that have gone in between is not free yet. */
+static uint32_t sbuf_span(const weir_conn *c)
+{
+    uint32_t tail;
+    if (c->msg_live_head == WEIR_NONE) return 0;
+    tail = c->msgs[c->msg_live_head].buf_off;
+    return c->sbuf_head >= tail ? c->sbuf_head - tail : c->sbuf_cap - tail + c->sbuf_head;
+}
+
+/* A resource that counts messages is worth as many bytes as those in the buffer hold on average.
+ * With less than a quarter used, they say little about the next ones and nothing is short. */
+static int64_t room_within(int64_t room, uint64_t cap, uint64_t used, uint64_t mean_len)
+{
+    int64_t left = ((int64_t)(cap * 7 / 8) - (int64_t)used) * (int64_t)mean_len;
+    return 4 * used > cap && left < room ? left : room;
+}
+
+/* What weir_send can still take, short of what stays free for messages the application sends
+ * whatever the budget says: a quarter of the buffer, an eighth of what counts messages. */
+static int64_t send_room(const weir_conn *c)
+{
+    int64_t room = (int64_t)c->sbuf_cap * 3 / 4 - (int64_t)sbuf_span(c);
+    uint32_t msgs = c->msg_cap - c->msg_free_count, chunks = c->chunk_cap - c->chunk_free_count, i, k;
+    if (msgs == 0) return room;
+    room = room_within(room, c->msg_cap, msgs, c->queued_bytes / msgs);
+    room = room_within(room, c->chunk_cap, chunks, c->queued_bytes / chunks);
+    for (i = 0; i < c->cfg.lane_count; i++)
+        for (k = 0; k < 2; k++) {
+            const lane *l = &c->lanes[i];
+            if (l->mode_head[k] == WEIR_NONE) continue;
+            room = room_within(room, c->cfg.reliable_window,
+                               l->next_seq[WEIR_RELIABLE_UNORDERED + k] - c->msgs[l->mode_head[k]].seq,
+                               c->queued_bytes / msgs);
+        }
+    return room;
+}
+
 void weir_budget_get(weir_conn *c, uint64_t now_us, weir_budget *out)
 {
     uint64_t eff_num, eff_den;
-    int64_t safe, probe, room;
+    int64_t safe, probe, room, fits;
     if (!out) return;
     out->safe_bytes = out->probe_bytes = 0;
     if (!c || conn_over(c) || c->close_pending) return;
@@ -1432,6 +1473,8 @@ void weir_budget_get(weir_conn *c, uint64_t now_us, weir_budget *out)
      * delay it is, half of it all has to leave. */
     room = (int64_t)inflight_cap(c, c->budget_gap) / (c->trial == TRIAL_LEAVING || c->trial == TRIAL_DELAY ? 2 : 1);
     room = (room - (int64_t)c->inflight_bytes) * (int64_t)eff_num / (int64_t)eff_den - (int64_t)c->unsent_bytes;
+    fits = send_room(c);
+    if (room > fits) room = fits;
     if (room < 0) room = 0;
     if (safe > room) safe = room;
     if (probe > room - safe) probe = room - safe;
@@ -1866,6 +1909,7 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
     mi = c->msg_free;
     m = &c->msgs[mi];
     c->msg_free = m->next;
+    c->msg_free_count--;
     m->tag = d->tag;
     m->seq = d->mode == WEIR_UNRELIABLE ? 0 : l->next_seq[d->mode]++;
     m->deadline = d->deadline_us;

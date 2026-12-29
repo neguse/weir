@@ -96,8 +96,9 @@ typedef struct weir_config {
     uint16_t max_mtu;     /* above mtu: probe the path with padded PINGs up to this size and emit
                              datagrams that large once one was acknowledged (DPLPMTUD). Datagrams up
                              to this size are accepted. 0: no probing */
-    uint32_t send_bytes;        /* outgoing message buffer */
-    uint32_t recv_bytes;        /* incoming message buffer */
+    uint32_t send_bytes;        /* outgoing message buffer, given back in the order it was filled.
+                                   The budget fills three quarters */
+    uint32_t recv_bytes;        /* incoming message buffer: no less than the peer's send_bytes */
     uint32_t max_messages;      /* outgoing messages alive at once, all modes */
     uint32_t reliable_window;   /* per lane and reliable mode: sequence span allowed in flight on send
                                    and buffered on receive. Peers must use the same value. */
@@ -255,7 +256,9 @@ WEIR_API void weir_stats_get(const weir_conn *c, weir_stats *out);
 /* Bytes the application may hand to weir_send since the last call: safe is what the
  * network has carried without queueing, probe is what it may try on top. Both are
  * payload bytes, header, tag and ack overhead already taken off. Probe is zero at
- * max_rate_bps. Both are zero while more awaits its ack than the safe rate accounts for. */
+ * max_rate_bps. Both are zero while more awaits its ack than the safe rate accounts for,
+ * and stay within what weir_send can take without using up the room for what is sent
+ * whatever the budget says. */
 typedef struct weir_budget {
     uint32_t safe_bytes;
     uint32_t probe_bytes;

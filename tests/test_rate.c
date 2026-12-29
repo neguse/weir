@@ -46,6 +46,8 @@ typedef struct app {
     int heedless;        /* sends its demand whatever the budget says */
     uint32_t updates;    /* bytes of state update in a frame besides, whatever the budget says */
     int unreliable;      /* sends nothing again */
+    uint32_t msg_bytes;  /* the messages all but the updates go in; 0: MSG_BYTES */
+    uint32_t max_chunks; /* of its connection; 0: the default */
 } app;
 
 typedef struct result {
@@ -58,17 +60,20 @@ typedef struct result {
     uint64_t sent;          /* packets, over the whole run */
     uint64_t overflow;      /* of these, dropped by the bottleneck */
     uint64_t digest;        /* of the size and time of each */
+    uint32_t refused;       /* messages weir_send did not take */
+    uint32_t offered;       /* safe bytes, at the last reading */
 } result;
 
 /* C99 has no aligned_alloc; over-allocate and keep the original pointer for free(). */
-static weir_conn *open_side(uint8_t who, uint64_t start_bps, void **raw)
+static weir_conn *open_side(uint8_t who, const app *a, void **raw)
 {
     weir_config cfg;
     size_t size;
     uint8_t *p;
     weir_config_default(&cfg);
     cfg.mtu = MTU;
-    cfg.initial_rate_bps = start_bps;
+    cfg.initial_rate_bps = a->start_bps;
+    if (a->max_chunks) cfg.max_chunks = a->max_chunks;
     memset(cfg.send_key, who, 32);
     memset(cfg.recv_key, who ^ 1u, 32);
     size = weir_conn_size(&cfg);
@@ -77,27 +82,31 @@ static weir_conn *open_side(uint8_t who, uint64_t start_bps, void **raw)
     return p ? weir_conn_init((void *)(((uintptr_t)p + 15u) & ~(uintptr_t)15u), size, &cfg, 0) : NULL;
 }
 
-static void app_frame(weir_conn *c, const app *a, uint64_t now)
+static int send_message(weir_conn *c, uint32_t mode, size_t len)
 {
     static const uint8_t payload[MSG_BYTES];
+    weir_msg m;
+    memset(&m, 0, sizeof m);
+    m.mode = mode;
+    return weir_send(c, &m, payload, len) == WEIR_OK;
+}
+
+static void app_frame(weir_conn *c, const app *a, uint64_t now, result *r)
+{
     uint64_t left = a->demand_bps ? a->demand_bps / 8 * FRAME_US / 1000000 : UINT64_MAX;
+    size_t len = a->msg_bytes ? a->msg_bytes : MSG_BYTES;
     weir_budget b = {0, 0};
     uint32_t i;
-    if (a->updates) {
-        weir_msg m;
-        memset(&m, 0, sizeof m);
-        m.mode = WEIR_UNRELIABLE_SEQUENCED;
-        weir_send(c, &m, payload, a->updates);
-    }
+    if (a->updates && !send_message(c, WEIR_UNRELIABLE_SEQUENCED, a->updates)) r->refused++;
     for (i = 0; i < a->reads; i++) weir_budget_get(c, now, &b);
+    r->offered = b.safe_bytes;
     if (!a->heedless && left > (uint64_t)b.safe_bytes + b.probe_bytes) left = (uint64_t)b.safe_bytes + b.probe_bytes;
-    while (left > 0) {
-        size_t len = left < MSG_BYTES ? (size_t)left : MSG_BYTES;
-        weir_msg m;
-        memset(&m, 0, sizeof m);
-        m.mode = a->unreliable ? WEIR_UNRELIABLE : WEIR_RELIABLE_UNORDERED;
-        if (weir_send(c, &m, payload, len) != WEIR_OK) break;
-        left -= len;
+    for (; left > 0; left -= len) {
+        if (len > left) len = (size_t)left;
+        if (!send_message(c, a->unreliable ? WEIR_UNRELIABLE : WEIR_RELIABLE_UNORDERED, len)) {
+            r->refused++;
+            break;
+        }
     }
 }
 
@@ -139,7 +148,7 @@ static result run(const char *name, const path *p, const app *a)
     sim_link_config cfg;
     result r;
     void *raw_a, *raw_b;
-    weir_conn *ca = open_side(0, a->start_bps, &raw_a), *cb = open_side(1, a->start_bps, &raw_b);
+    weir_conn *ca = open_side(0, a, &raw_a), *cb = open_side(1, a, &raw_b);
     uint64_t now, run_us = p->run_us ? p->run_us : RUN_US, last_arrival = 0, rng = 1, samples = 0, got;
     uint32_t other_head = 0, other_n = 0;
     uint8_t buf[SIM_PACKET_MAX];
@@ -174,7 +183,7 @@ static result run(const char *name, const path *p, const app *a)
             CHECK(sim_link_push(&line, now, buf, OTHER_BYTES) >= 0);
             other_due[(other_head + other_n) % SIM_LINK_CAPACITY] = line.busy_until_us + 2 * DELAY_US;
         }
-        if (now % FRAME_US == 0) app_frame(ca, a, now);
+        if (now % FRAME_US == 0) app_frame(ca, a, now, &r);
         while ((n = weir_emit(ca, buf, sizeof buf, now)) > 0) {
             r.overflow -= line.queue_dropped;
             CHECK(sim_link_push(&line, now, buf, n) >= 0);
@@ -211,10 +220,11 @@ static result run(const char *name, const path *p, const app *a)
     r.safe_bps /= samples;
     r.got_bps = r.got_bps * 1000 / (samples * TICK_US / 1000);
     printf("%-35s safe=%5llu kbps (at most %5llu) got=%5llu kbps wait=%4llu ms sent=%5llu overflow=%llu "
-           "loss=%u/1000\n",
+           "loss=%u/1000 refused=%u\n",
            name, (unsigned long long)r.safe_bps / 1000, (unsigned long long)r.safe_max_bps / 1000,
            (unsigned long long)r.got_bps / 1000, (unsigned long long)r.wait_us / 1000, (unsigned long long)r.sent,
-           (unsigned long long)r.overflow, r.loss_permille);
+           (unsigned long long)r.overflow, r.loss_permille, r.refused);
+    if (!a->heedless) CHECK_EQ(r.refused, 0); /* on any path: what is offered is taken, and the updates besides */
     free(raw_a);
     free(raw_b);
     return r;
@@ -396,6 +406,30 @@ static void test_the_budget_returns_when_the_path_does(void)
     CHECK(r.safe_max_bps >= LINK_BPS / 2);
 }
 
+/* run() looks at that on every path. On this one, what waits for a late resend uses up one thing
+ * after the other: bytes, the reliable window, messages, chunks. */
+static void test_nothing_within_the_budget_is_refused(void)
+{
+    static const path p = {.queue_ms = 200, .jitter_us = 60000, .loss_permille = 50};
+    app a = both;
+    run("late resends, both", &p, &a);
+    a.msg_bytes = 100;
+    run("late resends, both, small messages", &p, &a);
+    a.unreliable = 1;
+    run("losses, both, small messages", &p, &a);
+    a = both;
+    a.max_chunks = 64;
+    run("late resends, both, few chunks", &p, &a);
+}
+
+static void test_a_few_tiny_messages_do_not_close_the_budget(void)
+{
+    static const path p = {.queue_ms = 200};
+    static const app tiny = {.start_bps = LINK_BPS / 2, .demand_bps = 8, .reads = 1, .updates = 4};
+    result r = run("tiny updates", &p, &tiny);
+    CHECK(r.offered >= LINK_BPS / 2 / 8 * (FRAME_US / 1000) / 1000 * 3 / 4);
+}
+
 static void test_reading_the_budget_changes_nothing_sent(void)
 {
     static const path p = {.queue_ms = 100, .other_window = 60, .other_bursts = 1};
@@ -435,6 +469,8 @@ int main(void)
     test_a_shallow_queue_bounds_the_budget();
     test_a_path_that_stops_losing_is_not_taken_for_lossy();
     test_the_budget_returns_when_the_path_does();
+    test_nothing_within_the_budget_is_refused();
+    test_a_few_tiny_messages_do_not_close_the_budget();
     test_reading_the_budget_changes_nothing_sent();
     test_reading_twice_a_frame_costs_nothing();
     return check_done("test_rate");
