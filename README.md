@@ -207,7 +207,9 @@ With `max_mtu` above it, the connection probes the path with padded PINGs, first
 `max_mtu`, then by binary search between what passed and what did not, and emits datagrams
 as large as the last size that was acknowledged (`mtu_in_use`). Messages are cut into
 chunks at the size in use when sent; fragments carry byte offsets, so when the path
-shrinks a queued chunk is re-cut and the receiver merges whatever ranges arrive. Six large data datagrams lost in a
+shrinks a queued chunk is re-cut and the receiver merges whatever ranges arrive. With no
+chunk free for the rest, only the part that fits goes, and the rest once that has arrived.
+Six large data datagrams lost in a
 row with none acknowledged drop the size back to `mtu`; a minute later the search starts
 again, riding on traffic, never waking an idle connection. After a second timeout in a row
 the probes are no larger than `mtu`, so a connection with nothing but large datagrams on

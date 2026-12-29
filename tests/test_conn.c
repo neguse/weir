@@ -1916,6 +1916,148 @@ static void test_small_probe_leaves_unreliable_whole(void)
     pair_close(&p);
 }
 
+/* The path shrinks while every chunk is in use, sent or not, and none is free to split one into: all of it arrives. */
+static void test_path_shrinks_with_all_chunks_in_use(void)
+{
+    static uint8_t m[16000];
+    pair p;
+    weir_event ev[8];
+    size_t n, k, got = 0;
+    int sent = 0;
+    for (k = 0; k < sizeof m; k++) m[k] = (uint8_t)(k * 7 + (k >> 8));
+    pair_open_grown(&p, 40);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, sizeof m, 2), WEIR_OK);
+    lose_first_probes(&p);
+    while (send1(p.a, WEIR_RELIABLE_ORDERED, m, 1280, 2) == WEIR_OK) sent++;
+    CHECK(sent >= 25); /* one chunk each */
+    run_mtu(&p, 10000000, MTU);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1 + sent);
+    while ((n = weir_poll(p.b, ev, 8)) > 0)
+        for (k = 0; k < n; k++, got++) {
+            CHECK_EQ(ev[k].length, got == 0 ? sizeof m : 1280);
+            CHECK(memcmp(weir_recv_base(p.b) + ev[k].offset, m, ev[k].length) == 0);
+        }
+    CHECK_EQ(got, 1 + (size_t)sent);
+    pair_close(&p);
+}
+
+/* However a chunk is cut, each byte is unsent until it first goes, and only that trip is not overhead. */
+static void test_cut_chunks_count_each_byte_once(void)
+{
+    static const uint8_t m[1280];
+    static const uint32_t max_chunks[2] = {2, 2048}; /* the rest waits for the first part, or goes on its own */
+    pair p;
+    weir_stats st;
+    weir_signals sg;
+    uint8_t pk[1500];
+    size_t n;
+    int i, k;
+    for (k = 0; k < 2; k++) {
+        pair_open_grown(&p, max_chunks[k]);
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, sizeof m, 2), WEIR_OK);
+        lose_first_probes(&p);
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, sizeof m, 2), WEIR_OK);
+        n = weir_emit(p.a, pk, sizeof pk, p.now);
+        weir_signals_get(p.a, &sg);
+        CHECK(n <= MTU && sg.unsent_bytes >= sizeof m - n); /* what did not fit */
+        for (i = 0; i < 1000; i++) {
+            run_mtu(&p, 1000, MTU);
+            weir_stats_get(p.a, &st);
+            weir_signals_get(p.a, &sg);
+            CHECK_EQ(st.payload_bytes_sent + sg.unsent_bytes, 2 + 2 * sizeof m);
+        }
+        CHECK_EQ(sg.unsent_bytes, 0);
+        pair_close(&p);
+    }
+}
+
+/* A chunk that another was split into is not free for a message. */
+static void test_split_takes_a_chunk(void)
+{
+    static const uint8_t m[1280];
+    pair p;
+    uint8_t pk[1500];
+    pair_open_grown(&p, 2);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, sizeof m, 2), WEIR_OK);
+    lose_first_probes(&p);
+    CHECK(weir_emit(p.a, pk, sizeof pk, p.now) > 0);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, 1, 2), WEIR_E_NOSPACE);
+    pair_close(&p);
+}
+
+/* Datagram pk reaches p->b, and its ack p->a. */
+static void deliver_with_ack(pair *p, const uint8_t *pk, size_t len)
+{
+    uint8_t back[1500];
+    size_t n;
+    CHECK_EQ(weir_recv(p->b, pk, len, p->now), WEIR_OK);
+    if (weir_next_timeout(p->b) > p->now) p->now = weir_next_timeout(p->b);
+    while ((n = weir_emit(p->b, back, sizeof back, p->now)) > 0) CHECK_EQ(weir_recv(p->a, back, n, p->now), WEIR_OK);
+}
+
+/* With one chunk for both parts of a message, a late ack for the first says nothing about the second. */
+static void test_late_ack_of_a_first_part(void)
+{
+    static const uint8_t m[1280];
+    pair p;
+    uint8_t pk[2][1500], lost[1500];
+    size_t n[2];
+    int i;
+    pair_open_grown(&p, 1);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, sizeof m, 2), WEIR_OK);
+    lose_first_probes(&p);
+    for (i = 0; i < 2; i++) n[i] = weir_emit(p.a, pk[i], sizeof pk[i], p.now); /* the first part, twice */
+    deliver_with_ack(&p, pk[1], n[1]);
+    CHECK(weir_emit(p.a, lost, sizeof lost, p.now) > 0); /* the second */
+    deliver_with_ack(&p, pk[0], n[0]);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 0);
+    run_mtu(&p, 1000000, MTU);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 1);
+    pair_close(&p);
+}
+
+/* A late ack for a part taken for lost covers no more than it, whether the chunk still waits to go again or has gone,
+ * in a datagram with room for all of it. */
+static void test_late_ack_of_a_part_taken_for_lost(void)
+{
+    static const uint8_t m[1280];
+    pair p;
+    uint8_t part[1500], pk[1500];
+    weir_stats st;
+    size_t part_len, n;
+    uint64_t lost;
+    uint32_t i;
+    int gone;
+    for (gone = 0; gone < 2; gone++) {
+        pair_open_grown(&p, 2);
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, sizeof m, 2), WEIR_OK);
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_UNORDERED, m, 10, 2), WEIR_OK); /* leaves no chunk free */
+        lose_first_probes(&p);
+        part_len = weir_emit(p.a, part, sizeof part, p.now);
+        CHECK(part_len > 1000 && part_len <= MTU);
+        weir_stats_get(p.a, &st);
+        lost = st.packets_lost;
+        for (i = 0; i < p.cfg.packet_threshold; i++) {
+            if (i > 0) CHECK_EQ(send1(p.a, WEIR_RELIABLE_UNORDERED, m, 10, 2), WEIR_OK);
+            n = weir_emit(p.a, pk, sizeof pk, p.now);
+            CHECK(n > 0 && n < 100);
+            deliver_with_ack(&p, pk, n);
+        }
+        weir_stats_get(p.a, &st);
+        CHECK(st.packets_lost > lost);
+        while (gone && weir_emit(p.a, pk, sizeof pk, p.now) > 0) {}
+        deliver_with_ack(&p, part, part_len);
+        weir_stats_get(p.a, &st);
+        CHECK_EQ(st.packets_lost_spurious, 1);
+        CHECK_EQ(drain(p.a, WEIR_EV_ACKED), p.cfg.packet_threshold);
+        run_mtu(&p, 1000000, 1500);
+        CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1);
+        CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 1 + p.cfg.packet_threshold);
+        pair_close(&p);
+    }
+}
+
 /* Fresh reliable data stops at the peer's buffer credit instead of being refused there, and
  * flows again as the peer's application drains its buffer. */
 static void test_flow_control(void)
@@ -2658,6 +2800,11 @@ int main(void)
     test_path_shrinks_under_large_datagrams();
     test_small_probes_carry_the_message();
     test_small_probe_leaves_unreliable_whole();
+    test_path_shrinks_with_all_chunks_in_use();
+    test_cut_chunks_count_each_byte_once();
+    test_split_takes_a_chunk();
+    test_late_ack_of_a_first_part();
+    test_late_ack_of_a_part_taken_for_lost();
     test_keepalive();
     test_keepalive_learning();
     test_idle_timeout();

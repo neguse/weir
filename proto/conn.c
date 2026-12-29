@@ -60,11 +60,13 @@ typedef struct chunk {
     uint32_t gen;
     uint32_t off;
     uint32_t len;
-    uint32_t prev; /* send queue, or free list through next */
+    uint32_t part;  /* its first bytes, which go in one datagram: all of it unless the path shrank. Never more than
+                       an earlier datagram of the same gen carried */
+    uint32_t fresh; /* its last bytes, never sent yet: what is sent again counts as overhead */
+    uint32_t prev;  /* send queue, or free list through next */
     uint32_t next;
     uint8_t state;
     uint8_t queue;
-    uint8_t sent_once; /* retransmissions count as overhead */
 } chunk;
 
 /* The bytes of one message in a ring. */
@@ -1142,13 +1144,30 @@ static void msg_finish(weir_conn *c, uint32_t mi, uint32_t ev_type)
     ring_give(&c->outgoing, mi);
 }
 
+/* A chunk on the wire goes again. */
+static void chunk_requeue(weir_conn *c, uint32_t ci)
+{
+    chunk *ch = &c->chunks[ci];
+    ch->state = CH_QUEUED;
+    c->lanes[c->msgs[ch->msg].lane].inflight--;
+    queue_push_sorted(c, Q_RESEND, ci);
+}
+
 static void chunk_acked(weir_conn *c, uint32_t ci)
 {
     chunk *ch = &c->chunks[ci];
     uint32_t mi = ch->msg;
     msg *m = &c->msgs[mi];
     if (ch->state == CH_FREE) return;
-    m->bytes_done += ch->len;
+    m->bytes_done += ch->part;
+    if (ch->part < ch->len) { /* the rest is next, and older datagrams say nothing about it */
+        ch->gen = ++c->gen_counter;
+        ch->off += ch->part;
+        ch->len -= ch->part;
+        ch->part = ch->len;
+        if (ch->state == CH_INFLIGHT) chunk_requeue(c, ci);
+        return;
+    }
     chunk_release(c, ci);
     if (m->bytes_done >= c->outgoing.extents[mi].len) msg_finish(c, mi, WEIR_EV_ACKED);
 }
@@ -1159,9 +1178,7 @@ static void chunk_lost(weir_conn *c, uint32_t ci, uint64_t pn)
     uint32_t mi = ch->msg;
     if (ch->state != CH_INFLIGHT || ch->last_pn != pn) return;
     if (c->msgs[mi].mode >= WEIR_RELIABLE_UNORDERED) {
-        ch->state = CH_QUEUED;
-        c->lanes[c->msgs[mi].lane].inflight--;
-        queue_push_sorted(c, Q_RESEND, ci);
+        chunk_requeue(c, ci);
     } else {
         chunk_release(c, ci);
         msg_finish(c, mi, WEIR_EV_LOST);
@@ -2093,11 +2110,11 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
         ch->gen = ++c->gen_counter;
         ch->off = i * whole;
         ch->len = (i + 1 == nchunks) ? len32 - ch->off : whole;
+        ch->part = ch->fresh = ch->len;
         ch->last_pn = 0;
         ch->serial = ++c->serial_counter;
         ch->state = CH_QUEUED;
         ch->queue = Q_NONE;
-        ch->sent_once = 0;
         queue_push(c, reliable ? Q_RELIABLE : Q_UNRELIABLE, ci);
     }
     c->unsent_bytes += len32;
@@ -2134,9 +2151,9 @@ static size_t write_chunk_frame(weir_conn *c, uint8_t *out, size_t cap, uint32_t
     chunk *ch = &c->chunks[ci];
     msg *m = &c->msgs[ch->msg];
     uint32_t len = c->outgoing.extents[ch->msg].len;
-    bool frag = ch->off != 0 || ch->len != len;
+    bool frag = ch->off != 0 || ch->part != len;
     uint8_t type = WEIR_FR_MSG;
-    size_t body = ch->len, n, pos;
+    size_t body = ch->part, n, pos;
     if (m->mode == WEIR_UNRELIABLE_SEQUENCED || m->mode == WEIR_RELIABLE_ORDERED) type |= WEIR_FR_MSG_ORDERED;
     if (m->mode >= WEIR_RELIABLE_UNORDERED) type |= WEIR_FR_MSG_RELIABLE;
     if (frag) type |= WEIR_FR_MSG_FRAGMENT;
@@ -2153,8 +2170,8 @@ static size_t write_chunk_frame(weir_conn *c, uint8_t *out, size_t cap, uint32_t
         pos += weir_varint_write(out + pos, cap - pos, len);
         pos += weir_varint_write(out + pos, cap - pos, ch->off);
     }
-    memcpy(out + pos, ring_at(&c->outgoing, ch->msg) + ch->off, ch->len);
-    return pos + ch->len;
+    memcpy(out + pos, ring_at(&c->outgoing, ch->msg) + ch->off, ch->part);
+    return pos + ch->part;
 }
 
 /* The oldest in-flight reliable chunk, to carry in a probe. While probes go unanswered the second of
@@ -2185,49 +2202,42 @@ static uint32_t pick_lane(const weir_conn *c, uint32_t blocked)
     return best;
 }
 
-/* A reliable chunk larger than limit (the mtu shrank after it was cut): the part that
- * fits becomes a chunk of its own, sent first; the rest stays queued. WEIR_NONE if no
- * chunk is free for the split. */
-static uint32_t chunk_recut(weir_conn *c, uint32_t ci, uint32_t limit)
+/* Of a reliable chunk cut for larger datagrams, only what fits goes. The rest becomes a chunk of its own or, while none
+ * is free, waits until that part has arrived: whatever is in use, every chunk gets through. */
+static void chunk_fit(weir_conn *c, uint32_t ci, uint32_t limit)
 {
-    chunk *ch = &c->chunks[ci], *head;
-    uint32_t hi;
-    if (ch->len <= limit || c->msgs[ch->msg].mode < WEIR_RELIABLE_UNORDERED) return ci;
-    if (c->chunk_free == WEIR_NONE) return WEIR_NONE;
-    hi = c->chunk_free;
-    head = &c->chunks[hi];
-    c->chunk_free = head->next;
+    chunk *ch = &c->chunks[ci], *rest;
+    uint32_t ri = c->chunk_free;
+    if (c->msgs[ch->msg].mode < WEIR_RELIABLE_UNORDERED) return;
+    if (ch->part > limit) ch->part = limit;
+    if (ch->part == ch->len || ri == WEIR_NONE) return;
+    rest = &c->chunks[ri];
+    c->chunk_free = rest->next;
     c->chunk_free_count--;
-    head->msg = ch->msg;
-    head->gen = ++c->gen_counter;
-    head->off = ch->off;
-    head->len = limit;
-    head->last_pn = 0;
-    head->serial = ch->serial;
-    head->state = CH_QUEUED;
-    head->queue = Q_NONE;
-    head->sent_once = ch->sent_once;
-    ch->off += limit;
-    ch->len -= limit;
-    queue_push_sorted(c, ch->queue, hi); /* same serial: lands just before the remainder */
-    return hi;
+    *rest = *ch;
+    rest->gen = ++c->gen_counter;
+    rest->off += ch->part;
+    rest->len = rest->part = ch->len - ch->part;
+    rest->fresh = (uint32_t)umin(ch->fresh, rest->len);
+    ch->len = ch->part;
+    ch->fresh -= rest->fresh;
+    queue_push_sorted(c, ch->queue, ri); /* same serial: right behind */
 }
 
 /* The next chunk of a lane: resends, then what is new in the order it was sent, but unreliable messages
  * pass reliable ones that wait for the peer's credit. Expires unreliable ones whose deadline passed. */
-static uint32_t lane_next_chunk(weir_conn *c, uint32_t lane_id, uint32_t limit, uint64_t now)
+static uint32_t lane_next_chunk(weir_conn *c, uint32_t lane_id, uint64_t now)
 {
     lane *l = &c->lanes[lane_id];
     uint32_t ci = lane_held(c, lane_id) ? WEIR_NONE : l->q[Q_RELIABLE - 1].head, un;
-    if (l->q[Q_RESEND - 1].head != WEIR_NONE) return chunk_recut(c, l->q[Q_RESEND - 1].head, limit);
+    if (l->q[Q_RESEND - 1].head != WEIR_NONE) return l->q[Q_RESEND - 1].head;
     while ((un = l->q[Q_UNRELIABLE - 1].head) != WEIR_NONE) {
         uint64_t deadline = c->msgs[c->chunks[un].msg].deadline;
         /* unreliable never fragments: the path may have shrunk under it */
         if (c->chunks[un].len <= chunk_limit(c, c->pmtu) && (deadline == 0 || now < deadline)) break;
         msg_expire(c, c->chunks[un].msg);
     }
-    if (ci == WEIR_NONE || (un != WEIR_NONE && c->chunks[un].serial < c->chunks[ci].serial)) ci = un;
-    return ci == WEIR_NONE ? WEIR_NONE : chunk_recut(c, ci, limit);
+    return ci == WEIR_NONE || (un != WEIR_NONE && c->chunks[un].serial < c->chunks[ci].serial) ? un : ci;
 }
 
 size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
@@ -2340,9 +2350,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
     if (c->probes_pending && !have_data) {
         uint32_t ci = probe_candidate(c);
         if (ci != WEIR_NONE) {
-            c->chunks[ci].state = CH_QUEUED;
-            c->lanes[c->msgs[c->chunks[ci].msg].lane].inflight--;
-            queue_push_sorted(c, Q_RESEND, ci);
+            chunk_requeue(c, ci);
             have_data = true;
         }
     }
@@ -2388,14 +2396,15 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
 
     ref_first = c->ref_head;
     while (have_data && !refs_full(c)) {
-        uint32_t li = pick_lane(c, blocked), ci;
+        uint32_t li = pick_lane(c, blocked), ci, first;
         chunk *ch;
         if (li == WEIR_NONE) break;
-        ci = lane_next_chunk(c, li, chunk_limit(c, size), now);
-        if (ci == WEIR_NONE) { /* all expired, or a chunk waits for a free one to split */
+        ci = lane_next_chunk(c, li, now);
+        if (ci == WEIR_NONE) { /* all expired */
             blocked |= 1u << li;
             continue;
         }
+        chunk_fit(c, ci, chunk_limit(c, size));
         n = write_chunk_frame(c, out + pos, limit - pos, ci);
         if (n == 0) {
             blocked |= 1u << li;
@@ -2404,12 +2413,10 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         pos += n;
         ch = &c->chunks[ci];
         queue_remove(c, ci);
-        if (ch->sent_once) {
-            resent += ch->len;
-        } else {
-            ch->sent_once = 1;
-            c->unsent_bytes -= ch->len;
-        }
+        first = ch->fresh > ch->len - ch->part ? ch->fresh - (ch->len - ch->part) : 0; /* of the part, never sent */
+        ch->fresh -= first;
+        c->unsent_bytes -= first;
+        resent += ch->part - first;
         if (!c->msgs[ch->msg].credited && c->msgs[ch->msg].mode >= WEIR_RELIABLE_UNORDERED) take_credit(c, ch->msg);
         ch->state = CH_INFLIGHT;
         c->lanes[li].inflight++;
@@ -2419,7 +2426,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         c->refs[c->ref_head % c->ref_cap].gen = ch->gen;
         c->ref_head++;
         ref_count++;
-        payload += ch->len;
+        payload += ch->part;
         chunks_written++;
         turn_take(c, OF_WIRE, li, n, blocked); /* any other that was ready had more */
     }
