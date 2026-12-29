@@ -55,7 +55,7 @@ memset and memcmp.
 ## Wire format
 
 Datagram: first byte `0b0000_1kpp` (8..15, free in RFC 7983 / RFC 9443 demultiplexing;
-`k` key phase reserved, `pp` packet number length - 1), connection id (0..8 bytes,
+`k` key phase, `pp` packet number length - 1), connection id (0..8 bytes,
 length fixed per direction), truncated packet number, then frames. Each frame is
 type, varint length, body; unknown types are skipped and still acknowledged.
 First bytes 4..7 are reserved for handshake packets carrying a version.
