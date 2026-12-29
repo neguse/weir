@@ -136,6 +136,16 @@ int weir_client_recv(weir_client *cl, const void *datagram, size_t len, uint64_t
     return weir_recv(cl->conn, datagram, len, now_us);
 }
 
+/* Our receive credit behind the first pos bytes; the tag proves the client holds the token's key. */
+static void seal_credit(weir_client *cl, uint8_t *out, size_t pos, uint32_t kind, uint64_t seq)
+{
+    uint8_t nonce[12], body[WEIR_CREDIT_BODY];
+    weir_hs_nonce(nonce, kind, seq);
+    weir_st32(body, weir_conn_own_credit(cl->conn));
+    weir_crypto_default()->seal(NULL, cl->token + WEIR_TOK_C2S, nonce, out, pos, body, sizeof body, out + pos,
+                                out + pos + sizeof body);
+}
+
 static size_t write_request(weir_client *cl, uint8_t *out, size_t cap)
 {
     if (cap < WEIR_REQUEST_SIZE) return 0;
@@ -146,24 +156,19 @@ static size_t write_request(weir_client *cl, uint8_t *out, size_t cap)
     memcpy(out + 6, cl->token + WEIR_TOK_EXPIRE, 8);
     memcpy(out + 14, cl->token + WEIR_TOK_NONCE, 24);
     memcpy(out + 38, cl->token + WEIR_TOK_SEALED, WEIR_TOKEN_SEALED);
+    seal_credit(cl, out, WEIR_REQUEST_CREDIT, WEIR_NONCE_REQUEST, 0); /* the same every time it is sent */
     return WEIR_REQUEST_SIZE;
 }
 
 static size_t write_response(weir_client *cl, uint8_t *out, size_t cap)
 {
-    uint8_t nonce[12], body[WEIR_RESPONSE_BODY];
-    size_t pos = WEIR_HS_HEADER + WEIR_COOKIE_SIZE;
     if (cap < WEIR_RESPONSE_SIZE) return 0;
     memset(out, 0, WEIR_RESPONSE_SIZE);
     out[0] = WEIR_HS_RESPONSE;
     weir_st32(out + 1, cl->cfg.version);
     weir_st64(out + 5, cl->resp_seq);
     memcpy(out + WEIR_HS_HEADER, cl->cookie, WEIR_COOKIE_SIZE);
-    weir_hs_nonce(nonce, WEIR_NONCE_RESPONSE, cl->resp_seq++);
-    /* the sealed body is our receive credit; the tag proves the client holds the token's key */
-    weir_st32(body, weir_conn_own_credit(cl->conn));
-    weir_crypto_default()->seal(NULL, cl->token + WEIR_TOK_C2S, nonce, out, pos, body, sizeof body, out + pos,
-                                out + pos + sizeof body);
+    seal_credit(cl, out, WEIR_HS_HEADER + WEIR_COOKIE_SIZE, WEIR_NONCE_RESPONSE, cl->resp_seq++);
     return WEIR_RESPONSE_SIZE;
 }
 

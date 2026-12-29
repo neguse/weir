@@ -46,7 +46,7 @@ static void issue_token(uint8_t *tok, uint64_t client_id, uint64_t expire_s, uin
              WEIR_TOKEN_SIZE);
 }
 
-static void client_open(world *w, int i, const uint8_t *tok, uint32_t version)
+static void client_open_holding(world *w, int i, const uint8_t *tok, uint32_t version, uint32_t recv_bytes)
 {
     weir_client_config cfg;
     size_t n;
@@ -56,6 +56,7 @@ static void client_open(world *w, int i, const uint8_t *tok, uint32_t version)
     cfg.conn.peer_timeout_us = 3000000;
     cfg.conn.keepalive_us = 200000;
     cfg.conn.keepalive_max_us = 2000000;
+    cfg.conn.recv_bytes = recv_bytes;
     cfg.version = version;
     n = weir_client_size(&cfg);
     CHECK(n > 0);
@@ -65,6 +66,11 @@ static void client_open(world *w, int i, const uint8_t *tok, uint32_t version)
     memset(w->addr[i], (uint8_t)(0x10 + i), 4);
     w->bytes_c2s[i] = w->bytes_s2c[i] = 0;
     w->hs_s2c[i] = 0;
+}
+
+static void client_open(world *w, int i, const uint8_t *tok, uint32_t version)
+{
+    client_open_holding(w, i, tok, version, 256u * 1024u);
 }
 
 static void client_close_mem(world *w, int i)
@@ -525,6 +531,33 @@ static void test_handshake_credit(void)
 }
 
 /* CE marks on what the server receives come back to the client in acks. */
+/* The server learns what the client can hold on every connection, one that resumes included. */
+static void test_client_credit(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE];
+    weir_server_event evs[8];
+    weir_signals sg;
+    size_t n;
+    world_open(&w, 4);
+    issue_token(tok, 9201, w.wall_s + 30, VERSION, 1);
+    client_open_holding(&w, 0, tok, VERSION, 16384);
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &evs[0]), 1);
+    weir_signals_get(weir_server_conn(w.sv, evs[0].client), &sg);
+    CHECK_EQ(sg.credit_bytes, 14336);
+    CHECK_EQ(weir_client_resume_token(w.cl[0], tok, sizeof tok), WEIR_TOKEN_SIZE);
+    client_close_mem(&w, 0);
+    client_open_holding(&w, 1, tok, VERSION, 32768); /* as it is now, not as it was */
+    CHECK(connect_within(&w, 1, 1000000));
+    n = weir_server_poll(w.sv, evs, 8);
+    CHECK_EQ(n, 2);
+    CHECK_EQ(evs[1].type, WEIR_SV_CONNECTED);
+    weir_signals_get(weir_server_conn(w.sv, evs[1].client), &sg);
+    CHECK_EQ(sg.credit_bytes, 28672);
+    world_close(&w);
+}
+
 static void test_server_ecn(void)
 {
     world w;
@@ -627,6 +660,7 @@ int main(void)
     test_close_and_timeout();
     test_server_ecn();
     test_handshake_credit();
+    test_client_credit();
     test_junk();
     test_rate_limit();
     return check_done("test_handshake");

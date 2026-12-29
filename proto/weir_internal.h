@@ -126,6 +126,7 @@ static inline void weir_st64(uint8_t *p, uint64_t v)
 #define WEIR_NONCE_RESPONSE 2u
 #define WEIR_NONCE_ACCEPT 3u
 #define WEIR_NONCE_COOKIE 4u
+#define WEIR_NONCE_REQUEST 5u
 #define WEIR_REQUEST_SIZE 1024  /* requests are padded so a reply never amplifies */
 #define WEIR_RESPONSE_SIZE 512
 #define WEIR_TOKEN_PRIVATE 140 /* version, client_id, two keys, user data */
@@ -142,7 +143,8 @@ static inline void weir_st64(uint8_t *p, uint64_t v)
 /* Cookie: client_id, c2s, s2c, user data, addr_len, addr, issued_us, token_mac, token_expire_s */
 #define WEIR_COOKIE_PLAIN (8 + 32 + 32 + WEIR_USER_DATA + 1 + WEIR_ADDR_MAX + 8 + 8 + 8)
 #define WEIR_ACCEPT_BODY (1 + 4 + 1 + WEIR_CID_MAX + 2 + WEIR_TOKEN_SIZE + 4) /* ... and the server's credit */
-#define WEIR_RESPONSE_BODY 4 /* the client's credit */
+#define WEIR_CREDIT_BODY 4 /* the client's credit: in the response, and in the request, as resuming takes no response */
+#define WEIR_REQUEST_CREDIT (5 + WEIR_TOKEN_CORE) /* where in a request */
 #define WEIR_COOKIE_SIZE (8 + WEIR_COOKIE_PLAIN + 16)
 
 void weir_hs_nonce(uint8_t *nonce, uint32_t kind, uint64_t seq);

@@ -57,8 +57,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         if (len > size - pos) len = size - pos;
         switch (op) {
         case 0:
-        case 1:
             weir_server_recv(sv, data + pos, len, caddr, 4, now, wall, reply, sizeof reply, &rn);
+            break;
+        case 1: /* connect again with the token the server gave out */
+            if (weir_client_resume_token(cl, out, sizeof out) > 0)
+                cl = weir_client_init(cl_mem, cl_len, &ccfg, out, WEIR_TOKEN_SIZE, now);
             break;
         case 2:
             weir_client_recv(cl, data + pos, len, now);
