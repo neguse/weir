@@ -1822,6 +1822,100 @@ static void test_pmtud(void)
     CHECK_EQ(weir_conn_size(&ca), 0);
 }
 
+/* A pair whose datagrams have grown to 1500 bytes. */
+static void pair_open_grown(pair *p, uint32_t max_chunks)
+{
+    weir_config ca, cb;
+    weir_stats st;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.max_mtu = cb.max_mtu = 1500;
+    ca.max_chunks = max_chunks;
+    pair_open_cfg(p, &ca, &cb);
+    CHECK_EQ(send1(p->a, WEIR_RELIABLE_ORDERED, "hi", 2, 1), WEIR_OK);
+    run_mtu(p, 100000, 1500);
+    weir_stats_get(p->a, &st);
+    CHECK_EQ(st.mtu_in_use, 1500);
+    CHECK_EQ(drain(p->a, WEIR_EV_ACKED), 1);
+    CHECK_EQ(drain(p->b, WEIR_EV_MESSAGE), 1);
+}
+
+/* All that p->a sends is lost, up to its second timeout in a row: the next probes have to fit any path. */
+static void lose_first_probes(pair *p)
+{
+    uint8_t pk[1500];
+    int i;
+    for (i = 0; i < 2; i++) {
+        while (weir_emit(p->a, pk, sizeof pk, p->now) > 0) {}
+        p->now = weir_next_timeout(p->a);
+    }
+}
+
+/* The path shrinks and all that is on the way is too large for it: no ack tells of a loss until a probe fits. */
+static void test_path_shrinks_under_large_datagrams(void)
+{
+    static const uint8_t m[1280];
+    pair p;
+    weir_stats st;
+    int i;
+    pair_open_grown(&p, 2048);
+    for (i = 0; i < 4; i++) {
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, sizeof m, 2), WEIR_OK);
+        run_mtu(&p, 1000000, MTU);
+        CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1);
+        CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 1);
+    }
+    weir_stats_get(p.a, &st);
+    CHECK_EQ(st.mtu_in_use, MTU);
+    pair_close(&p);
+}
+
+/* Those probes carry the message: it arrives with them, before any ack is back. */
+static void test_small_probes_carry_the_message(void)
+{
+    static const uint8_t m[1280];
+    pair p;
+    uint8_t pk[1500];
+    size_t n;
+    pair_open_grown(&p, 2048);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, sizeof m, 2), WEIR_OK);
+    lose_first_probes(&p);
+    while ((n = weir_emit(p.a, pk, sizeof pk, p.now)) > 0) {
+        CHECK(n <= MTU);
+        CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    }
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 1);
+    pair_close(&p);
+}
+
+/* An unreliable message too large for a probe that has to fit goes after it, whole. */
+static void test_small_probe_leaves_unreliable_whole(void)
+{
+    static const uint8_t m[1280];
+    pair p;
+    weir_event ev[4];
+    uint8_t pk[1500];
+    size_t n;
+    int i;
+    pair_open_grown(&p, 2048);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, 100, 2), WEIR_OK);
+    lose_first_probes(&p);
+    CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, m, sizeof m, 0), WEIR_OK);
+    for (i = 0; i < 2; i++) {
+        n = weir_emit(p.a, pk, sizeof pk, p.now);
+        CHECK(n > 0 && n <= MTU);
+        CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    }
+    n = weir_emit(p.a, pk, sizeof pk, p.now);
+    CHECK(n > MTU);
+    CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    n = weir_poll(p.b, ev, 4);
+    CHECK(n >= 1);
+    CHECK_EQ(ev[n - 1].mode, WEIR_UNRELIABLE);
+    CHECK_EQ(ev[n - 1].length, sizeof m);
+    pair_close(&p);
+}
+
 /* Fresh reliable data stops at the peer's buffer credit instead of being refused there, and
  * flows again as the peer's application drains its buffer. */
 static void test_flow_control(void)
@@ -2561,6 +2655,9 @@ int main(void)
     test_aggregation_waits_anew();
     test_aggregation_runs_while_paced();
     test_pmtud();
+    test_path_shrinks_under_large_datagrams();
+    test_small_probes_carry_the_message();
+    test_small_probe_leaves_unreliable_whole();
     test_keepalive();
     test_keepalive_learning();
     test_idle_timeout();

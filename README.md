@@ -209,7 +209,9 @@ as large as the last size that was acknowledged (`mtu_in_use`). Messages are cut
 chunks at the size in use when sent; fragments carry byte offsets, so when the path
 shrinks a queued chunk is re-cut and the receiver merges whatever ranges arrive. Six large data datagrams lost in a
 row with none acknowledged drop the size back to `mtu`; a minute later the search starts
-again, riding on traffic, never waking an idle connection. Datagrams up to `max_mtu` are
+again, riding on traffic, never waking an idle connection. After a second timeout in a row
+the probes are no larger than `mtu`, so a connection with nothing but large datagrams on
+the way learns of their loss too. Datagrams up to `max_mtu` are
 accepted; the runtime sets don't-fragment so that oversized probes vanish instead of being
 split.
 
