@@ -57,6 +57,7 @@ static void client_open_holding(world *w, int i, const uint8_t *tok, uint32_t ve
     cfg.conn.keepalive_us = 200000;
     cfg.conn.keepalive_max_us = 2000000;
     cfg.conn.recv_bytes = recv_bytes;
+    cfg.conn.lane_count = 2;
     cfg.version = version;
     n = weir_client_size(&cfg);
     CHECK(n > 0);
@@ -79,7 +80,7 @@ static void client_close_mem(world *w, int i)
     w->cl[i] = NULL;
 }
 
-static void world_open(world *w, uint32_t max_clients)
+static void world_open_holding(world *w, uint32_t max_clients, uint32_t recv_bytes)
 {
     weir_server_config cfg;
     size_t n;
@@ -91,6 +92,8 @@ static void world_open(world *w, uint32_t max_clients)
     cfg.conn.mtu = MTU;
     cfg.conn.peer_timeout_us = 3000000;
     cfg.version = VERSION;
+    cfg.conn.recv_bytes = recv_bytes;
+    cfg.conn.lane_count = 2;
     cfg.max_clients = max_clients;
     cfg.requests_per_second = 100;
     memcpy(cfg.server_key, server_key, 32);
@@ -100,6 +103,8 @@ static void world_open(world *w, uint32_t max_clients)
     w->sv = weir_server_init(mem, n, &cfg, seed, w->now);
     CHECK(w->sv != NULL);
 }
+
+static void world_open(world *w, uint32_t max_clients) { world_open_holding(w, max_clients, 256u * 1024u); }
 
 static void world_close(world *w)
 {
@@ -490,26 +495,7 @@ static void test_handshake_credit(void)
     for (i = 0; i < 400; i++)
         if (send_text(weir_client_conn(w.cl[0]), "") == WEIR_E_NOSPACE) break;
     world_close(&w);
-    /* a server with a small buffer */
-    {
-        weir_server_config cfg;
-        size_t n;
-        void *mem;
-        memset(&w, 0, sizeof w);
-        w.now = 1000000;
-        w.wall_s = 1700000000;
-        weir_server_config_default(&cfg);
-        cfg.conn.mtu = MTU;
-        cfg.conn.recv_bytes = 16384;
-        cfg.version = VERSION;
-        cfg.max_clients = 2;
-        cfg.requests_per_second = 100;
-        memcpy(cfg.server_key, server_key, 32);
-        n = weir_server_size(&cfg);
-        mem = alloc16(n, &w.sv_raw);
-        w.sv = weir_server_init(mem, n, &cfg, seed, w.now);
-        CHECK(w.sv != NULL);
-    }
+    world_open_holding(&w, 2, 16384);
     issue_token(tok, 9102, w.wall_s + 30, VERSION, 2);
     client_open(&w, 0, tok, VERSION);
     CHECK(connect_within(&w, 0, 1000000));
@@ -555,6 +541,92 @@ static void test_client_credit(void)
     CHECK_EQ(evs[1].type, WEIR_SV_CONNECTED);
     weir_signals_get(weir_server_conn(w.sv, evs[1].client), &sg);
     CHECK_EQ(sg.credit_bytes, 28672);
+    world_close(&w);
+}
+
+/* Unordered ones on lane 0, ordered ones on lane 1. */
+static int send_long(weir_conn *c, uint32_t mode, size_t len, uint64_t tag)
+{
+    static const uint8_t bytes[15000];
+    weir_msg m;
+    memset(&m, 0, sizeof m);
+    m.mode = mode;
+    m.lane = mode == WEIR_RELIABLE_ORDERED;
+    m.tag = tag;
+    return weir_send(c, &m, bytes, len);
+}
+
+/* The next message c got: its length, or -1. */
+static int64_t got_length(weir_conn *c)
+{
+    weir_event ev;
+    while (weir_poll(c, &ev, 1) > 0)
+        if (ev.type == WEIR_EV_MESSAGE) return ev.length;
+    return -1;
+}
+
+/* A reliable message longer than the peer can ever hold is refused, by either side; one that fits exactly arrives. */
+static void test_too_long_for_the_peer(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE];
+    weir_server_event ev = {0, 0, 0, 0, 0};
+    weir_conn *c[2];
+    int i;
+    world_open_holding(&w, 4, 16384);
+    issue_token(tok, 9301, w.wall_s + 30, VERSION, 1);
+    client_open_holding(&w, 0, tok, VERSION, 16384);
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    c[0] = weir_client_conn(w.cl[0]);
+    c[1] = weir_server_conn(w.sv, ev.client);
+    for (i = 0; i < 2; i++) {
+        CHECK_EQ(send_long(c[i], WEIR_RELIABLE_ORDERED, 14337, 1), WEIR_E_TOOBIG);
+        CHECK_EQ(send_long(c[i], WEIR_RELIABLE_UNORDERED, 14337, 2), WEIR_E_TOOBIG);
+        CHECK_EQ(send_long(c[i], WEIR_RELIABLE_ORDERED, 14336, 3), WEIR_OK);
+        run(&w, 1000000);
+        CHECK_EQ(got_length(c[i ^ 1]), 14336);
+    }
+    world_close(&w);
+}
+
+/* Queued before the client knew what the server holds, it is lost once connected, and nothing waits for it. */
+static void test_too_long_before_connected(void)
+{
+    static const uint32_t mode[2] = {WEIR_RELIABLE_UNORDERED, WEIR_RELIABLE_ORDERED};
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE];
+    weir_server_event sev = {0, 0, 0, 0, 0};
+    weir_event ev[8];
+    weir_signals sg;
+    weir_conn *c;
+    int i, got = 0;
+    world_open_holding(&w, 4, 16384);
+    issue_token(tok, 9302, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    c = weir_client_conn(w.cl[0]);
+    for (i = 0; i < 2; i++) {
+        CHECK_EQ(send_long(c, mode[i], 100, 1), WEIR_OK);
+        CHECK_EQ(send_long(c, mode[i], 14337, 2), WEIR_OK);
+        CHECK_EQ(send_long(c, mode[i], 200, 3), WEIR_OK);
+    }
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &sev), 1);
+    CHECK_EQ(weir_poll(c, ev, 8), 2);
+    for (i = 0; i < 2; i++) {
+        CHECK_EQ(ev[i].type, WEIR_EV_LOST);
+        CHECK_EQ(ev[i].tag, 2);
+        CHECK_EQ(ev[i].mode, mode[i]);
+    }
+    weir_signals_get(c, &sg);
+    CHECK(sg.unsent_bytes <= 600);
+    for (i = 0; i < 100; i++) CHECK_EQ(send_long(c, WEIR_RELIABLE_ORDERED, 300, 4), WEIR_OK);
+    c = weir_server_conn(w.sv, sev.client);
+    for (i = 0; i < 200; i++) {
+        run(&w, 10000);
+        while (got_length(c) > 0) got++;
+    }
+    CHECK_EQ(got, 4 + 100);
     world_close(&w);
 }
 
@@ -661,6 +733,8 @@ int main(void)
     test_server_ecn();
     test_handshake_credit();
     test_client_credit();
+    test_too_long_for_the_peer();
+    test_too_long_before_connected();
     test_junk();
     test_rate_limit();
     return check_done("test_handshake");

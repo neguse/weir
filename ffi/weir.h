@@ -39,7 +39,8 @@ enum weir_mode {
 enum weir_result {
     WEIR_OK = 0,
     WEIR_E_INVALID = -1, /* bad argument */
-    WEIR_E_TOOBIG = -2,  /* message exceeds the limit for its mode */
+    WEIR_E_TOOBIG = -2,  /* message exceeds the limit for its mode, or is reliable and longer than the
+                            peer can ever hold: see recv_bytes */
     WEIR_E_NOSPACE = -3, /* send: buffers or the reliable window are full, retry after acks or polls;
                             recv: no room for the datagram, it is not acknowledged and the peer resends */
     WEIR_E_DROPPED = -4, /* datagram not accepted: malformed, duplicate, or not ours */
@@ -51,7 +52,8 @@ enum weir_event_type {
     WEIR_EV_ACKED = 2,   /* the message carrying tag reached the peer */
     WEIR_EV_LOST = 3,    /* an unreliable message carrying tag was declared lost; nothing is resent.
                             A late ack can still prove it arrived (weir_stats.packets_lost_spurious).
-                            Also every unacknowledged message, any mode, when the connection ends */
+                            Also every unacknowledged message, any mode, when the connection ends, and a
+                            reliable one queued before connecting that the peer turns out unable to hold */
     WEIR_EV_TIMEOUT = 4, /* nothing from the peer for peer_timeout_us while data was outstanding;
                             reported once, after which weir_emit sends nothing */
     WEIR_EV_EXPIRED = 5, /* an unreliable message was never sent: its deadline passed or a newer
@@ -100,7 +102,8 @@ typedef struct weir_config {
     uint32_t send_bytes;        /* outgoing message buffer: a message stays until it is acknowledged
                                    or lost. The budget fills three quarters */
     uint32_t recv_bytes;        /* incoming message buffer. Reliable messages get seven eighths of it, and
-                                   none longer than that can arrive */
+                                   none longer than that can arrive: the handshake tells the peer, whose
+                                   weir_send refuses it */
     uint32_t max_messages;      /* outgoing messages alive at once, all modes */
     uint32_t reliable_window;   /* per lane and reliable mode: sequence span allowed in flight on send
                                    and buffered on receive. Peers must use the same value. */
@@ -110,8 +113,10 @@ typedef struct weir_config {
     uint32_t lane_timeout_us[WEIR_LANES_MAX]; /* while the lane has data in flight, silence this long is
                                                  WEIR_EV_TIMEOUT even if peer_timeout_us is longer; 0: none */
     uint32_t max_slots;         /* latest-value slots per lane; 0 disables weir_msg.slot */
-    uint32_t initial_peer_credit; /* reliable bytes the peer is assumed to buffer before its first FLOW
-                                     frame tells: at most seven eighths of its recv_bytes */
+    uint32_t initial_peer_credit; /* without the handshake: reliable bytes the peer is assumed to buffer before
+                                     its first FLOW frame tells, at most seven eighths of its recv_bytes.
+                                     A message longer than that is not refused then, but waits forever, and
+                                     so do the reliable ones of lanes scheduled after it */
     uint32_t max_chunks;        /* outgoing fragments alive at once */
     uint32_t max_sent_packets;  /* unacknowledged packets tracked for loss detection */
     uint32_t max_sent_refs;     /* fragment references held by tracked packets */

@@ -157,7 +157,7 @@ int weir_token_open(const uint8_t *core, const uint8_t *server_key, uint8_t *pla
 void weir_conn_set_remote_cid(weir_conn *c, const uint8_t *cid, uint8_t len);
 bool weir_conn_closed(const weir_conn *c);
 void weir_conn_note_rebind(weir_conn *c);
-/* Byte credit learned in the handshake: what the peer buffers, and what we advertise first. */
+/* Byte credit in the handshake: what the peer buffers, told before anything is sent, and what we advertise first. */
 void weir_conn_set_peer_credit(weir_conn *c, uint32_t bytes);
 uint32_t weir_conn_own_credit(const weir_conn *c);
 

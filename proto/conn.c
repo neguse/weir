@@ -314,6 +314,7 @@ struct weir_conn {
     /* byte flow control: fresh reliable bytes stop at the peer's credit; we advertise ours */
     uint64_t sent_data;     /* reliable payload bytes sent for the first time */
     uint64_t peer_max_data; /* what the peer allows, cumulative */
+    uint32_t peer_room;     /* the longest reliable message it can hold; UINT32_MAX if nobody told */
     uint64_t handed_data;   /* reliable payload bytes handed to the application */
     uint64_t freed_data;    /* of these, back from it */
     uint64_t adv_max_data;  /* what we last advertised */
@@ -636,6 +637,7 @@ weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uin
     c->pmtu_next = cfg->max_mtu > cfg->mtu ? 0 : WEIR_NO_TIME;
     c->aggregate_until = WEIR_NO_TIME;
     c->peer_max_data = cfg->initial_peer_credit;
+    c->peer_room = UINT32_MAX;
     return c;
 }
 
@@ -800,11 +802,6 @@ static uint64_t idle_deadline(const weir_conn *c)
     return idle;
 }
 
-void weir_conn_set_peer_credit(weir_conn *c, uint32_t bytes)
-{
-    if (c->sent_data == 0) c->peer_max_data = bytes;
-}
-
 uint32_t weir_conn_own_credit(const weir_conn *c)
 {
     uint64_t credit = credit_now(c);
@@ -882,17 +879,44 @@ void weir_conn_set_remote_cid(weir_conn *c, const uint8_t *cid, uint8_t len)
 /* Over for good: timed out, closed by the peer, or closed here with the CLOSE datagrams sent. */
 static bool conn_over(const weir_conn *c) { return c->timed_out || c->peer_closed; }
 
+static void msg_lose(weir_conn *c, uint32_t mi)
+{
+    uint32_t ci;
+    for (ci = 0; ci < c->chunk_cap; ci++)
+        if (c->chunks[ci].state != CH_FREE && c->chunks[ci].msg == mi) chunk_release(c, ci);
+    msg_finish(c, mi, WEIR_EV_LOST);
+}
+
+/* The handshake told what the peer can hold. A message queued before that and longer than all of it can never arrive:
+ * it is lost, and those behind it close up. */
+void weir_conn_set_peer_credit(weir_conn *c, uint32_t bytes)
+{
+    uint32_t i, k, mi, next;
+    c->peer_max_data = c->peer_room = bytes;
+    for (i = 0; i < c->cfg.lane_count; i++)
+        for (k = 0; k < 2; k++) {
+            uint64_t *seq = &c->lanes[i].next_seq[WEIR_RELIABLE_UNORDERED + k];
+            *seq = 0;
+            for (mi = c->lanes[i].mode_head[k]; mi != WEIR_NONE; mi = next) {
+                uint32_t len = c->outgoing.extents[mi].len;
+                next = c->msgs[mi].mnext;
+                if (len <= bytes) {
+                    c->msgs[mi].seq = (*seq)++;
+                } else {
+                    c->unsent_bytes -= len;
+                    c->lanes[i].unbegun -= len;
+                    msg_lose(c, mi);
+                }
+            }
+        }
+}
+
 /* The connection ended: every message not yet acknowledged is reported lost, so the
  * application knows exactly what to send again after reconnecting. */
 static void fail_live_messages(weir_conn *c)
 {
     uint32_t i;
-    while (c->outgoing.oldest != WEIR_NONE) {
-        uint32_t mi = c->outgoing.oldest, ci;
-        for (ci = 0; ci < c->chunk_cap; ci++)
-            if (c->chunks[ci].state != CH_FREE && c->chunks[ci].msg == mi) chunk_release(c, ci);
-        msg_finish(c, mi, WEIR_EV_LOST);
-    }
+    while (c->outgoing.oldest != WEIR_NONE) msg_lose(c, c->outgoing.oldest);
     for (i = 0; i < c->cfg.lane_count; i++) c->lanes[i].unbegun = 0;
     c->unsent_bytes = 0;
 }
@@ -2022,6 +2046,7 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
     if (len > UINT32_MAX) return WEIR_E_TOOBIG;
     if (!reliable && len32 > chunk_limit(c)) return WEIR_E_TOOBIG;
     if (len32 > (uint64_t)WEIR_MAX_FRAGMENTS * c->max_chunk) return WEIR_E_TOOBIG; /* the bound the peer applies */
+    if (reliable && len32 > c->peer_room) return WEIR_E_TOOBIG;                    /* it would wait forever */
     nchunks = len32 == 0 ? 1 : (len32 + chunk_limit(c) - 1) / chunk_limit(c);
     l = &c->lanes[d->lane];
     if (reliable) {

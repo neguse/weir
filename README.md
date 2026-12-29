@@ -251,11 +251,14 @@ Peers must agree on connection ids, keys, `mtu`, `lane_count` and `reliable_wind
 of band. The window bounds the sequence span in flight per lane and reliable mode. Bytes
 are flow controlled as well: the receiver advertises in FLOW frames how many reliable
 bytes it can take (seven eighths of its buffer on top of what its application is done
-with; the last eighth stays for unreliable messages), and the sender holds fresh reliable
-messages, whole, at that credit; a message once begun is never held, so a receiver never
-waits on a fragment the sender may not send. Unreliable messages need no credit and pass
-the reliable ones that wait for it. The handshake carries each side's credit;
-raw connections start from `initial_peer_credit`. Ordered messages that wait for a
+with; the last eighth stays for unreliable messages), and the sender holds fresh
+reliable messages, whole, at that credit; a message once begun is never held, so a
+receiver never waits on a fragment the sender may not send. Unreliable messages need no
+credit and pass the reliable ones that wait for it. The handshake carries each side's
+credit, so a reliable message the peer could never hold is refused (`WEIR_E_TOOBIG`; one
+queued before connecting comes back as `WEIR_EV_LOST`). Raw connections start from
+`initial_peer_credit` and have to keep to that limit themselves: a longer message waits
+forever, and so do reliable ones of lanes after it. Ordered messages that wait for a
 missing one always leave it room: `weir_poll` closes the gaps in the buffer, and the
 places for a whole window in every lane come on top of `max_recv_messages`. A datagram
 the receiver cannot hold, because the application polls too rarely or too many messages
