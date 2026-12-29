@@ -75,7 +75,8 @@ is the packet number, a 16-byte tag ends the datagram. Each direction has its ow
 
 `weir_send` takes a `weir_msg`: lane, mode, tag, and for unreliable modes an optional
 slot and deadline. Lanes are scheduled by strict priority, then by weight among equal
-priorities (weighted fair queuing, chunk by chunk). Each lane keeps its own reliable
+priorities (weighted fair queuing, chunk by chunk). Within a lane, what was lost goes
+first, then messages leave in the order they were sent. Each lane keeps its own reliable
 sequence spaces, so a lane waiting for a lost head never holds another lane back; the
 receive window and buffers are per lane. A slot is a latest-value channel: a newer
 message expires the unsent one it finds there (`WEIR_EV_EXPIRED`), while a message
@@ -249,7 +250,8 @@ are flow controlled as well: the receiver advertises in FLOW frames how many rel
 bytes it can take (seven eighths of its buffer on top of what its application is done
 with; the last eighth stays for unreliable messages), and the sender holds fresh reliable
 messages, whole, at that credit; a message once begun is never held, so a receiver never
-waits on a fragment the sender may not send. The handshake carries each side's credit;
+waits on a fragment the sender may not send. Unreliable messages need no credit and pass
+the reliable ones that wait for it. The handshake carries each side's credit;
 raw connections start from `initial_peer_credit`. Ordered messages that wait for a
 missing one always leave it room: `weir_poll` closes the gaps in the buffer, and the
 places for a whole window in every lane come on top of `max_recv_messages`. A datagram

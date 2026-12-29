@@ -1869,6 +1869,159 @@ static void test_flow_control(void)
     pair_close(&p);
 }
 
+/* A has three messages more than B, whose application does not poll, gives credit for. */
+static void pair_open_held(pair *p, uint32_t aggregate_us)
+{
+    weir_config ca, cb;
+    uint8_t m[1000] = {0};
+    int i;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    cb.recv_bytes = 16384;
+    ca.initial_peer_credit = 14336;
+    ca.send_aggregate_us = aggregate_us;
+    pair_open_cfg(p, &ca, &cb);
+    for (i = 0; i < 17; i++) CHECK_EQ(send1(p->a, WEIR_RELIABLE_ORDERED, m, sizeof m, 0), WEIR_OK);
+}
+
+/* Only reliable messages wait for credit: an unreliable one behind them on the same lane goes at once. */
+static void test_unreliable_passes_held(void)
+{
+    pair p;
+    uint8_t pk[MTU];
+    size_t n;
+    pair_open_held(&p, 0);
+    while (weir_emit(p.a, pk, sizeof pk, p.now) > 0) {
+    } /* lost */
+    CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "u", 1, 0), WEIR_OK);
+    CHECK_EQ(weir_next_timeout(p.a), 0);
+    n = emit_one(p.a, pk, p.now);
+    CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 1);
+    pair_close(&p);
+}
+
+/* Messages that wait for credit give a driver nothing to do before an ack comes or a timer is due. It is
+ * not the application that bounds the rate meanwhile. */
+static void test_held_is_quiet(void)
+{
+    pair p;
+    weir_signals sg;
+    uint8_t pk[MTU];
+    pair_open_held(&p, 0);
+    while (weir_emit(p.a, pk, sizeof pk, p.now) > 0) {
+    }
+    CHECK(weir_next_timeout(p.a) > p.now);
+    weir_signals_get(p.a, &sg);
+    CHECK_EQ(sg.flow_blocked, 1);
+    CHECK_EQ(sg.app_limited, 0);
+    pair_close(&p);
+}
+
+/* A ping asks for credit when nothing else would bring an ack, and not again before one could have come. */
+static void test_credit_ping_only_when_needed(void)
+{
+    pair p;
+    weir_stats st;
+    uint8_t pk[MTU];
+    size_t n;
+    int i;
+    pair_open_held(&p, 0);
+    for (i = 0; (n = weir_emit(p.a, pk, sizeof pk, p.now)) > 0; i++) CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    CHECK_EQ(i, 14); /* their acks are to come */
+    p.now += 50000;
+    while ((n = weir_emit(p.b, pk, sizeof pk, p.now)) > 0) CHECK_EQ(weir_recv(p.a, pk, n, p.now), WEIR_OK);
+    CHECK_EQ(weir_next_timeout(p.a), 0);
+    CHECK(emit_one(p.a, pk, p.now) < 60);
+    run(&p, 1000000); /* the peer answers each at once, with no more credit than before */
+    weir_stats_get(p.a, &st);
+    CHECK(st.ping_bytes_sent >= 2 * 2 && st.ping_bytes_sent <= 2 * 8);
+    pair_close(&p);
+}
+
+/* Data that only waits for the pacer will bring the ack: no ping goes ahead of it. */
+static void test_no_credit_ping_beside_data(void)
+{
+    pair p;
+    weir_config ca, cb;
+    uint8_t m[1000] = {0}, pk[MTU];
+    size_t n;
+    int i, left = 14;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    cb.recv_bytes = 16384;
+    cb.max_ack_delay_us = 0;
+    ca.initial_peer_credit = 14336;
+    ca.initial_rate_bps = ca.min_rate_bps = 800000; /* a datagram in 10 ms */
+    ca.pacing_quantum_us = 1000;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 17; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, sizeof m, 0), WEIR_OK);
+    for (i = 0; i < 300 && left > 0; i++, p.now += 1000)
+        if ((n = weir_emit(p.a, pk, sizeof pk, p.now)) > 0) {
+            CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+            while ((n = weir_emit(p.b, pk, sizeof pk, p.now)) > 0) CHECK_EQ(weir_recv(p.a, pk, n, p.now), WEIR_OK);
+            left--;
+        }
+    CHECK_EQ(left, 0);
+    CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "u", 1, 0), WEIR_OK);
+    CHECK_EQ(weir_emit(p.a, pk, sizeof pk, p.now), 0);
+    CHECK(weir_next_timeout(p.a) > p.now);
+    pair_close(&p);
+}
+
+/* What waits for credit does not count as new data to probe with: the oldest goes again. */
+static void test_probe_carries_data_past_held(void)
+{
+    pair p;
+    uint8_t pk[MTU];
+    size_t n;
+    pair_open_held(&p, 0);
+    while (weir_emit(p.a, pk, sizeof pk, p.now) > 0) {
+    } /* lost */
+    p.now = weir_next_timeout(p.a);
+    n = emit_one(p.a, pk, p.now);
+    CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 1);
+    pair_close(&p);
+}
+
+/* Aggregation holds data back once: what waited for credit longer than that goes as soon as credit comes. */
+static void test_held_is_not_aggregated_again(void)
+{
+    pair p;
+    uint8_t pk[MTU];
+    size_t n;
+    pair_open_held(&p, 50000);
+    CHECK_EQ(weir_emit(p.a, pk, sizeof pk, p.now), 0);
+    p.now += 50000;
+    while ((n = weir_emit(p.a, pk, sizeof pk, p.now)) > 0) CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 14);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 0); /* gives the room back */
+    p.now += 1000;
+    while ((n = weir_emit(p.b, pk, sizeof pk, p.now)) > 0) CHECK_EQ(weir_recv(p.a, pk, n, p.now), WEIR_OK);
+    CHECK(weir_next_timeout(p.a) <= p.now);
+    while ((n = weir_emit(p.a, pk, sizeof pk, p.now)) > 0) CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 3);
+    pair_close(&p);
+}
+
+/* On one lane, messages of any mode leave in the order they were sent. */
+static void test_lane_keeps_send_order(void)
+{
+    static const char sent[] = "abcdef";
+    pair p;
+    weir_event ev[16];
+    size_t i, n;
+    pair_open(&p);
+    for (i = 0; i < 6; i++)
+        CHECK_EQ(send1(p.a, i % 2 ? WEIR_UNRELIABLE : WEIR_RELIABLE_UNORDERED, sent + i, 1, 0), WEIR_OK);
+    run(&p, 1000);
+    n = weir_poll(p.b, ev, 16);
+    CHECK_EQ(n, 6);
+    for (i = 0; i < n; i++) CHECK_EQ(weir_recv_base(p.b)[ev[i].offset], sent[i]);
+    pair_close(&p);
+}
+
 /* A lane with a timeout of its own shortens the silence allowed while its data is in flight. */
 static void test_lane_timeout(void)
 {
@@ -2191,6 +2344,13 @@ static void test_aggregation_runs_while_paced(void)
 int main(void)
 {
     test_flow_control();
+    test_unreliable_passes_held();
+    test_held_is_quiet();
+    test_credit_ping_only_when_needed();
+    test_no_credit_ping_beside_data();
+    test_probe_carries_data_past_held();
+    test_held_is_not_aggregated_again();
+    test_lane_keeps_send_order();
     test_lane_timeout();
     test_unacked_reported_at_end();
     test_key_rotation();
