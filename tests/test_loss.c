@@ -41,10 +41,11 @@ typedef struct scenario {
     const char *name;
     uint64_t seed;
     sim_link_config link;
-    uint32_t max_mtu; /* probe the path up to this; 0 leaves the datagram size at MTU */
+    uint32_t max_mtu;    /* probe the path up to this; 0 leaves the datagram size at MTU */
+    uint32_t recv_bytes; /* 0: the default, as much as send_bytes */
 } scenario;
 
-static uint32_t current_max_mtu;
+static uint32_t current_max_mtu, current_recv_bytes;
 
 static sim_link link_ab, link_ba;
 
@@ -101,6 +102,7 @@ static void side_open(side *s, uint8_t who)
     weir_config_default(&cfg);
     cfg.mtu = MTU;
     cfg.max_mtu = (uint16_t)current_max_mtu;
+    if (current_recv_bytes) cfg.recv_bytes = current_recv_bytes;
     /* A is the server: its id travels on every client packet; the server -> client
      * direction uses a zero-length id. */
     cfg.local_cid_len = who == 0 ? 8 : 0;
@@ -214,6 +216,7 @@ static int run_scenario(const scenario *sc)
     weir_stats sa, sb;
     int before = check_failures;
     current_max_mtu = sc->max_mtu;
+    current_recv_bytes = sc->recv_bytes;
     side_open(&a, 0);
     side_open(&b, 1);
     sim_link_init(&link_ab, &sc->link, sc->seed);
@@ -331,16 +334,17 @@ static int run_scenario(const scenario *sc)
 int main(void)
 {
     static const scenario scenarios[] = {
-        {"loss50", 1, {40000, 20000, 500, 0, 0, 0}, 0},
-        {"loss50-seed2", 2, {40000, 20000, 500, 0, 0, 0}, 0},
-        {"loss50-lan", 3, {1000, 500, 500, 0, 0, 0}, 0},
-        {"loss50-highrtt", 4, {150000, 50000, 500, 0, 0, 0}, 0},
-        {"loss30-bw2m", 5, {30000, 5000, 300, 2000000, 20000, 0}, 0},
-        {"reorder-only", 6, {40000, 20000, 0, 0, 0, 0}, 0},
-        {"lossless", 7, {40000, 0, 0, 0, 0, 0}, 0},
-        {"pmtu1500", 8, {40000, 0, 0, 0, 0, 0}, 1500},
-        {"pmtu-hole1300", 9, {40000, 20000, 0, 0, 0, 1300}, 1500},
-        {"loss50-pmtu", 10, {40000, 20000, 500, 0, 0, 1400}, 1500},
+        {"loss50", 1, {40000, 20000, 500, 0, 0, 0}, 0, 0},
+        {"loss50-seed2", 2, {40000, 20000, 500, 0, 0, 0}, 0, 0},
+        {"loss50-lan", 3, {1000, 500, 500, 0, 0, 0}, 0, 0},
+        {"loss50-highrtt", 4, {150000, 50000, 500, 0, 0, 0}, 0, 0},
+        {"loss30-bw2m", 5, {30000, 5000, 300, 2000000, 20000, 0}, 0, 0},
+        {"reorder-only", 6, {40000, 20000, 0, 0, 0, 0}, 0, 0},
+        {"lossless", 7, {40000, 0, 0, 0, 0, 0}, 0, 0},
+        {"pmtu1500", 8, {40000, 0, 0, 0, 0, 0}, 1500, 0},
+        {"pmtu-hole1300", 9, {40000, 20000, 0, 0, 0, 1300}, 1500, 0},
+        {"loss50-pmtu", 10, {40000, 20000, 500, 0, 0, 1400}, 1500, 0},
+        {"loss50-smallrecv", 11, {150000, 50000, 500, 0, 0, 0}, 0, 65536},
     };
     size_t i;
     uint64_t seed;

@@ -648,6 +648,112 @@ static void test_reliable_window(void)
     pair_close(&p);
 }
 
+/* Does a datagram for this receiver carry the first reliable ordered message of a lane? */
+static int carries_first(const weir_config *receiver, const uint8_t *pkt, size_t len)
+{
+    uint8_t frames[MTU];
+    size_t n = open_pkt(receiver, pkt, len, frames), at = 0;
+    while (at < n) {
+        uint8_t type = frames[at++];
+        uint64_t body, lane, seq;
+        at += weir_varint_read(frames + at, n - at, &body);
+        if (type == (WEIR_FR_MSG | WEIR_FR_MSG_ORDERED | WEIR_FR_MSG_RELIABLE)) {
+            size_t k = weir_varint_read(frames + at, n - at, &lane);
+            weir_varint_read(frames + at + k, n - at - k, &seq);
+            if (seq == 0) return 1;
+        }
+        at += (size_t)body;
+    }
+    return 0;
+}
+
+/* Takes all that B has, one message at a time. Each was sent as one value repeated, and the ordered
+ * ones count up. */
+static void take_whole(pair *p, uint32_t *ordered)
+{
+    weir_event ev;
+    while (weir_poll(p->b, &ev, 1) == 1) {
+        const uint8_t *m = weir_recv_base(p->b) + ev.offset;
+        uint32_t same = 0;
+        while (same < ev.length && m[same] == m[0]) same++;
+        CHECK_EQ(same, ev.length);
+        if (ev.mode == WEIR_RELIABLE_ORDERED) CHECK_EQ(m[0], (*ordered)++);
+    }
+}
+
+/* One message stays missing while the ones behind it fill all that the receiver allows them. What
+ * comes between them and goes again leaves no gaps for good: unreliable messages still get in, and so
+ * does the missing one in the end. */
+static void test_waiting_leaves_bytes(void)
+{
+    pair p;
+    weir_config ca, cb;
+    weir_signals sg;
+    weir_stats st;
+    uint8_t m[1000], pk[MTU];
+    uint32_t i, ordered = 0;
+    size_t n;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.lane_count = cb.lane_count = 2;
+    ca.lane_priority[1] = 1;
+    cb.recv_bytes = 16384;
+    ca.initial_peer_credit = 14336;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 100; i++) {
+        memset(m, (int)i, sizeof m);
+        CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, m, 1000, 0), WEIR_OK);
+        CHECK_EQ(sendx(p.a, 1, WEIR_RELIABLE_ORDERED, m, i == 0 ? 1000 : 500, 0, 0, 0), WEIR_OK);
+        CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, m, 20, 0), WEIR_OK);
+        p.now += 10000;
+        while ((n = weir_emit(p.a, pk, sizeof pk, p.now)) > 0)
+            if (!carries_first(&cb, pk, n)) CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+        take_whole(&p, &ordered);
+        while ((n = weir_emit(p.b, pk, sizeof pk, p.now)) > 0) CHECK_EQ(weir_recv(p.a, pk, n, p.now), WEIR_OK);
+    }
+    CHECK_EQ(ordered, 0);
+    weir_signals_get(p.a, &sg);
+    CHECK_EQ(sg.flow_blocked, 1);
+    CHECK(sg.credit_bytes < 500);
+    for (i = 0; i < 100; i++) {
+        run(&p, 20000);
+        take_whole(&p, &ordered);
+    }
+    CHECK_EQ(ordered, 100);
+    weir_stats_get(p.b, &st);
+    CHECK_EQ(st.packets_refused, 0);
+    pair_close(&p);
+}
+
+/* The same for the messages it can hold: every lane is a whole window behind a missing one. */
+static void test_waiting_leaves_slots(void)
+{
+    pair p;
+    weir_config ca, cb;
+    weir_stats st;
+    uint8_t pk[MTU];
+    uint32_t lane;
+    uint8_t i;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.lane_count = cb.lane_count = 3;
+    ca.reliable_window = cb.reliable_window = 16;
+    cb.max_recv_messages = 1;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 16; i++) {
+        size_t n;
+        for (lane = 0; lane < 3; lane++) CHECK_EQ(sendx(p.a, lane, WEIR_RELIABLE_ORDERED, &i, 1, 0, 0, 0), WEIR_OK);
+        while ((n = weir_emit(p.a, pk, sizeof pk, p.now)) > 0)
+            if (i > 0) CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    }
+    run(&p, 1000000);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 48);
+    CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 48);
+    weir_stats_get(p.b, &st);
+    CHECK_EQ(st.packets_refused, 0);
+    pair_close(&p);
+}
+
 static void test_poll_small_cap(void)
 {
     pair p;
@@ -664,7 +770,7 @@ static void test_poll_small_cap(void)
         CHECK_EQ(weir_recv_base(p.b)[ev[0].offset], 'a' + i);
     }
     CHECK_EQ(weir_poll(p.b, ev, 1), 0);
-    CHECK_EQ(weir_event_capacity(p.b), p.cfg.max_messages + p.cfg.max_recv_messages + 1);
+    CHECK_EQ(weir_event_capacity(p.b), p.cfg.max_messages + p.cfg.max_recv_messages + p.cfg.reliable_window + 1);
     pair_close(&p);
 }
 
@@ -1419,7 +1525,7 @@ static void test_flow_control(void)
     cfg_for(&ca, 0xA0);
     cfg_for(&cb, 0xA1);
     cb.recv_bytes = 16384; /* room for a dozen messages, not the sixty coming */
-    ca.initial_peer_credit = 12288; /* agreed out of band here; the handshake carries it otherwise */
+    ca.initial_peer_credit = 14336; /* agreed out of band here; the handshake carries it otherwise */
     pair_open_cfg(&p, &ca, &cb);
     memset(payload, 6, sizeof payload);
     for (i = 0; i < 60; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, i), WEIR_OK);
@@ -1710,6 +1816,8 @@ int main(void)
     test_spurious_loss();
     test_tracking_limits();
     test_reliable_window();
+    test_waiting_leaves_bytes();
+    test_waiting_leaves_slots();
     test_poll_small_cap();
     test_ack_range_overflow();
     test_peer_timeout();

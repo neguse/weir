@@ -479,7 +479,7 @@ static void test_handshake_credit(void)
     CHECK(connect_within(&w, 0, 1000000));
     CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
     weir_signals_get(weir_client_conn(w.cl[0]), &sg);
-    CHECK(sg.credit_bytes >= 256u * 1024u * 3 / 4 - 1000); /* the server's recv_bytes, not the 64 KB guess */
+    CHECK(sg.credit_bytes >= 256u * 1024u * 7 / 8 - 1000); /* the server's recv_bytes, not the 64 KB guess */
     memset(payload, 1, sizeof payload);
     for (i = 0; i < 400; i++)
         if (send_text(weir_client_conn(w.cl[0]), "") == WEIR_E_NOSPACE) break;

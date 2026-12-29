@@ -199,13 +199,13 @@ int weir_replay(const char *path, void *mem, size_t mem_len, uint64_t *at)
     if (!f) return -1;
     if (!read_config(f, &cfg, &start)) goto done;
     out_cap = cfg.max_mtu > cfg.mtu ? cfg.max_mtu : cfg.mtu;
-    evs_cap = cfg.max_messages + cfg.max_recv_messages + 1;
     data = (uint8_t *)malloc(data_cap);
     out = (uint8_t *)malloc(out_cap);
-    evs = (weir_event *)malloc(evs_cap * sizeof *evs);
-    if (!data || !out || !evs) goto done;
     c = weir_conn_init(mem, mem_len, &cfg, start);
-    if (!c) goto done;
+    if (!data || !out || !c) goto done;
+    evs_cap = weir_event_capacity(c);
+    evs = (weir_event *)malloc(evs_cap * sizeof *evs);
+    if (!evs) goto done;
     for (;;) {
         int kind = fgetc(f);
         uint64_t now;

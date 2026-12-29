@@ -38,8 +38,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     weir_event ev[64];
     if (!mem) {
         weir_config_default(&cfg);
-        cfg.send_bytes = 16384;
-        cfg.recv_bytes = 16384;
+        cfg.send_bytes = cfg.recv_bytes = 1024; /* a few messages fill them, so they wrap and have gaps */
         cfg.max_messages = 16;
         cfg.max_chunks = 32;
         cfg.max_sent_packets = 16;

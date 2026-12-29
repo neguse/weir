@@ -98,7 +98,8 @@ typedef struct weir_config {
                              to this size are accepted. 0: no probing */
     uint32_t send_bytes;        /* outgoing message buffer, given back in the order it was filled.
                                    The budget fills three quarters */
-    uint32_t recv_bytes;        /* incoming message buffer: no less than the peer's send_bytes */
+    uint32_t recv_bytes;        /* incoming message buffer. Reliable messages get seven eighths of it, and
+                                   none longer than that can arrive */
     uint32_t max_messages;      /* outgoing messages alive at once, all modes */
     uint32_t reliable_window;   /* per lane and reliable mode: sequence span allowed in flight on send
                                    and buffered on receive. Peers must use the same value. */
@@ -109,11 +110,12 @@ typedef struct weir_config {
                                                  WEIR_EV_TIMEOUT even if peer_timeout_us is longer; 0: none */
     uint32_t max_slots;         /* latest-value slots per lane; 0 disables weir_msg.slot */
     uint32_t initial_peer_credit; /* reliable bytes the peer is assumed to buffer before its first FLOW
-                                     frame tells; its advertisements follow its recv_bytes */
+                                     frame tells: at most seven eighths of its recv_bytes */
     uint32_t max_chunks;        /* outgoing fragments alive at once */
     uint32_t max_sent_packets;  /* unacknowledged packets tracked for loss detection */
     uint32_t max_sent_refs;     /* fragment references held by tracked packets */
-    uint32_t max_recv_messages; /* incoming messages buffered until polled */
+    uint32_t max_recv_messages; /* incoming messages buffered until polled, besides the ordered ones that
+                                   wait for a missing one: there is room for a window of those in every lane */
     uint32_t initial_rtt_us;
     uint32_t max_ack_delay_us;
     uint32_t granularity_us;

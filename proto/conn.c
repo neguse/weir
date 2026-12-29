@@ -73,14 +73,14 @@ typedef struct extent {
     bool handed;   /* incoming: the application may read it until the next weir_poll */
 } extent;
 
-/* A message buffer. A message lies in one piece, and the oldest one still held is where the free
- * part ends: what goes in between is free again only after it. */
+/* A message buffer. A message lies in one piece, after the newest or, if it does not fit there, at
+ * the front. The oldest one still held is where the free part ends: the room of what goes in
+ * between is a gap, out of use until ring_close_up. */
 typedef struct ring {
     uint8_t *buf;
     extent *extents;
     uint32_t cap;
     uint32_t used; /* bytes in extents */
-    uint32_t head; /* the next one starts here, or at 0 if it does not fit */
     uint32_t oldest;
     uint32_t newest;
     uint32_t count;
@@ -298,7 +298,8 @@ struct weir_conn {
     /* byte flow control: fresh reliable bytes stop at the peer's credit; we advertise ours */
     uint64_t sent_data;     /* reliable payload bytes sent for the first time */
     uint64_t peer_max_data; /* what the peer allows, cumulative */
-    uint64_t recv_data;     /* reliable payload bytes accepted */
+    uint64_t handed_data;   /* reliable payload bytes handed to the application */
+    uint64_t freed_data;    /* of these, back from it */
     uint64_t adv_max_data;  /* what we last advertised */
     bool flow_blocked;
     bool flow_due;          /* our credit grew enough that the peer should hear */
@@ -342,6 +343,7 @@ typedef struct layout {
     size_t total;
     size_t scratch, outgoing, out_extents, msgs, chunks, slot_msg, sent, refs;
     size_t incoming, in_extents, rslots, ev, ev_extent;
+    uint32_t in_count;
     uint32_t ev_cap;
 } layout;
 
@@ -361,22 +363,28 @@ static void ring_init(ring *r, uint8_t *buf, uint32_t cap, extent *extents, uint
     r->oldest = r->newest = WEIR_NONE;
 }
 
-/* Where the next len bytes go; WEIR_NONE if they do not fit in one piece. */
-static uint32_t ring_place(const ring *r, uint32_t len)
+static uint32_t ring_head(const ring *r) { return r->extents[r->newest].off + r->extents[r->newest].len; }
+
+/* The longest message that fits: it lies in one piece, so this is not the byte count. */
+static uint32_t ring_room(const ring *r)
 {
-    uint32_t tail;
-    if (r->oldest == WEIR_NONE) return len <= r->cap ? 0 : WEIR_NONE;
+    uint32_t head, tail;
+    if (r->oldest == WEIR_NONE) return r->cap;
+    head = ring_head(r);
     tail = r->extents[r->oldest].off;
-    if (r->head < tail) return tail - r->head > len ? r->head : WEIR_NONE;
-    if (r->cap - r->head >= len) return r->head;
-    return tail > len ? 0 : WEIR_NONE;
+    if (head < tail) return tail - head - 1;
+    return (uint32_t)umax(r->cap - head, tail > 0 ? tail - 1 : 0);
 }
 
 static uint32_t ring_take(ring *r, uint32_t len)
 {
-    uint32_t i = r->spare, off = ring_place(r, len);
+    uint32_t i = r->spare, off = 0;
     extent *n;
-    if (i == WEIR_NONE || off == WEIR_NONE) return WEIR_NONE;
+    if (i == WEIR_NONE || len > ring_room(r)) return WEIR_NONE;
+    if (r->newest != WEIR_NONE) {
+        off = ring_head(r);
+        if (off >= r->extents[r->oldest].off && r->cap - off < len) off = 0;
+    }
     n = &r->extents[i];
     r->spare = n->next;
     r->spares--;
@@ -388,7 +396,6 @@ static uint32_t ring_take(ring *r, uint32_t len)
     if (r->newest != WEIR_NONE) r->extents[r->newest].next = i;
     else r->oldest = i;
     r->newest = i;
-    r->head = off + len;
     r->used += len;
     return i;
 }
@@ -404,29 +411,43 @@ static void ring_give(ring *r, uint32_t i)
     r->spare = i;
     r->spares++;
     r->used -= g->len;
-    if (r->oldest == WEIR_NONE) r->head = 0;
 }
 
 /* From the oldest to the newest: the room of those that have gone in between is not free yet. */
 static uint32_t ring_span(const ring *r)
 {
-    uint32_t tail;
+    uint32_t head, tail;
     if (r->oldest == WEIR_NONE) return 0;
+    head = ring_head(r);
     tail = r->extents[r->oldest].off;
-    return r->head >= tail ? r->head - tail : r->cap - tail + r->head;
+    return head >= tail ? head - tail : r->cap - tail + head;
 }
 
-/* The longest message that fits: it lies in one piece, so this is not the byte count. */
-static uint32_t ring_room(const ring *r)
-{
-    uint32_t tail;
-    if (r->oldest == WEIR_NONE) return r->cap;
-    tail = r->extents[r->oldest].off;
-    if (r->head < tail) return tail - r->head - 1;
-    return (uint32_t)umax(r->cap - r->head, tail > 0 ? tail - 1 : 0);
-}
+/* Free bytes outside the longest piece. */
+static uint32_t ring_gaps(const ring *r) { return r->cap - r->used - ring_room(r); }
 
 static uint8_t *ring_at(const ring *r, uint32_t i) { return r->buf + r->extents[i].off; }
+
+static void ring_move(ring *r, uint32_t i, uint32_t off)
+{
+    extent *m = &r->extents[i];
+    if (m->off != off) memmove(r->buf + off, r->buf + m->off, m->len);
+    m->off = off;
+}
+
+/* Messages move up against the two ends of the buffer, in the order they lie in: what is free is
+ * then one piece. */
+static void ring_close_up(ring *r)
+{
+    uint32_t i, first = r->extents[r->oldest].off, low = 0, high = r->cap;
+    for (i = r->newest; i != WEIR_NONE; i = r->extents[i].prev)
+        if (r->extents[i].off >= first) ring_move(r, i, high -= r->extents[i].len);
+    for (i = r->oldest; i != WEIR_NONE; i = r->extents[i].next)
+        if (r->extents[i].off < first) {
+            ring_move(r, i, low);
+            low += r->extents[i].len;
+        }
+}
 
 static int64_t pace_cap(const weir_conn *c);
 static void loss_begin(weir_conn *c, uint64_t now);
@@ -485,11 +506,13 @@ static bool compute_layout(const weir_config *cfg, layout *L)
     o += ALIGN16(sizeof(ref) * cfg->max_sent_refs);
     L->incoming = o;
     o += ALIGN16(cfg->recv_bytes);
+    /* ordered messages waiting for a missing one stay until it is here: there must be an extent left for it */
+    L->in_count = cfg->max_recv_messages + cfg->reliable_window * cfg->lane_count;
     L->in_extents = o;
-    o += ALIGN16(sizeof(extent) * cfg->max_recv_messages);
+    o += ALIGN16(sizeof(extent) * L->in_count);
     L->rslots = o;
     o += ALIGN16(sizeof(rslot) * cfg->reliable_window * 2 * cfg->lane_count);
-    L->ev_cap = cfg->max_messages + cfg->max_recv_messages + 1; /* + 1: WEIR_EV_TIMEOUT */
+    L->ev_cap = cfg->max_messages + L->in_count + 1; /* + 1: WEIR_EV_TIMEOUT */
     L->ev = o;
     o += ALIGN16(sizeof(weir_event) * L->ev_cap);
     L->ev_extent = o;
@@ -512,7 +535,7 @@ void weir_config_default(weir_config *cfg)
     cfg->max_chunks = 2048;
     cfg->max_sent_packets = 1024;
     cfg->max_sent_refs = 4096;
-    cfg->max_recv_messages = 2048;
+    cfg->max_recv_messages = 1024;
     cfg->initial_rtt_us = 100000;
     cfg->max_ack_delay_us = 10000;
     cfg->granularity_us = 1000;
@@ -575,7 +598,7 @@ weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uin
     c->pto_timer = WEIR_NO_TIME;
     c->last_ae_sent = now_us;
     c->last_recv_time = now_us;
-    ring_init(&c->incoming, base + L.incoming, cfg->recv_bytes, (extent *)(base + L.in_extents), cfg->max_recv_messages);
+    ring_init(&c->incoming, base + L.incoming, cfg->recv_bytes, (extent *)(base + L.in_extents), L.in_count);
     c->rslots = (rslot *)(base + L.rslots);
     c->rwin = cfg->reliable_window;
     c->ack_timer = WEIR_NO_TIME;
@@ -613,13 +636,11 @@ weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uin
 }
 
 /* ---- byte flow control ----
- * The receiver advertises recv_data plus three quarters of its free buffer (the rest is
- * for unreliable messages); the sender never sends fresh reliable bytes past it. */
+ * The receiver advertises the reliable bytes the application is done with plus seven eighths
+ * of its buffer; the sender never sends fresh reliable bytes past it. The last eighth is for
+ * unreliable messages, however many reliable ones wait, and for gaps. */
 
-static uint64_t credit_now(const weir_conn *c)
-{
-    return c->recv_data + (uint64_t)ring_room(&c->incoming) * 3 / 4;
-}
+static uint64_t credit_now(const weir_conn *c) { return c->freed_data + c->incoming.cap - c->incoming.cap / 8; }
 
 /* Room grew enough since the last advertisement to be worth a datagram of its own. */
 static bool flow_should_advertise(const weir_conn *c)
@@ -901,15 +922,14 @@ static uint32_t take_room(weir_conn *c, ring *r, uint32_t len)
     return i;
 }
 
-static void ev_push(weir_conn *c, uint32_t type, uint32_t lane_id, uint32_t mode, uint64_t tag, uint32_t off,
-                    uint32_t len, uint32_t held)
+static void ev_push(weir_conn *c, uint32_t type, uint32_t lane_id, uint32_t mode, uint64_t tag, uint32_t held)
 {
     weir_event *e = &c->ev[c->ev_head % c->ev_cap];
     e->type = type;
     e->mode = mode;
     e->lane = lane_id;
-    e->offset = off;
-    e->length = len;
+    e->offset = 0; /* a message can move until it is handed over */
+    e->length = held == WEIR_NONE ? 0 : c->incoming.extents[held].len;
     e->reserved = 0;
     e->tag = tag;
     c->ev_extent[c->ev_head % c->ev_cap] = held;
@@ -1013,7 +1033,7 @@ static void msg_finish(weir_conn *c, uint32_t mi, uint32_t ev_type)
 {
     msg *m = &c->msgs[mi];
     lane *l = &c->lanes[m->lane];
-    ev_push(c, ev_type, m->lane, m->mode, m->tag, 0, 0, WEIR_NONE);
+    ev_push(c, ev_type, m->lane, m->mode, m->tag, WEIR_NONE);
     if (m->mode >= WEIR_RELIABLE_UNORDERED) {
         uint32_t k = m->mode == WEIR_RELIABLE_ORDERED ? 1u : 0u;
         if (m->mprev != WEIR_NONE) c->msgs[m->mprev].mnext = m->mnext;
@@ -1873,7 +1893,7 @@ static void run_timers(weir_conn *c, uint64_t now)
         c->loss_timer = c->pto_timer = WEIR_NO_TIME;
         c->probes_pending = 0;
         fail_live_messages(c);
-        ev_push(c, WEIR_EV_TIMEOUT, 0, 0, 0, 0, 0, WEIR_NONE);
+        ev_push(c, WEIR_EV_TIMEOUT, 0, 0, 0, WEIR_NONE);
     }
 }
 
@@ -2387,7 +2407,7 @@ uint64_t weir_next_timeout(const weir_conn *c)
 
 static void deliver(weir_conn *c, uint32_t lane_id, uint32_t mode, uint32_t held)
 {
-    ev_push(c, WEIR_EV_MESSAGE, lane_id, mode, 0, c->incoming.extents[held].off, c->incoming.extents[held].len, held);
+    ev_push(c, WEIR_EV_MESSAGE, lane_id, mode, 0, held);
     c->st.messages_delivered++;
 }
 
@@ -2503,7 +2523,6 @@ static int handle_msg(weir_conn *c, uint8_t type, const uint8_t *body, size_t le
             if (len != total) return -1;
         } else {
             if ((held = take_room(c, &c->incoming, (uint32_t)len)) == WEIR_NONE) return -2;
-            c->recv_data += len;
             memcpy(ring_at(&c->incoming, held), body, len);
             s->extent = held;
             s->len = (uint32_t)len;
@@ -2514,8 +2533,8 @@ static int handle_msg(weir_conn *c, uint8_t type, const uint8_t *body, size_t le
         }
     }
     if (s->state == RS_EMPTY) {
+        /* the whole message is reserved now, as the sender charged it */
         if ((held = take_room(c, &c->incoming, (uint32_t)total)) == WEIR_NONE) return -2;
-        c->recv_data += total; /* the whole message is reserved now, as the sender charged it */
         s->extent = held;
         s->len = (uint32_t)total;
         s->nranges = 0;
@@ -2644,7 +2663,7 @@ int weir_recv_ecn(weir_conn *c, const void *datagram, size_t len, uint64_t now, 
         c->loss_timer = c->pto_timer = WEIR_NO_TIME;
         c->probes_pending = 0;
         fail_live_messages(c);
-        ev_push(c, WEIR_EV_CLOSED, 0, 0, 0, 0, 0, WEIR_NONE);
+        ev_push(c, WEIR_EV_CLOSED, 0, 0, 0, WEIR_NONE);
     }
     return WEIR_OK;
 refuse:
@@ -2677,12 +2696,22 @@ size_t weir_poll(weir_conn *c, weir_event *out, size_t cap)
         next = c->incoming.extents[i].next;
         if (c->incoming.extents[i].handed) ring_give(&c->incoming, i);
     }
+    c->freed_data = c->handed_data;
+    /* The application holds none now, so messages can move. What the peer may still send has to fit in
+     * one piece, or the message that others wait for could stay out, and they would never leave: gaps
+     * get no more than half of what is not promised. */
+    if (ring_gaps(&c->incoming) > c->incoming.cap / 16) ring_close_up(&c->incoming);
     /* room freed for a peer that has been sending: tell it without waiting for its next packet */
-    if (!conn_over(c) && c->recv_data > 0 && flow_should_advertise(c)) c->flow_due = true;
+    if (!conn_over(c) && c->freed_data > 0 && flow_should_advertise(c)) c->flow_due = true;
     while (n < cap && c->ev_tail < c->ev_head) {
         uint32_t slot = (uint32_t)(c->ev_tail % c->ev_cap);
         out[n] = c->ev[slot];
-        if (out[n].type == WEIR_EV_MESSAGE) c->incoming.extents[c->ev_extent[slot]].handed = true;
+        if (out[n].type == WEIR_EV_MESSAGE) {
+            extent *held = &c->incoming.extents[c->ev_extent[slot]];
+            held->handed = true;
+            out[n].offset = held->off;
+            if (out[n].mode >= WEIR_RELIABLE_UNORDERED) c->handed_data += held->len;
+        }
         c->ev_tail++;
         n++;
     }

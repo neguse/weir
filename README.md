@@ -119,9 +119,9 @@ next messages are is not known, so an application that goes over to much smaller
 once can still run out of `max_messages`.
 
 Size `send_bytes` for the few round trips a resend can take: three quarters for the rate,
-the last one for the updates. Give the peer's `recv_bytes` no less. The receive buffer is
-given back in order as well: when messages that wait for a missing one have filled it, the
-missing one has no room to arrive in, and the connection stops for good.
+the last one for the updates. The peer's `recv_bytes` holds the ordered messages that wait
+for a missing one: a smaller one slows bulk data down, but does not stop the connection as
+long as each message fits in seven eighths of it.
 
 Once a round trip the safe rate moves towards 5/4 of the rate at which bytes left the
 path, with `rate_rise_us` as the time constant. An application that sends little does not
@@ -241,14 +241,18 @@ peer while data is outstanding, `WEIR_EV_TIMEOUT` is reported and the connection
 Peers must agree on connection ids, keys, `mtu`, `lane_count` and `reliable_window` out
 of band. The window bounds the sequence span in flight per lane and reliable mode. Bytes
 are flow controlled as well: the receiver advertises in FLOW frames how many reliable
-bytes it can take (its free buffer, a quarter kept for unreliable messages), and the
-sender holds fresh reliable messages, whole, at that credit; a message once begun is
-never held, so a receiver never waits on a fragment the sender may not send. The
-handshake carries each side's credit; raw connections start from `initial_peer_credit`.
-A datagram the receiver cannot hold anyway is refused (`packets_refused`) and comes
-again later. `lane_timeout_us` shortens the silence allowed while that lane has data in
-flight, so an input lane can detect a dead peer faster than the connection's
-`peer_timeout_us`.
+bytes it can take (seven eighths of its buffer on top of what its application is done
+with; the last eighth stays for unreliable messages), and the sender holds fresh reliable
+messages, whole, at that credit; a message once begun is never held, so a receiver never
+waits on a fragment the sender may not send. The handshake carries each side's credit;
+raw connections start from `initial_peer_credit`. Ordered messages that wait for a
+missing one always leave it room: `weir_poll` closes the gaps in the buffer, and the
+places for a whole window in every lane come on top of `max_recv_messages`. A datagram
+the receiver cannot hold, because the application polls too rarely, is refused
+(`packets_refused`) and comes again later.
+
+`lane_timeout_us` shortens the silence allowed while that lane has data in flight, so an
+input lane can detect a dead peer faster than the connection's `peer_timeout_us`.
 
 ## Not here
 
