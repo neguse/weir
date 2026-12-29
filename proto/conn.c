@@ -189,6 +189,7 @@ struct weir_conn {
     uint32_t pto_count;
     uint32_t inflight_ae;
     uint32_t probes_pending;
+    uint32_t probed; /* the last chunk that had its turn in a probe */
     bool reorder_seen;
     uint32_t reo_mult;
     uint32_t reo_pkts;
@@ -2009,14 +2010,20 @@ static size_t write_chunk_frame(weir_conn *c, uint8_t *out, size_t cap, uint32_t
     return pos + ch->len;
 }
 
-/* The oldest in-flight reliable chunk, to carry in a probe. */
+/* The oldest in-flight reliable chunk, to carry in a probe. While probes go unanswered the second of
+ * each two takes the others in turn: the peer may have to refuse the oldest until one of them is there. */
 static uint32_t probe_candidate(weir_conn *c)
 {
-    uint32_t i, best = WEIR_NONE;
-    for (i = 0; i < c->chunk_cap; i++) {
-        chunk *ch = &c->chunks[i];
-        if (ch->state != CH_INFLIGHT || c->msgs[ch->msg].mode < WEIR_RELIABLE_UNORDERED) continue;
-        if (best == WEIR_NONE || ch->serial < c->chunks[best].serial) best = i;
+    bool in_turn = c->pto_count > 1 && c->probes_pending < WEIR_PTO_PROBES;
+    uint32_t i, n, best = WEIR_NONE;
+    for (n = 1; n <= c->chunk_cap; n++) {
+        i = (c->probed + n) % c->chunk_cap;
+        if (c->chunks[i].state != CH_INFLIGHT || c->msgs[c->chunks[i].msg].mode < WEIR_RELIABLE_UNORDERED) continue;
+        if (best == WEIR_NONE || c->chunks[i].serial < c->chunks[best].serial) best = i;
+        if (in_turn) {
+            c->probed = i;
+            break;
+        }
     }
     return best;
 }

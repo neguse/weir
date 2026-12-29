@@ -233,8 +233,11 @@ RACK/PTO as in RFC 9002, with the reordering tolerance of RFC 8985: a packet ack
 after it was declared lost counts as a spurious loss (`packets_lost_spurious`), widens the
 time threshold by `min_rtt / 4` per RTT, and the packet threshold follows the largest
 reordering seen. Both relax after 16 loss rounds without new evidence. Probe timeouts
-back off to `2^pto_backoff_max`; after `peer_timeout_us` without any datagram from the
-peer while data is outstanding, `WEIR_EV_TIMEOUT` is reported and the connection stops.
+back off to `2^pto_backoff_max` and send two probes each. They carry the oldest piece of
+data, and from the second unanswered timeout on one of the two carries the others in turn:
+the peer may be unable to hold the oldest before it has another. After `peer_timeout_us`
+without any datagram from the peer while data is outstanding, `WEIR_EV_TIMEOUT` is reported
+and the connection stops.
 
 ## Configuration
 
@@ -248,8 +251,8 @@ waits on a fragment the sender may not send. The handshake carries each side's c
 raw connections start from `initial_peer_credit`. Ordered messages that wait for a
 missing one always leave it room: `weir_poll` closes the gaps in the buffer, and the
 places for a whole window in every lane come on top of `max_recv_messages`. A datagram
-the receiver cannot hold, because the application polls too rarely, is refused
-(`packets_refused`) and comes again later.
+the receiver cannot hold, because the application polls too rarely or too many messages
+are there only in part, is refused (`packets_refused`) and comes again later.
 
 `lane_timeout_us` shortens the silence allowed while that lane has data in flight, so an
 input lane can detect a dead peer faster than the connection's `peer_timeout_us`.

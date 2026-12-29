@@ -819,6 +819,70 @@ static void test_waiting_leaves_slots(void)
     pair_close(&p);
 }
 
+/* The receiver tells what it has, and all that comes for a second is lost. From then on nothing is, but it may
+ * have to refuse. Returns how many messages it gets. */
+static int arrive_after_outage(pair *p)
+{
+    uint8_t pk[MTU];
+    uint32_t i;
+    size_t n;
+    int got = 0;
+    n = emit_one(p->b, pk, p->now + p->cfg.max_ack_delay_us);
+    CHECK_EQ(weir_recv(p->a, pk, n, p->now), WEIR_OK);
+    for (i = 0; i < 120; i++) {
+        p->now += 50000;
+        while ((n = weir_emit(p->a, pk, sizeof pk, p->now)) > 0)
+            if (i >= 20) weir_recv(p->b, pk, n, p->now);
+        got += drain(p->b, WEIR_EV_MESSAGE);
+        while ((n = weir_emit(p->b, pk, sizeof pk, p->now)) > 0) CHECK_EQ(weir_recv(p->a, pk, n, p->now), WEIR_OK);
+    }
+    return got;
+}
+
+/* There is no place for the first message, nor for two others, until one that is there in part is whole. */
+static void test_the_rest_comes_before_the_oldest(void)
+{
+    pair p;
+    weir_config ca, cb;
+    uint8_t m[1300] = {0}, pk[MTU];
+    uint32_t i;
+    size_t n;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.reliable_window = cb.reliable_window = 4;
+    cb.max_recv_messages = 1;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 4; i++) {
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, 1, 0), WEIR_OK);
+        n = emit_one(p.a, pk, p.now);
+        if (i > 0) CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    }
+    for (i = 0; i < 4; i++) {
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_UNORDERED, m, sizeof m, 0), WEIR_OK);
+        emit_one(p.a, pk, p.now); /* the first of two pieces is lost */
+        n = emit_one(p.a, pk, p.now);
+        if (i > 1) CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    }
+    CHECK_EQ(arrive_after_outage(&p), 8);
+    pair_close(&p);
+}
+
+/* A message torn into as many ranges as are tracked cannot take its first piece, which touches none. */
+static void test_torn_message_becomes_whole(void)
+{
+    static const uint8_t m[40000];
+    pair p;
+    uint8_t pk[MTU];
+    uint32_t i;
+    size_t n;
+    pair_open(&p);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, sizeof m, 0), WEIR_OK);
+    for (i = 0; (n = weir_emit(p.a, pk, sizeof pk, p.now)) > 0; i++)
+        if (i > 0 && i % 2 == 0 && i <= 32) CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    CHECK_EQ(arrive_after_outage(&p), 1);
+    pair_close(&p);
+}
+
 static void test_poll_small_cap(void)
 {
     pair p;
@@ -1885,6 +1949,8 @@ int main(void)
     test_free_room_in_pieces();
     test_waiting_leaves_bytes();
     test_waiting_leaves_slots();
+    test_the_rest_comes_before_the_oldest();
+    test_torn_message_becomes_whole();
     test_poll_small_cap();
     test_ack_range_overflow();
     test_peer_timeout();
