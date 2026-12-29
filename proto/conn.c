@@ -30,8 +30,7 @@
 #define WEIR_JUDGE_PACKETS 16           /* late packets in a row, over a round trip, before a queue is believed */
 #define WEIR_USUAL_PACKETS 32           /* rtt samples in a block, over two round trips */
 #define WEIR_USUAL_BLOCKS 8             /* steps in which the usual rtt is forgotten */
-#define WEIR_LOSS_PACKETS 64            /* losses are judged over this many packets: a tenth of fewer is chance */
-#define WEIR_LOSS_SIGNAL_PERMILLE 100
+#define WEIR_LOSS_PACKETS 64            /* losses are judged over this many packets: an eighth of fewer is chance */
 #define WEIR_INFLIGHT_MIN_PACKETS 4     /* the budget never holds back a sender with less than this out */
 #define WEIR_MIN_RTT_WINDOW_US 10000000 /* the lowest and the usual rtt are forgotten after this long */
 #define WEIR_REBIND_REPEATS 3           /* packets that carry REBIND after an address change */
@@ -92,6 +91,7 @@ typedef struct sent {
     uint32_t bytes;
     uint8_t state;
     uint8_t probe; /* an mtu probe: its fate sets the search range */
+    uint8_t nth;   /* its bit in loss_mask */
 } sent;
 
 typedef struct tsample {
@@ -250,10 +250,12 @@ struct weir_conn {
     uint64_t loss_pn;       /* the packets losses are counted in: from here */
     uint64_t loss_end;      /* to here, or WEIR_NO_TIME while more are to come */
     uint32_t loss_sent;
-    uint32_t loss_lost;
+    uint64_t loss_mask;     /* which of them were lost, a bit each */
     uint64_t loss_since;    /* when the first of them could leave, and acked_bytes then */
     uint64_t loss_acked;
-    uint32_t loss_usual;    /* permille: as much as sending less did not cure */
+    bool loss_again;        /* there were too many among those before, too */
+    uint32_t loss_usual;    /* permille: what sending less did not cure */
+    uint64_t loss_told;     /* when that was found */
     uint8_t trial;
     bool trial_again;       /* the delay was still growing at the first look */
     uint64_t trial_pn;      /* the first packet sent after the cut */
@@ -1271,7 +1273,8 @@ static void loss_begin(weir_conn *c, uint64_t now)
 {
     c->loss_pn = c->next_pn;
     c->loss_end = WEIR_NO_TIME;
-    c->loss_sent = c->loss_lost = 0;
+    c->loss_sent = 0;
+    c->loss_mask = 0;
     c->loss_since = now;
     c->loss_acked = c->acked_bytes;
 }
@@ -1282,22 +1285,31 @@ static bool loss_counts(const weir_conn *c, const sent *s)
     return s->pn >= c->loss_pn && s->pn < c->loss_end && !s->probe;
 }
 
+/* A full queue goes on delivering, so what it drops is spread among what gets through. While a
+ * radio is out of reach nothing does: the longest run is left out. And a loss that is gone by
+ * itself would look cured by any cut, so it has to last before a cut can tell anything. */
 static void loss_judge(weir_conn *c, uint64_t now)
 {
-    uint64_t got = (c->acked_bytes - c->loss_acked) * 1000000 / umax(now - c->loss_since, 1);
-    c->loss_permille = c->loss_lost * 1000 / WEIR_LOSS_PACKETS;
+    uint64_t got = (c->acked_bytes - c->loss_acked) * 1000000 / umax(now - c->loss_since, 1), m;
+    uint32_t lost = 0, run = 0, spread;
+    bool again = c->loss_again;
+    for (m = c->loss_mask; m; m &= m - 1) lost++;
+    for (m = c->loss_mask; m; m &= m << 1) run++;
+    c->loss_permille = lost * 1000 / WEIR_LOSS_PACKETS;
+    spread = run < WEIR_LOSS_PACKETS ? (lost - run) * 1000 / (WEIR_LOSS_PACKETS - run) : 0;
+    c->loss_again = false;
+    if (now > c->loss_told + WEIR_MIN_RTT_WINDOW_US) c->loss_usual = 0; /* the path may have changed */
     if (c->trial == TRIAL_LOSS) {
-        if (2 * (uint64_t)c->loss_permille > c->trial_level) {
-            c->loss_usual = (uint32_t)c->trial_level;
-            trial_undo(c, now);
-        }
-        c->trial = TRIAL_NONE;
-    } else if (c->trial == TRIAL_NONE && c->loss_permille > umax(WEIR_LOSS_SIGNAL_PERMILLE, 2 * c->loss_usual) &&
+        /* what is still lost is the path's own. The rest was ours, and so was that much of the rate */
+        if (spread < c->trial_level) c->trial_rate = c->trial_rate * (1000 - c->trial_level) / (1000 - spread);
+        c->loss_usual = spread;
+        c->loss_told = now;
+        trial_undo(c, now);
+    } else if (c->trial == TRIAL_NONE && 8 * (1000 - spread) < WEIR_CUT_NUM * (1000 - c->loss_usual) &&
                2000 * got >= c->rate_safe * (1000 - c->loss_permille)) {
         /* below half of what is safe it is not us */
-        trial_start(c, TRIAL_LOSS, c->loss_permille, got, now);
-    } else if (4 * c->loss_permille < c->loss_usual) {
-        c->loss_usual = 0;
+        if (again) trial_start(c, TRIAL_LOSS, spread, got, now);
+        else c->loss_again = true;
     }
     loss_begin(c, now);
 }
@@ -1324,7 +1336,7 @@ static void round_end(weir_conn *c, uint64_t now)
 /* Two probe timeouts in a row: nothing was heard for several rtts, so the rate is
  * halved at once. One alone is common under random loss and proves little. A silence is no
  * verdict either: if the first packets after it are on time, it was a stall or a radio out of
- * reach, and the rate returns. What was lost in it is not held against the rate. */
+ * reach, and the rate returns. */
 static void rate_on_pto(weir_conn *c, uint64_t now)
 {
     if (c->pto_count < 2) return;
@@ -1333,7 +1345,6 @@ static void rate_on_pto(weir_conn *c, uint64_t now)
     c->trial_pn = WEIR_NO_TIME; /* no packet is the answer to a cut that nothing got through */
     rate_set(c, c->rate_safe / 2, now);
     round_begin(c, now);
-    loss_begin(c, now);
 }
 
 /* Pacing: data leaves at safe + probe with a quarter of headroom, in bursts of one quantum.
@@ -1555,6 +1566,7 @@ static void sent_push(weir_conn *c, uint64_t pn, uint64_t now, uint64_t ref_firs
     s->bytes = bytes;
     s->state = state;
     s->probe = 0;
+    s->nth = (uint8_t)(c->loss_sent % WEIR_LOSS_PACKETS);
     c->sent_count++;
 }
 
@@ -1585,7 +1597,7 @@ static void packet_resolved(weir_conn *c, sent *s, bool acked)
         c->acked_bytes += s->bytes;
     } else {
         c->st.packets_lost++;
-        c->loss_lost += loss_counts(c, s);
+        if (loss_counts(c, s)) c->loss_mask |= (uint64_t)1 << s->nth;
     }
 }
 
@@ -1601,7 +1613,7 @@ static void packet_spurious(weir_conn *c, sent *s, uint64_t now)
     resolve_refs(c, s, true);
     c->st.packets_lost_spurious++;
     c->acked_bytes += s->bytes;
-    c->loss_lost -= loss_counts(c, s);
+    if (loss_counts(c, s)) c->loss_mask &= ~((uint64_t)1 << s->nth);
     trace(c, WEIR_TR_LOST, now, s->pn, 1);
     c->reo_persist = WEIR_REO_PERSIST;
     if (now < c->reo_grow_end) return; /* the window grows one step per RTT */

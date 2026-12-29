@@ -128,9 +128,12 @@ lower it. Four things do:
   delay shrinks by a quarter, the queue was ours and the cut stays. If not, it is someone
   else's, so the rate returns and the delay counts as usual. A sender that fills less than
   half of the path and does not pile up packets in it skips the experiment.
-- Loss. When more than a tenth of 64 packets is lost while at least half of the safe rate
-  is in use, the same experiment runs. If the loss does not halve, it is the path's own:
-  the rate returns and that much loss counts as usual.
+- Loss. A full queue goes on delivering, so its drops are spread among what arrives. A radio
+  out of reach delivers nothing, so the longest run of losses in 64 packets is left out.
+  When less than 7/8 of what usually gets through does, twice in a row and with at least
+  half of the safe rate in use, the same experiment runs. What is still lost then is the
+  path's own and counts as usual for ten seconds. The rate returns, less the share of it
+  that was lost to a queue of ours.
 - ECN CE marks move it towards 7/8, with `rate_fall_us` as the time constant.
 - Two probe timeouts in a row halve it, until packets come back in the usual time again.
 

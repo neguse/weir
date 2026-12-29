@@ -19,8 +19,10 @@
 #define STATE_BPS 200000 /* a game's state updates and nothing else */
 
 typedef struct path {
+    uint64_t run_us;   /* 0: RUN_US */
     uint32_t queue_ms; /* what the bottleneck can hold */
     uint32_t loss_permille;
+    int loss_ends;           /* with the first third */
     uint32_t reorder_us;     /* every packet is late by up to this, on its own */
     uint32_t jitter_us;      /* the same, but none overtakes another */
     uint32_t jitter_rare;    /* only one in this many is, and holds up the rest; 0: all */
@@ -28,10 +30,13 @@ typedef struct path {
     uint32_t stall_us;       /* ... for this long */
     uint32_t outage_every;   /* the same in us, but all that is sent meanwhile is lost */
     uint32_t outage_us;
+    uint32_t outage_spares;  /* permille of that, which gets through after all */
     uint64_t middle_bps;     /* the bandwidth in the middle third, and in the last; 0: as before */
     uint64_t last_bps;
     uint32_t other_window; /* packets someone else keeps in flight, from the middle third on */
     int other_bursts;      /* not all the time: a twelfth of the second second, two of the third, ... */
+    uint32_t other_every;  /* or this often in us ... */
+    uint32_t other_us;     /* ... for this long */
 } path;
 
 typedef struct app {
@@ -39,11 +44,14 @@ typedef struct app {
     uint64_t demand_bps; /* 0: all it is offered */
     uint32_t reads;      /* of the budget in a frame */
     int heedless;        /* sends its demand whatever the budget says */
+    uint32_t updates;    /* bytes of state update in a frame besides, whatever the budget says */
+    int unreliable;      /* sends nothing again */
 } app;
 
 typedef struct result {
     uint64_t safe_bps; /* the mean */
     uint64_t safe_max_bps;
+    uint64_t short_us;      /* how long it was less than the application's demand */
     uint64_t got_bps;       /* payload that arrived */
     uint64_t wait_us;       /* the longest at the bottleneck */
     uint32_t loss_permille; /* the most the connection measured */
@@ -75,13 +83,19 @@ static void app_frame(weir_conn *c, const app *a, uint64_t now)
     uint64_t left = a->demand_bps ? a->demand_bps / 8 * FRAME_US / 1000000 : UINT64_MAX;
     weir_budget b = {0, 0};
     uint32_t i;
+    if (a->updates) {
+        weir_msg m;
+        memset(&m, 0, sizeof m);
+        m.mode = WEIR_UNRELIABLE_SEQUENCED;
+        weir_send(c, &m, payload, a->updates);
+    }
     for (i = 0; i < a->reads; i++) weir_budget_get(c, now, &b);
     if (!a->heedless && left > (uint64_t)b.safe_bytes + b.probe_bytes) left = (uint64_t)b.safe_bytes + b.probe_bytes;
     while (left > 0) {
         size_t len = left < MSG_BYTES ? (size_t)left : MSG_BYTES;
         weir_msg m;
         memset(&m, 0, sizeof m);
-        m.mode = WEIR_RELIABLE_UNORDERED;
+        m.mode = a->unreliable ? WEIR_UNRELIABLE : WEIR_RELIABLE_UNORDERED;
         if (weir_send(c, &m, payload, len) != WEIR_OK) break;
         left -= len;
     }
@@ -111,10 +125,11 @@ static void line_change(sim_link *l, uint64_t now, uint64_t stop_us, uint64_t bp
     l->cfg.bandwidth_bps = bps;
 }
 
-static int other_sends(const path *p, uint64_t now)
+static int other_sends(const path *p, uint64_t now, uint64_t run_us)
 {
     if (p->other_bursts) return now % 1000000 * 12 < now / 1000000 * 1000000;
-    return now > RUN_US / 3;
+    if (p->other_every) return now % p->other_every < p->other_us;
+    return now > run_us / 3;
 }
 
 static result run(const char *name, const path *p, const app *a)
@@ -125,7 +140,7 @@ static result run(const char *name, const path *p, const app *a)
     result r;
     void *raw_a, *raw_b;
     weir_conn *ca = open_side(0, a->start_bps, &raw_a), *cb = open_side(1, a->start_bps, &raw_b);
-    uint64_t now, last_arrival = 0, rng = 1, samples = 0, got;
+    uint64_t now, run_us = p->run_us ? p->run_us : RUN_US, last_arrival = 0, rng = 1, samples = 0, got;
     uint32_t other_head = 0, other_n = 0;
     uint8_t buf[SIM_PACKET_MAX];
     size_t n;
@@ -141,18 +156,20 @@ static result run(const char *name, const path *p, const app *a)
     sim_link_init(&line, &cfg, 1);
     CHECK(ca != NULL && cb != NULL);
     if (!ca || !cb) return r;
-    for (now = TICK_US; now <= RUN_US; now += TICK_US) {
-        int last = now > RUN_US / 3 * 2;
-        uint64_t bps = last ? p->last_bps : now > RUN_US / 3 ? p->middle_bps : 0;
+    for (now = TICK_US; now <= run_us; now += TICK_US) {
+        int last = now > run_us / 3 * 2;
+        uint64_t bps = last ? p->last_bps : now > run_us / 3 ? p->middle_bps : 0;
+        if (p->loss_ends && now > run_us / 3) line.cfg.loss_permille = 0;
         if (bps && bps != line.cfg.bandwidth_bps) line_change(&line, now, 0, bps);
         if (p->stall_every_us && now % p->stall_every_us == 0)
             line_change(&line, now, p->stall_us, line.cfg.bandwidth_bps);
         if (p->outage_every)
-            line.cfg.loss_permille = now % p->outage_every + p->outage_us >= p->outage_every ? 1000 : 0;
+            line.cfg.loss_permille =
+                now % p->outage_every + p->outage_us >= p->outage_every ? 1000 - p->outage_spares : 0;
         /* someone else: a fixed window, one more packet for each that is through or lost */
         for (; other_n > 0 && other_due[other_head] <= now; other_n--)
             other_head = (other_head + 1) % SIM_LINK_CAPACITY;
-        for (; other_sends(p, now) && other_n < p->other_window; other_n++) {
+        for (; other_sends(p, now, run_us) && other_n < p->other_window; other_n++) {
             memset(buf, 0, OTHER_BYTES);
             CHECK(sim_link_push(&line, now, buf, OTHER_BYTES) >= 0);
             other_due[(other_head + other_n) % SIM_LINK_CAPACITY] = line.busy_until_us + 2 * DELAY_US;
@@ -186,6 +203,7 @@ static result run(const char *name, const path *p, const app *a)
             weir_signals_get(ca, &sg);
             r.safe_bps += sg.rate_safe_bps;
             if (sg.rate_safe_bps > r.safe_max_bps) r.safe_max_bps = sg.rate_safe_bps;
+            if (sg.rate_safe_bps < a->demand_bps) r.short_us += TICK_US;
             if (sg.loss_permille > r.loss_permille) r.loss_permille = sg.loss_permille;
             samples++;
         }
@@ -204,6 +222,8 @@ static result run(const char *name, const path *p, const app *a)
 
 static const app bulk = {.start_bps = 512000, .reads = 1};
 static const app state = {.start_bps = LINK_BPS / 2, .demand_bps = STATE_BPS, .reads = 1};
+static const app both = {.start_bps = 512000, .reads = 1, .updates = 200};
+static const app stream = {.start_bps = LINK_BPS / 2, .demand_bps = LINK_BPS * 8 / 10, .reads = 1, .unreliable = 1};
 
 static void test_jitter_alone_costs_no_budget(void)
 {
@@ -234,17 +254,33 @@ static void test_stalls_alone_cost_no_budget(void)
 static void test_a_radio_out_of_reach_costs_no_budget(void)
 {
     static const path p = {.queue_ms = 200, .jitter_us = 5000, .outage_every = 1500000, .outage_us = 300000};
+    static const path frequent = {.queue_ms = 200, .jitter_us = 5000, .outage_every = 150000, .outage_us = 50000};
     result r = run("outages, bulk", &p, &bulk);
     CHECK(r.got_bps >= LINK_BPS / 2);
     r = run("outages, state", &p, &state);
     CHECK(r.safe_bps >= LINK_BPS / 2);
+    r = run("outages, both", &p, &both);
+    CHECK(r.got_bps >= LINK_BPS / 2);
+    r = run("short and frequent outages, both", &frequent, &both);
+    CHECK(r.got_bps >= LINK_BPS / 2);
 }
 
 static void test_random_loss_costs_no_budget(void)
 {
     static const path p = {.queue_ms = 200, .loss_permille = 500};
+    static const path less = {.run_us = 36000000, .queue_ms = 200, .loss_permille = 150};
+    static const path spells = {
+        .queue_ms = 200, .jitter_us = 5000, .outage_every = 200000, .outage_us = 50000, .outage_spares = 300};
+    static const path long_spells = {
+        .queue_ms = 200, .jitter_us = 5000, .outage_every = 4000000, .outage_us = 2000000, .outage_spares = 700};
     result r = run("random loss, bulk", &p, &bulk);
     CHECK(r.got_bps >= LINK_BPS / 2);
+    r = run("random loss in short spells, both", &spells, &both);
+    CHECK(r.got_bps >= LINK_BPS / 2);
+    r = run("random loss in long spells, state", &long_spells, &state);
+    CHECK(r.safe_bps >= LINK_BPS / 2);
+    r = run("random loss, stream", &less, &stream);
+    CHECK(r.short_us <= 250000);
 }
 
 static void test_reordering_alone_costs_no_budget(void)
@@ -283,6 +319,13 @@ static void test_someone_elses_download_costs_no_budget(void)
     CHECK(r.safe_bps >= LINK_BPS / 2);
     r = run("bursts and long stalls, state", &long_stalls, &state);
     CHECK(r.safe_bps >= LINK_BPS / 2);
+}
+
+static void test_someone_elses_losses_leave_no_inflated_budget(void)
+{
+    static const path p = {.queue_ms = 5, .other_window = 60, .other_every = 4000000, .other_us = 2500000};
+    result r = run("someone else comes and goes, bulk", &p, &bulk);
+    CHECK(r.safe_max_bps <= LINK_BPS * 3 / 2);
 }
 
 static void test_someone_elses_queue_leaves_a_share(void)
@@ -326,10 +369,24 @@ static void test_jitter_does_not_hide_a_queue_of_our_own(void)
 
 static void test_a_shallow_queue_bounds_the_budget(void)
 {
-    static const path p = {.queue_ms = 5};
+    static const path p = {.queue_ms = 5}, shallower = {.queue_ms = 3}, lossy = {.queue_ms = 3, .loss_permille = 300};
     result r = run("shallow queue, bulk", &p, &bulk);
     CHECK(r.safe_max_bps <= LINK_BPS * 3 / 2);
     CHECK(r.got_bps >= LINK_BPS / 2);
+    r = run("shallower queue, bulk", &shallower, &bulk);
+    CHECK(r.safe_max_bps <= LINK_BPS * 3 / 2);
+    CHECK(r.got_bps >= LINK_BPS / 2);
+    r = run("shallow queue behind random loss, bulk", &lossy, &bulk);
+    CHECK(r.safe_max_bps <= LINK_BPS * 2);
+    CHECK(r.got_bps >= LINK_BPS / 2);
+}
+
+static void test_a_path_that_stops_losing_is_not_taken_for_lossy(void)
+{
+    static const path p = {.run_us = 36000000, .queue_ms = 5, .loss_permille = 500, .loss_ends = 1,
+                           .middle_bps = LINK_BPS * 45 / 100, .last_bps = LINK_BPS * 45 / 100};
+    result r = run("random loss, then a shallow queue", &p, &stream);
+    CHECK(r.safe_max_bps <= LINK_BPS * 3 / 4);
 }
 
 static void test_the_budget_returns_when_the_path_does(void)
@@ -370,11 +427,13 @@ int main(void)
     test_reordering_alone_costs_no_budget();
     test_a_packet_that_was_only_late_is_no_loss();
     test_someone_elses_download_costs_no_budget();
+    test_someone_elses_losses_leave_no_inflated_budget();
     test_someone_elses_queue_leaves_a_share();
     test_a_narrower_path_lowers_the_budget();
     test_a_path_too_narrow_for_state_lowers_the_budget();
     test_jitter_does_not_hide_a_queue_of_our_own();
     test_a_shallow_queue_bounds_the_budget();
+    test_a_path_that_stops_losing_is_not_taken_for_lossy();
     test_the_budget_returns_when_the_path_does();
     test_reading_the_budget_changes_nothing_sent();
     test_reading_twice_a_frame_costs_nothing();

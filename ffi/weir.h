@@ -134,7 +134,7 @@ typedef struct weir_config {
                                     it, so it leaves in fewer, fuller datagrams (radio wake-ups); resends,
                                     acks and probes never wait. 0: off */
     /* Send rate control. The budget tracks the rate the network confirmed, between min and
-     * max (0: no max). Queueing delay or loss lowers it at once, and it returns if sending
+     * max (0: no max). Queueing delay or loss that lasts lowers it, and it returns if sending
      * less did not help; ECN marks lower it with the fall time constant. It rises with the
      * rise one as deliveries prove more is fine. */
     uint64_t initial_rate_bps;
