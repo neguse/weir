@@ -45,6 +45,7 @@ typedef struct app {
     uint32_t reads;      /* of the budget in a frame */
     int heedless;        /* sends its demand whatever the budget says */
     uint32_t updates;    /* bytes of state update in a frame besides, whatever the budget says */
+    uint32_t events;     /* the same, but reliable */
     int unreliable;      /* sends nothing again */
     uint32_t msg_bytes;  /* the messages all but the updates go in; 0: MSG_BYTES */
     uint32_t max_chunks; /* of its connection; 0: the default */
@@ -98,6 +99,7 @@ static void app_frame(weir_conn *c, const app *a, uint64_t now, result *r)
     weir_budget b = {0, 0};
     uint32_t i;
     if (a->updates && !send_message(c, WEIR_UNRELIABLE_SEQUENCED, a->updates)) r->refused++;
+    if (a->events && !send_message(c, WEIR_RELIABLE_UNORDERED, a->events)) r->refused++;
     for (i = 0; i < a->reads; i++) weir_budget_get(c, now, &b);
     r->offered = b.safe_bytes;
     if (!a->heedless && left > (uint64_t)b.safe_bytes + b.probe_bytes) left = (uint64_t)b.safe_bytes + b.probe_bytes;
@@ -406,20 +408,25 @@ static void test_the_budget_returns_when_the_path_does(void)
     CHECK(r.safe_max_bps >= LINK_BPS / 2);
 }
 
-/* run() looks at that on every path. On this one, what waits for a late resend uses up one thing
+/* run() looks at that on every path. On these, what waits for a late resend uses up one thing
  * after the other: bytes, the reliable window, messages, chunks. */
 static void test_nothing_within_the_budget_is_refused(void)
 {
-    static const path p = {.queue_ms = 200, .jitter_us = 60000, .loss_permille = 50};
+    static const path late = {.queue_ms = 200, .jitter_us = 200000, .loss_permille = 50};
+    static const path sooner = {.queue_ms = 200, .jitter_us = 60000, .loss_permille = 50};
     app a = both;
-    run("late resends, both", &p, &a);
+    run("late resends, both", &late, &a);
+    a.msg_bytes = 300;
+    a.events = 40;
+    run("late resends, both and events, 300 bytes", &late, &a);
+    a.events = 0;
     a.msg_bytes = 100;
-    run("late resends, both, small messages", &p, &a);
+    run("late resends, both, 100 bytes", &sooner, &a);
     a.unreliable = 1;
-    run("losses, both, small messages", &p, &a);
+    run("losses, both, 100 bytes", &sooner, &a);
     a = both;
     a.max_chunks = 64;
-    run("late resends, both, few chunks", &p, &a);
+    run("resends, both, few chunks", &sooner, &a);
 }
 
 static void test_a_few_tiny_messages_do_not_close_the_budget(void)

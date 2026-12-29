@@ -413,16 +413,6 @@ static void ring_give(ring *r, uint32_t i)
     r->used -= g->len;
 }
 
-/* From the oldest to the newest: the room of those that have gone in between is not free yet. */
-static uint32_t ring_span(const ring *r)
-{
-    uint32_t head, tail;
-    if (r->oldest == WEIR_NONE) return 0;
-    head = ring_head(r);
-    tail = r->extents[r->oldest].off;
-    return head >= tail ? head - tail : r->cap - tail + head;
-}
-
 /* Free bytes outside the longest piece. */
 static uint32_t ring_gaps(const ring *r) { return r->cap - r->used - ring_room(r); }
 
@@ -1465,7 +1455,7 @@ static int64_t room_within(int64_t room, uint64_t cap, uint64_t used, uint64_t m
  * whatever the budget says: a quarter of the buffer, an eighth of what counts messages. */
 static int64_t send_room(const weir_conn *c)
 {
-    int64_t room = (int64_t)c->outgoing.cap * 3 / 4 - (int64_t)ring_span(&c->outgoing);
+    int64_t room = (int64_t)c->outgoing.cap * 3 / 4 - (int64_t)c->outgoing.used;
     uint32_t msgs = c->outgoing.count - c->outgoing.spares, chunks = c->chunk_cap - c->chunk_free_count, i, k;
     if (msgs == 0) return room;
     room = room_within(room, c->outgoing.count, msgs, c->outgoing.used / msgs);
@@ -1927,6 +1917,10 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
         uint32_t *sr = &c->slot_msg[(size_t)d->lane * c->cfg.max_slots + (d->slot - 1)];
         if (*sr != WEIR_NONE) msg_expire(c, *sr); /* the value it carried is stale now */
     }
+    /* Closing up copies all that is held, so only if the message fits then, and not for the last
+     * 1/32: a buffer that is kept full would be copied for every few bytes that leave it. */
+    if (ring_room(&c->outgoing) < len32 && c->outgoing.cap - c->outgoing.used > umax(len32, c->outgoing.cap / 32))
+        ring_close_up(&c->outgoing);
     if (c->chunk_free_count < nchunks || (mi = take_room(c, &c->outgoing, len32)) == WEIR_NONE) return WEIR_E_NOSPACE;
     was_idle = !lane_has_data(c, d->lane);
     if (len32 > 0) memcpy(ring_at(&c->outgoing, mi), data, len32);

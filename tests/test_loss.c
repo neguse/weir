@@ -102,7 +102,10 @@ static void side_open(side *s, uint8_t who)
     weir_config_default(&cfg);
     cfg.mtu = MTU;
     cfg.max_mtu = (uint16_t)current_max_mtu;
-    if (current_recv_bytes) cfg.recv_bytes = current_recv_bytes;
+    if (current_recv_bytes) {
+        cfg.recv_bytes = current_recv_bytes;
+        cfg.initial_peer_credit = current_recv_bytes / 8 * 7; /* no handshake tells the peer */
+    }
     /* A is the server: its id travels on every client packet; the server -> client
      * direction uses a zero-length id. */
     cfg.local_cid_len = who == 0 ? 8 : 0;

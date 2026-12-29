@@ -681,6 +681,71 @@ static void take_whole(pair *p, uint32_t *ordered)
     }
 }
 
+/* A message that waits for its acknowledgment holds its own bytes and no more. What was sent after it
+ * and is acknowledged leaves room, which is offered and taken. The newest is always on its way, so
+ * that room lies in between. */
+static void test_unacked_holds_only_itself(void)
+{
+    pair p;
+    weir_config ca, cb;
+    weir_budget b;
+    uint8_t m[1000], pk[MTU], ack[MTU];
+    uint32_t i, len, ordered = 0;
+    size_t n, ack_len = 0;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.send_bytes = 8192;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 100; i++) {
+        len = 1000 - i % 3 * 300;
+        memset(m, (int)i, sizeof m);
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, len, 0), WEIR_OK);
+        p.now += 10000;
+        while ((n = weir_emit(p.a, pk, sizeof pk, p.now)) > 0)
+            if (!carries_first(&cb, pk, n)) CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+        if (ack_len > 0) CHECK_EQ(weir_recv(p.a, ack, ack_len, p.now), WEIR_OK);
+        ack_len = weir_emit(p.b, ack, sizeof ack, p.now + p.cfg.max_ack_delay_us);
+        weir_budget_get(p.a, p.now, &b);
+        CHECK_EQ(b.safe_bytes + b.probe_bytes, 8192 * 3 / 4 - 1000 - (i > 0 ? len : 0));
+    }
+    take_whole(&p, &ordered);
+    CHECK_EQ(ordered, 0);
+    run(&p, 2000000);
+    take_whole(&p, &ordered);
+    CHECK_EQ(ordered, 100);
+    pair_close(&p);
+}
+
+/* Free room in two places is as good as in one, and what moves to join them arrives whole. */
+static void test_free_room_in_pieces(void)
+{
+    static const uint32_t lens[] = {1000, 1000, 1000, 400, 1000, 1000, 1000, 1000, 700}; /* 92 are left */
+    pair p;
+    weir_config ca, cb;
+    uint8_t m[1000], pk[MTU];
+    uint32_t i, ordered = 0;
+    size_t n;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.send_bytes = 8192;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 9; i++) {
+        memset(m, (int)i, sizeof m);
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, lens[i], 0), WEIR_OK);
+        n = emit_one(p.a, pk, p.now);
+        if (lens[i] == 400) CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    }
+    memset(m, 9, sizeof m);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, 450, 0), WEIR_E_NOSPACE);
+    n = emit_one(p.b, pk, p.now + p.cfg.max_ack_delay_us);
+    CHECK_EQ(weir_recv(p.a, pk, n, p.now), WEIR_OK);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, m, 450, 0), WEIR_OK);
+    run(&p, 2000000);
+    take_whole(&p, &ordered);
+    CHECK_EQ(ordered, 10);
+    pair_close(&p);
+}
+
 /* One message stays missing while the ones behind it fill all that the receiver allows them. What
  * comes between them and goes again leaves no gaps for good: unreliable messages still get in, and so
  * does the missing one in the end. */
@@ -1816,6 +1881,8 @@ int main(void)
     test_spurious_loss();
     test_tracking_limits();
     test_reliable_window();
+    test_unacked_holds_only_itself();
+    test_free_room_in_pieces();
     test_waiting_leaves_bytes();
     test_waiting_leaves_slots();
     test_poll_small_cap();

@@ -110,18 +110,18 @@ than the safe rate accounts for, so it stops soon after the acks do. The transpo
 nothing: data beyond the budget queues and leaves at the controlled rate (pacing in
 `pacing_quantum_us` bursts); acks, probes and CLOSE are never held.
 
-The offer also stays within what `weir_send` can take. The send buffer is given back in
-the order it was filled: a message that waits for its acknowledgment holds its own space
-and that of everything sent after it. The budget fills three quarters of `send_bytes`, and
-seven eighths of `max_messages`, `max_chunks` and each `reliable_window`. The rest is for
-what the application sends whatever the budget says, such as state updates. How small the
-next messages are is not known, so an application that goes over to much smaller ones at
-once can still run out of `max_messages`.
+The offer also stays within what `weir_send` can take. A message holds its bytes of the
+send buffer until it is acknowledged, or lost if nothing resends it. The budget fills three
+quarters of `send_bytes`, and seven eighths of `max_messages`, `max_chunks` and each
+`reliable_window`. The rest is for what the application sends whatever the budget says,
+such as state updates. How small the next messages are is not known, so an application
+that goes over to much smaller ones at once can still run out of `max_messages`.
 
-Size `send_bytes` for the few round trips a resend can take: three quarters for the rate,
-the last one for the updates. The peer's `recv_bytes` holds the ordered messages that wait
-for a missing one: a smaller one slows bulk data down, but does not stop the connection as
-long as each message fits in seven eighths of it.
+Bulk data over a path that loses packets needs room for the few round trips a resend can
+take: `send_bytes` for the bytes sent meanwhile, and `reliable_window` for the messages,
+since it counts on from the oldest one not yet acknowledged. The peer's `recv_bytes` holds
+the ordered messages that wait for a missing one: a smaller one slows bulk data down, but
+does not stop the connection as long as each message fits in seven eighths of it.
 
 Once a round trip the safe rate moves towards 5/4 of the rate at which bytes left the
 path, with `rate_rise_us` as the time constant. An application that sends little does not

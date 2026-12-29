@@ -96,8 +96,8 @@ typedef struct weir_config {
     uint16_t max_mtu;     /* above mtu: probe the path with padded PINGs up to this size and emit
                              datagrams that large once one was acknowledged (DPLPMTUD). Datagrams up
                              to this size are accepted. 0: no probing */
-    uint32_t send_bytes;        /* outgoing message buffer, given back in the order it was filled.
-                                   The budget fills three quarters */
+    uint32_t send_bytes;        /* outgoing message buffer: a message stays until it is acknowledged
+                                   or lost. The budget fills three quarters */
     uint32_t recv_bytes;        /* incoming message buffer. Reliable messages get seven eighths of it, and
                                    none longer than that can arrive */
     uint32_t max_messages;      /* outgoing messages alive at once, all modes */
