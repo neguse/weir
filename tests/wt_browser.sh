@@ -6,7 +6,7 @@ set -e
 B=${1:-build-release}
 CHROME=${2:-google-chrome-stable}
 D=$(mktemp -d)
-trap 'kill $SRV 2>/dev/null; rm -rf "$D"' EXIT
+trap 'kill $SRV 2>/dev/null || true; rm -rf "$D"' EXIT
 "$B/wt_echo" 127.0.0.1:0 40 > "$D/server.log" &
 SRV=$!
 for i in $(seq 50); do
