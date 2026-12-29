@@ -134,8 +134,9 @@ typedef struct weir_config {
                                     it, so it leaves in fewer, fuller datagrams (radio wake-ups); resends,
                                     acks and probes never wait. 0: off */
     /* Send rate control. The budget tracks the rate the network confirmed, between min and
-     * max (0: no max). It falls with the fall time constant when queueing delay or ECN
-     * marks appear, and rises with the rise one as deliveries prove more is fine. */
+     * max (0: no max). Queueing delay or loss lowers it at once, and it returns if sending
+     * less did not help; ECN marks lower it with the fall time constant. It rises with the
+     * rise one as deliveries prove more is fine. */
     uint64_t initial_rate_bps;
     uint64_t min_rate_bps;
     uint64_t max_rate_bps;
@@ -254,7 +255,7 @@ WEIR_API void weir_stats_get(const weir_conn *c, weir_stats *out);
 /* Bytes the application may hand to weir_send since the last call: safe is what the
  * network has carried without queueing, probe is what it may try on top. Both are
  * payload bytes, header, tag and ack overhead already taken off. Probe is zero at
- * max_rate_bps. */
+ * max_rate_bps. Both are zero while more awaits its ack than the safe rate accounts for. */
 typedef struct weir_budget {
     uint32_t safe_bytes;
     uint32_t probe_bytes;
@@ -264,14 +265,14 @@ typedef struct weir_budget {
 typedef struct weir_signals {
     uint64_t rtt_us;
     uint64_t min_rtt_us;
-    uint64_t queue_delay_us;    /* rtt above the minimum seen: queueing somewhere on the path */
+    uint64_t queue_delay_us;    /* rtt_us above the usual: queueing somewhere on the path, or jitter */
     uint64_t jitter_us;         /* rtt variation */
     uint64_t one_way_us;        /* rtt / 2: no clock sync, so an estimate */
     int64_t trend_us_per_s;     /* slope of recent rtt samples; positive while a queue builds */
-    uint64_t rate_est_bps;      /* delivery rate the acks proved */
+    uint64_t rate_est_bps;      /* rate at which bytes left the path in the last round, lost ones too */
     uint64_t rate_safe_bps;
     uint64_t rate_probe_bps;
-    uint32_t loss_permille;     /* packets declared lost in the last round */
+    uint32_t loss_permille;     /* packets lost of the last 64 counted; one that was only late is not */
     uint32_t ecn_ce_permille;   /* packets the peer received marked CE in the last round */
     uint32_t queued_bytes;      /* message bytes not yet acknowledged */
     uint32_t unsent_bytes;      /* message bytes not yet on the wire */

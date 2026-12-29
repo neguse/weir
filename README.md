@@ -105,19 +105,35 @@ is reported `WEIR_EV_LOST`, so what to send again after reconnecting is exact.
 `weir_budget_get` returns how many payload bytes the application may hand over now:
 `safe_bytes` is what the network has carried without queueing, `probe_bytes` what it may
 try on top (a quarter of safe, zero at `max_rate_bps`). Overhead is already taken off and
-what is queued but unsent is not offered twice. The transport drops nothing: data beyond
-the budget queues and leaves at the controlled rate (pacing in `pacing_quantum_us`
-bursts); acks, probes and CLOSE are never held.
+what is queued but unsent is not offered twice. The offer closes while more is in flight
+than the safe rate accounts for, so it stops soon after the acks do. The transport drops
+nothing: data beyond the budget queues and leaves at the controlled rate (pacing in
+`pacing_quantum_us` bursts); acks, probes and CLOSE are never held.
 
-The rate is delay-based. A round is the packets sent until the one in flight at its start
-is acknowledged. At the end of a round the rate the round sent at is the estimate; the
-lowest rtt sample of the round above the base (the lowest round minimum of the last eight
-rounds) is queueing delay, counted when it exceeds the larger of an eighth of the base,
-5 ms and twice the rtt variation. Queueing delay
-with a flat or rising trend, ECN CE marks, or losses backed by some delay cut the target
-to 7/8 of the estimate; otherwise the target is 5/4 of it, never below the current rate
-while the application was the limit. The safe rate follows the target with `rate_fall_us`
-or `rate_rise_us`, the two tuning constants. Two probe timeouts in a row halve it.
+The budget does not look at the send buffer. The oldest unacknowledged message holds its
+own space there and that of everything after it, so size `send_bytes` for the rate over
+the few round trips a resend can take. When it is full, `weir_send` refuses state updates
+as well.
+
+Once a round trip the safe rate moves towards 5/4 of the rate at which bytes left the
+path, with `rate_rise_us` as the time constant. An application that sends little does not
+lower it. Four things do:
+
+- Delay. The usual rtt is the lowest median of 32 samples in the last ten seconds, and a
+  packet is late when it exceeds that by the larger of an eighth and 5 ms. How late says
+  nothing, since a Wi-Fi stall looks worse than a full queue. But jitter and stalls let
+  some packets through in time, and a standing queue none. So the rate is cut only when
+  every packet sent after the lateness was noticed is late as well, for a round trip and
+  16 packets, and the cut is an experiment: it goes to 7/8 of what was delivered. If the
+  delay shrinks by a quarter, the queue was ours and the cut stays. If not, it is someone
+  else's, so the rate returns and the delay counts as usual. A sender that fills less than
+  half of the path and does not pile up packets in it skips the experiment.
+- Loss. When more than a tenth of 64 packets is lost while at least half of the safe rate
+  is in use, the same experiment runs. If the loss does not halve, it is the path's own:
+  the rate returns and that much loss counts as usual.
+- ECN CE marks move it towards 7/8, with `rate_fall_us` as the time constant.
+- Two probe timeouts in a row halve it, until packets come back in the usual time again.
+
 `weir_signals_get` exposes rtt, queueing delay, trend, loss and CE rates, the three rates,
 queue depths and whether the application was the limit. `weir_set_rate_bounds` changes
 the bounds at run time; `weir_probe` sends padding to use the probe budget.
