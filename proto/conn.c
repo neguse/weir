@@ -2228,17 +2228,17 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         trace(c, WEIR_TR_SENT, now, pn, pos);
         return pos;
     }
+    if (c->cfg.send_aggregate_us && c->aggregate_until == WEIR_NO_TIME && any_data(c))
+        c->aggregate_until = now + c->cfg.send_aggregate_us;
     if (have_data && !c->probes_pending && c->pace_credit <= 0) {
         have_data = false; /* data waits for the pacer; acks and probes do not */
         paced_out = true;
     }
-    if (have_data && c->cfg.send_aggregate_us && !c->probes_pending && !resend_waiting(c)) {
+    if (have_data && !c->probes_pending && c->aggregate_until != WEIR_NO_TIME && now < c->aggregate_until &&
+        !resend_waiting(c)) {
         /* fresh data only: let it pile up for a while and leave together */
-        if (c->aggregate_until == WEIR_NO_TIME) c->aggregate_until = now + c->cfg.send_aggregate_us;
-        if (now < c->aggregate_until) {
-            have_data = false;
-            paced_out = true;
-        }
+        have_data = false;
+        paced_out = true;
     }
     if (!have_data && !paced_out && !c->probes_pending) c->round_app_limited = true;
     if (!have_data && !c->probes_pending && !ack_due && !c->ka_due && !c->rebind_pending && !c->rotate_ping &&
@@ -2345,6 +2345,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         l->vtime += (uint64_t)n * WEIR_VT_SCALE / c->cfg.lane_weight[li];
         c->vclock = l->vtime;
     }
+    if (!any_data(c)) c->aggregate_until = WEIR_NO_TIME; /* before that, what is left has waited already */
     if (chunks_written > 0) ack_eliciting = true;
     if (have_data && c->probe_pending > 0 && limit - pos > 3) {
         /* padding fills what is left; alone it goes with a PING so it is acknowledged */
@@ -2405,7 +2406,6 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
     pos += WEIR_TAG;
 
     c->next_pn++;
-    if (chunks_written > 0) c->aggregate_until = WEIR_NO_TIME;
     if (c->cfg.key_update_packets && ++c->key_packets >= c->cfg.key_update_packets && c->has_acked &&
         !c->rotate_pending)
         rotate_send_key(c);

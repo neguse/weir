@@ -2091,6 +2091,103 @@ static void test_send_aggregation(void)
     pair_close(&p);
 }
 
+/* Data found lost has waited once: it goes again without another wait. */
+static void test_resend_skips_aggregation(void)
+{
+    pair p;
+    weir_config ca, cb;
+    weir_stats st;
+    uint8_t m[1000] = {0}, pk[MTU];
+    size_t n;
+    int i;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.send_aggregate_us = 20000;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 6; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_UNORDERED, m, sizeof m, 0), WEIR_OK);
+    CHECK_EQ(weir_emit(p.a, pk, sizeof pk, p.now), 0);
+    p.now += 20000;
+    for (i = 0; (n = weir_emit(p.a, pk, sizeof pk, p.now)) > 0; i++)
+        if (i > 0) CHECK_EQ(weir_recv(p.b, pk, n, p.now + 1000), WEIR_OK); /* the first is lost */
+    p.now += 2000;
+    while ((n = weir_emit(p.b, pk, sizeof pk, p.now)) > 0) CHECK_EQ(weir_recv(p.a, pk, n, p.now), WEIR_OK);
+    CHECK_EQ(weir_next_timeout(p.a), 0);
+    CHECK(weir_emit(p.a, pk, sizeof pk, p.now) > 0);
+    weir_stats_get(p.a, &st);
+    CHECK_EQ(st.retransmit_bytes_sent, 1000);
+    CHECK_EQ(st.pto_count, 0);
+    pair_close(&p);
+}
+
+/* What piled up during the wait leaves together, however many datagrams it takes. */
+static void test_aggregated_backlog_leaves_together(void)
+{
+    pair p;
+    weir_config ca, cb;
+    uint8_t m[1000] = {0}, pk[MTU];
+    size_t n;
+    int i;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.send_aggregate_us = 20000;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 10; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_UNORDERED, m, sizeof m, 0), WEIR_OK);
+    CHECK_EQ(weir_emit(p.a, pk, sizeof pk, p.now), 0);
+    CHECK_EQ(weir_next_timeout(p.a), p.now + 20000);
+    p.now += 20000;
+    while ((n = weir_emit(p.a, pk, sizeof pk, p.now)) > 0) CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 10);
+    pair_close(&p);
+}
+
+/* The wait is counted from the first weir_emit that sees the data: what went before, sent or expired, does not
+ * shorten it. */
+static void test_aggregation_waits_anew(void)
+{
+    pair p;
+    weir_config ca, cb;
+    uint8_t pk[MTU];
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.send_aggregate_us = 20000;
+    pair_open_cfg(&p, &ca, &cb);
+    CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "a", 1, 0), WEIR_OK);
+    CHECK_EQ(weir_emit(p.a, pk, sizeof pk, p.now), 0);
+    p.now += 20000;
+    CHECK(weir_emit(p.a, pk, sizeof pk, p.now) > 0);
+    CHECK_EQ(sendx(p.a, 0, WEIR_UNRELIABLE, "late", 4, 0, 0, p.now + 5000), WEIR_OK);
+    CHECK_EQ(weir_emit(p.a, pk, sizeof pk, p.now), 0);
+    CHECK_EQ(weir_next_timeout(p.a), p.now + 20000);
+    p.now += 20000;
+    CHECK_EQ(weir_emit(p.a, pk, sizeof pk, p.now), 0); /* expired */
+    CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "b", 1, 0), WEIR_OK);
+    CHECK_EQ(weir_emit(p.a, pk, sizeof pk, p.now), 0);
+    CHECK_EQ(weir_next_timeout(p.a), p.now + 20000);
+    pair_close(&p);
+}
+
+/* Data that the pacer holds back too waits for the later of the two, not for one after the other. */
+static void test_aggregation_runs_while_paced(void)
+{
+    pair p;
+    weir_config ca, cb;
+    uint8_t m[1000] = {0}, pk[MTU];
+    int i, left = 10;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.send_aggregate_us = 20000;
+    ca.initial_rate_bps = ca.min_rate_bps = 800000; /* a datagram in 10 ms */
+    ca.pacing_quantum_us = 1000;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < left; i++) CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, m, sizeof m, 0), WEIR_OK);
+    for (i = 0; i < 200 && left > 0; i++, p.now += 1000) left -= weir_emit(p.a, pk, sizeof pk, p.now) > 0;
+    CHECK_EQ(left, 0);
+    CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "b", 1, 0), WEIR_OK);
+    CHECK_EQ(weir_emit(p.a, pk, sizeof pk, p.now), 0);
+    CHECK_EQ(weir_next_timeout(p.a), p.now + 20000);
+    pair_close(&p);
+}
+
 int main(void)
 {
     test_flow_control();
@@ -2098,6 +2195,10 @@ int main(void)
     test_unacked_reported_at_end();
     test_key_rotation();
     test_send_aggregation();
+    test_resend_skips_aggregation();
+    test_aggregated_backlog_leaves_together();
+    test_aggregation_waits_anew();
+    test_aggregation_runs_while_paced();
     test_pmtud();
     test_keepalive();
     test_keepalive_learning();
