@@ -71,9 +71,10 @@ typedef struct weir_event {
     uint64_t tag;
 } weir_event;
 
-/* How to send one message. Lanes are scheduled by lane_priority, then lane_weight;
- * each lane orders its reliable messages on its own, so a stalled lane never holds
- * another back. slot and deadline_us are for unreliable modes only. */
+/* How to send one message. Lanes are scheduled by lane_priority, then lane_weight, and
+ * share the peer's room for reliable messages the same way. Each lane orders its reliable
+ * messages on its own, so one that waits for a lost message never holds another back. slot
+ * and deadline_us are for unreliable modes only. */
 typedef struct weir_msg {
     uint64_t tag;         /* handed back in WEIR_EV_ACKED / LOST / EXPIRED */
     uint64_t deadline_us; /* 0: none. Not on the wire by then: WEIR_EV_EXPIRED, nothing sent */

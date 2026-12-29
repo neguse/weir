@@ -2005,6 +2005,200 @@ static void test_held_is_not_aggregated_again(void)
     pair_close(&p);
 }
 
+/* Lanes to a peer that has room for 14336 bytes of reliable messages. */
+static void pair_open_lanes_credit(pair *p, uint32_t lanes, const uint8_t *prio, const uint8_t *weight)
+{
+    weir_config ca, cb;
+    uint32_t i;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.lane_count = cb.lane_count = lanes;
+    cb.recv_bytes = 16384;
+    ca.initial_peer_credit = 14336;
+    for (i = 0; i < lanes; i++) {
+        ca.lane_priority[i] = cb.lane_priority[i] = prio ? prio[i] : 0;
+        ca.lane_weight[i] = cb.lane_weight[i] = weight ? weight[i] : 1;
+    }
+    pair_open_cfg(p, &ca, &cb);
+}
+
+static void send_many(pair *p, uint32_t lane, uint32_t mode, size_t len, int count)
+{
+    static const uint8_t m[12000];
+    while (count-- > 0) CHECK_EQ(sendx(p->a, lane, mode, m, len, 0, 0, 0), WEIR_OK);
+}
+
+/* B's application takes one message, once there is one; the room of the one before goes back to A. Returns the lane. */
+static uint32_t take_one(pair *p, size_t *len)
+{
+    weir_event ev;
+    int i;
+    for (i = 0; weir_poll(p->b, &ev, 1) == 0; i++) {
+        if (i == 100) return UINT32_MAX;
+        run(p, 30000);
+    }
+    if (len) *len = ev.length;
+    run(p, 30000);
+    return ev.lane;
+}
+
+/* Credit goes by priority as well: a later lane does not take it from under a message that waits for enough of it. */
+static void test_credit_goes_by_priority(void)
+{
+    static const uint8_t prio[2] = {1, 0};
+    pair p;
+    int i;
+    pair_open_lanes_credit(&p, 2, prio, NULL);
+    send_many(&p, 0, WEIR_RELIABLE_UNORDERED, 1000, 3);
+    run(&p, 30000);
+    send_many(&p, 1, WEIR_RELIABLE_UNORDERED, 12000, 2);
+    send_many(&p, 0, WEIR_RELIABLE_UNORDERED, 1000, 20);
+    for (i = 0; i < 3; i++) CHECK_EQ(take_one(&p, NULL), 0);
+    for (i = 0; i < 2; i++) CHECK_EQ(take_one(&p, NULL), 1);
+    CHECK_EQ(take_one(&p, NULL), 0);
+    pair_close(&p);
+}
+
+/* Lanes of one priority share it by weight, large messages against small ones, to within a message. */
+static void test_credit_is_shared_by_weight(void)
+{
+    static const uint8_t weight[2][2] = {{1, 3}, {3, 1}};
+    int k;
+    for (k = 0; k < 2; k++) {
+        pair p;
+        size_t len = 0, got[2] = {0, 0}, share = 24000u * weight[k][0];
+        pair_open_lanes_credit(&p, 2, NULL, weight[k]);
+        send_many(&p, 0, WEIR_RELIABLE_UNORDERED, 9000, 10);
+        send_many(&p, 1, WEIR_RELIABLE_UNORDERED, 1000, 90);
+        run(&p, 30000);
+        while (got[0] + got[1] < 96000) {
+            uint32_t lane = take_one(&p, &len);
+            CHECK(lane < 2);
+            if (lane >= 2) break;
+            got[lane] += len;
+        }
+        CHECK(got[0] + 9000 >= share && got[0] <= share + 9000);
+        pair_close(&p);
+    }
+}
+
+/* A message that waits for credit holds its equals back for no more than its share of what there is. */
+static void test_held_message_leaves_the_rest(void)
+{
+    static const uint8_t weight[2][2] = {{1, 1}, {3, 1}};
+    static const int rest[2] = {5, 2};
+    int k, n;
+    for (k = 0; k < 2; k++) {
+        pair p;
+        pair_open_lanes_credit(&p, 2, NULL, weight[k]);
+        send_many(&p, 1, WEIR_RELIABLE_UNORDERED, 1000, 3);
+        run(&p, 30000);
+        send_many(&p, 0, WEIR_RELIABLE_UNORDERED, 12000, 1); /* 11336 are left */
+        send_many(&p, 1, WEIR_RELIABLE_UNORDERED, 1000, 20);
+        run(&p, 30000);
+        n = drain(p.b, WEIR_EV_MESSAGE) - 3;
+        CHECK(n >= rest[k] - 1 && n <= rest[k] + 1);
+        pair_close(&p);
+    }
+}
+
+/* Nobody saves up turns: a lane that asked for no credit for a while then shares it with its equals. */
+static void test_idle_lane_saves_no_credit(void)
+{
+    pair p;
+    size_t len = 0, got[2] = {0, 0};
+    int i;
+    pair_open_lanes_credit(&p, 2, NULL, NULL);
+    for (i = 0; i < 8; i++) {
+        send_many(&p, 1, WEIR_RELIABLE_UNORDERED, 1000, 10);
+        run(&p, 30000);
+        CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 10);
+        run(&p, 30000);
+    }
+    send_many(&p, 0, WEIR_RELIABLE_UNORDERED, 9000, 8);
+    send_many(&p, 1, WEIR_RELIABLE_UNORDERED, 1000, 72);
+    run(&p, 30000);
+    while (got[0] + got[1] < 72000) {
+        uint32_t lane = take_one(&p, &len);
+        CHECK(lane < 2);
+        if (lane >= 2) break;
+        got[lane] += len;
+    }
+    CHECK(got[0] >= 27000 && got[0] <= 45000);
+    pair_close(&p);
+}
+
+/* The same on the wire for a lane that waited for credit: it goes on side by side with the others. */
+static void test_held_lane_saves_no_turns(void)
+{
+    pair p;
+    uint8_t pk[MTU];
+    uint32_t lanes[4];
+    size_t n;
+    int i, first = 0;
+    pair_open_lanes_credit(&p, 2, NULL, NULL);
+    send_many(&p, 0, WEIR_RELIABLE_UNORDERED, 1000, 24);
+    run(&p, 30000);
+    send_many(&p, 1, WEIR_UNRELIABLE, 1000, 40);
+    while (weir_emit(p.a, pk, sizeof pk, p.now) > 0) {
+    } /* lost */
+    CHECK_EQ(drain(p.b, WEIR_EV_MESSAGE), 14);
+    while ((n = weir_emit(p.b, pk, sizeof pk, p.now)) > 0) CHECK_EQ(weir_recv(p.a, pk, n, p.now), WEIR_OK);
+    send_many(&p, 1, WEIR_UNRELIABLE, 1000, 10);
+    for (i = 0; i < 10; i++)
+        for (n = step_lanes(&p, lanes, 4); n > 0; n--) first += lanes[n - 1] == 0;
+    CHECK(first >= 4 && first <= 6);
+    pair_close(&p);
+}
+
+/* Turns are counted among lanes of one priority: what a lane before them sends, all at once or in between, does not
+ * set them apart. */
+static void test_turns_count_within_a_priority(void)
+{
+    static const uint8_t prio[3] = {0, 1, 1};
+    pair p;
+    uint32_t lanes[4];
+    int i, k, got[3] = {0, 0, 0};
+    pair_open_lanes(&p, 3, prio, NULL, 0);
+    send_many(&p, 1, WEIR_RELIABLE_UNORDERED, 1000, 40);
+    send_many(&p, 0, WEIR_UNRELIABLE, 1000, 20);
+    for (i = 0; i < 10; i++) CHECK_EQ(step_lanes(&p, lanes, 4), 1);
+    send_many(&p, 2, WEIR_RELIABLE_UNORDERED, 1000, 20);
+    for (i = 0; i < 10; i++) CHECK_EQ(step_lanes(&p, lanes, 4), 1);
+    for (i = 0; i < 10; i++) {
+        send_many(&p, 0, WEIR_UNRELIABLE, 1000, 2);
+        for (k = 0; k < 3; k++) {
+            CHECK_EQ(step_lanes(&p, lanes, 4), 1);
+            got[lanes[0]]++;
+        }
+    }
+    CHECK_EQ(got[0], 20);
+    CHECK_EQ(got[1], 5);
+    CHECK_EQ(got[2], 5);
+    pair_close(&p);
+}
+
+/* A lane keeps its turn when its chunk does not fit in what is left of a datagram: large ones get their share too. */
+static void test_share_does_not_depend_on_size(void)
+{
+    pair p;
+    uint8_t pk[MTU];
+    weir_event ev[64];
+    size_t got[2] = {0, 0}, n, i;
+    int k;
+    pair_open_lanes(&p, 2, NULL, NULL, 0);
+    send_many(&p, 0, WEIR_RELIABLE_UNORDERED, 700, 60);
+    send_many(&p, 1, WEIR_RELIABLE_UNORDERED, 100, 420);
+    for (k = 0; k < 30; k++) {
+        n = emit_one(p.a, pk, p.now);
+        CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
+        n = weir_poll(p.b, ev, 64);
+        for (i = 0; i < n; i++) got[ev[i].lane] += ev[i].length;
+    }
+    CHECK(got[0] * 10 > got[1] * 8 && got[1] * 10 > got[0] * 8);
+    pair_close(&p);
+}
+
 /* On one lane, messages of any mode leave in the order they were sent. */
 static void test_lane_keeps_send_order(void)
 {
@@ -2350,6 +2544,13 @@ int main(void)
     test_no_credit_ping_beside_data();
     test_probe_carries_data_past_held();
     test_held_is_not_aggregated_again();
+    test_credit_goes_by_priority();
+    test_credit_is_shared_by_weight();
+    test_held_message_leaves_the_rest();
+    test_idle_lane_saves_no_credit();
+    test_held_lane_saves_no_turns();
+    test_turns_count_within_a_priority();
+    test_share_does_not_depend_on_size();
     test_lane_keeps_send_order();
     test_lane_timeout();
     test_unacked_reported_at_end();

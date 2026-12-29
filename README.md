@@ -75,12 +75,15 @@ is the packet number, a 16-byte tag ends the datagram. Each direction has its ow
 
 `weir_send` takes a `weir_msg`: lane, mode, tag, and for unreliable modes an optional
 slot and deadline. Lanes are scheduled by strict priority, then by weight among equal
-priorities (weighted fair queuing, chunk by chunk). Within a lane, what was lost goes
-first, then messages leave in the order they were sent. Each lane keeps its own reliable
-sequence spaces, so a lane waiting for a lost head never holds another lane back; the
-receive window and buffers are per lane. A slot is a latest-value channel: a newer
-message expires the unsent one it finds there (`WEIR_EV_EXPIRED`), while a message
-already on the wire is left alone. A deadline expires a message not yet on the wire.
+priorities (weighted fair queuing, chunk by chunk). The peer's room for reliable messages
+is shared the same way, message by message: while a large one waits for enough of it,
+lanes of lower priority start none, and lanes of equal priority leave it its share. Within
+a lane, what was lost goes first, then messages leave in the order they were sent. Each
+lane keeps its own reliable sequence spaces, so a lane waiting for a lost head never
+holds another lane back; the receive window and buffers are per lane. A slot is a
+latest-value channel: a newer message expires the unsent one it finds there
+(`WEIR_EV_EXPIRED`), while a message already on the wire is left alone. A deadline
+expires a message not yet on the wire.
 
 ## Connecting
 

@@ -42,6 +42,8 @@
 #define WEIR_SLEEP_MIN_US 10000000      /* a gap between calls this long is a sleep, if no timeout says sooner */
 
 enum { CH_FREE = 0, CH_QUEUED = 1, CH_INFLIGHT = 2 };
+/* What lanes share out, by priority and then by weight: the wire, and the room the peer has for reliable messages. */
+enum { OF_WIRE = 0, OF_CREDIT = 1 };
 enum { Q_NONE = 0, Q_RESEND = 1, Q_RELIABLE = 2, Q_UNRELIABLE = 3 }; /* the last two: not sent yet */
 /* Sent records: INFLIGHT and ACKONLY await an ack; LOST awaits a late ack that would make
  * the loss spurious; DONE is finished. MARK_* exist only inside process_ack. */
@@ -148,7 +150,8 @@ typedef struct tally {
 typedef struct lane {
     queue q[3]; /* Q_RESEND, Q_RELIABLE and Q_UNRELIABLE, see queue_of */
     uint32_t inflight; /* chunks on the wire: a lane with a timeout of its own watches them */
-    uint64_t vtime;
+    uint64_t had[2];   /* OF_WIRE and OF_CREDIT: the bytes it took, by its weight */
+    uint32_t unbegun;  /* bytes of reliable messages that have no credit yet */
     uint64_t next_seq[4];
     uint32_t mode_head[2]; /* reliable unordered, reliable ordered */
     uint32_t mode_tail[2];
@@ -173,7 +176,6 @@ struct weir_conn {
     uint32_t chunk_free;
     uint32_t chunk_free_count;
     lane lanes[WEIR_LANES_MAX];
-    uint64_t vclock; /* virtual time of the lane served last; a lane waking up starts here */
     uint32_t *slot_msg; /* [lane][slot]: the unsent message holding the slot, or WEIR_NONE */
     sent *sent;         /* ring in packet number order; sent_tail is the index of the oldest record */
     uint32_t sent_cap;
@@ -884,12 +886,14 @@ static bool conn_over(const weir_conn *c) { return c->timed_out || c->peer_close
  * application knows exactly what to send again after reconnecting. */
 static void fail_live_messages(weir_conn *c)
 {
+    uint32_t i;
     while (c->outgoing.oldest != WEIR_NONE) {
         uint32_t mi = c->outgoing.oldest, ci;
         for (ci = 0; ci < c->chunk_cap; ci++)
             if (c->chunks[ci].state != CH_FREE && c->chunks[ci].msg == mi) chunk_release(c, ci);
         msg_finish(c, mi, WEIR_EV_LOST);
     }
+    for (i = 0; i < c->cfg.lane_count; i++) c->lanes[i].unbegun = 0;
     c->unsent_bytes = 0;
 }
 
@@ -943,14 +947,55 @@ static void ev_push(weir_conn *c, uint32_t type, uint32_t lane_id, uint32_t mode
 
 static queue *queue_of(weir_conn *c, uint32_t lane_id, uint8_t q) { return &c->lanes[lane_id].q[q - 1]; }
 
-/* A fresh reliable message waits while the peer has no room for the whole of it: the peer reserves that at the
- * first fragment. One already begun is never held, or the receiver could sit on a partial one forever. */
+/* Whose turn comes first: strictly by priority, then who had less. */
+static bool turn_before(const weir_conn *c, uint32_t of, uint32_t a, uint32_t b)
+{
+    const uint8_t *prio = c->cfg.lane_priority;
+    return prio[a] != prio[b] ? prio[a] < prio[b] : c->lanes[a].had[of] < c->lanes[b].had[of];
+}
+
+/* The lane takes a turn. waiting: lanes that wait for theirs and keep it. The others of its priority keep up with it,
+ * or one that wanted nothing for a while would have saved up turns to take all at once. */
+static void turn_take(weir_conn *c, uint32_t of, uint32_t lane_id, uint64_t bytes, uint32_t waiting)
+{
+    uint64_t *had = &c->lanes[lane_id].had[of];
+    uint32_t i;
+    for (i = 0; i < c->cfg.lane_count; i++)
+        if (!(waiting & (1u << i)) && c->cfg.lane_priority[i] == c->cfg.lane_priority[lane_id])
+            c->lanes[i].had[of] = umax(c->lanes[i].had[of], *had);
+    *had += bytes * WEIR_VT_SCALE / c->cfg.lane_weight[lane_id];
+}
+
+/* The lane's next reliable message waits for credit: for the whole of it, which is what the peer reserves at the first
+ * fragment, and on top of what lanes that come first are owed. If small messages took the room as it comes, a large one
+ * of another lane would never have enough. One already begun is never held, or the receiver could sit on a partial one
+ * forever. */
 static bool lane_held(const weir_conn *c, uint32_t lane_id)
 {
-    uint32_t ci = c->lanes[lane_id].q[Q_RELIABLE - 1].head, mi;
-    if (ci == WEIR_NONE) return false;
-    mi = c->chunks[ci].msg;
-    return !c->msgs[mi].credited && c->sent_data + c->outgoing.extents[mi].len > c->peer_max_data;
+    const lane *l = &c->lanes[lane_id];
+    uint32_t ci = l->q[Q_RELIABLE - 1].head, i;
+    uint64_t need;
+    if (ci == WEIR_NONE || c->msgs[c->chunks[ci].msg].credited) return false;
+    need = c->sent_data + c->outgoing.extents[c->chunks[ci].msg].len;
+    for (i = 0; i < c->cfg.lane_count; i++) {
+        const lane *o = &c->lanes[i];
+        if (!turn_before(c, OF_CREDIT, i, lane_id)) continue;
+        if (c->cfg.lane_priority[i] != c->cfg.lane_priority[lane_id]) need += o->unbegun;
+        else need += umin(o->unbegun, (l->had[OF_CREDIT] - o->had[OF_CREDIT]) * c->cfg.lane_weight[i] / WEIR_VT_SCALE);
+    }
+    return need > c->peer_max_data;
+}
+
+/* The first chunk of a reliable message goes, so the peer reserves room for all of it. */
+static void take_credit(weir_conn *c, uint32_t mi)
+{
+    uint32_t lane_id = c->msgs[mi].lane, len = c->outgoing.extents[mi].len, waiting = 0, i;
+    for (i = 0; i < c->cfg.lane_count; i++)
+        if (c->lanes[i].unbegun > 0) waiting |= 1u << i;
+    turn_take(c, OF_CREDIT, lane_id, len, waiting);
+    c->lanes[lane_id].unbegun -= len;
+    c->msgs[mi].credited = 1;
+    c->sent_data += len;
 }
 
 static bool any_held(const weir_conn *c)
@@ -1967,7 +2012,7 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
     uint32_t len32 = (uint32_t)len;
     msg *m;
     lane *l;
-    bool reliable, was_idle;
+    bool reliable;
     if (!c || !d || d->mode > WEIR_RELIABLE_ORDERED || d->lane >= c->cfg.lane_count || (len > 0 && !data))
         return WEIR_E_INVALID;
     reliable = d->mode >= WEIR_RELIABLE_UNORDERED;
@@ -1994,7 +2039,6 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
     if (ring_room(&c->outgoing) < len32 && c->outgoing.cap - c->outgoing.used > umax(len32, c->outgoing.cap / 32))
         ring_close_up(&c->outgoing);
     if (c->chunk_free_count < nchunks || (mi = take_room(c, &c->outgoing, len32)) == WEIR_NONE) return send_refused(c);
-    was_idle = !lane_ready(c, d->lane) && !lane_held(c, d->lane);
     if (len32 > 0) memcpy(ring_at(&c->outgoing, mi), data, len32);
     m = &c->msgs[mi];
     m->tag = d->tag;
@@ -2007,6 +2051,7 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
     m->credited = 0;
     m->mprev = m->mnext = WEIR_NONE;
     if (reliable) {
+        l->unbegun += len32;
         m->mprev = l->mode_tail[k];
         if (l->mode_tail[k] != WEIR_NONE) c->msgs[l->mode_tail[k]].mnext = mi;
         else l->mode_head[k] = mi;
@@ -2029,7 +2074,6 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
         ch->sent_once = 0;
         queue_push(c, reliable ? Q_RELIABLE : Q_UNRELIABLE, ci);
     }
-    if (was_idle) l->vtime = umax(l->vtime, c->vclock); /* no credit for having been idle */
     c->unsent_bytes += len32;
     if (c->budget_taken < c->budget_offered) { /* past the offer comes what goes out anyway */
         c->budget_taken += len32;
@@ -2105,19 +2149,13 @@ static uint32_t probe_candidate(weir_conn *c)
     return best;
 }
 
-/* Strict priority between priority levels, weighted fair queuing within one: the lane
- * that is ready and whose virtual time is lowest goes next. blocked: lanes whose next chunk
- * did not fit in this packet. */
+/* The lane that is ready and whose turn comes first. blocked: lanes whose next chunk did not fit in this packet. */
 static uint32_t pick_lane(const weir_conn *c, uint32_t blocked)
 {
     uint32_t i, best = WEIR_NONE;
-    for (i = 0; i < c->cfg.lane_count; i++) {
-        const lane *l = &c->lanes[i];
-        if ((blocked & (1u << i)) || !lane_ready(c, i)) continue;
-        if (best == WEIR_NONE || c->cfg.lane_priority[i] < c->cfg.lane_priority[best] ||
-            (c->cfg.lane_priority[i] == c->cfg.lane_priority[best] && l->vtime < c->lanes[best].vtime))
+    for (i = 0; i < c->cfg.lane_count; i++)
+        if (!(blocked & (1u << i)) && (best == WEIR_NONE || turn_before(c, OF_WIRE, i, best)) && lane_ready(c, i))
             best = i;
-    }
     return best;
 }
 
@@ -2322,7 +2360,6 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
     while (have_data && !refs_full(c)) {
         uint32_t li = pick_lane(c, blocked), ci;
         chunk *ch;
-        lane *l;
         if (li == WEIR_NONE) break;
         ci = lane_next_chunk(c, li, now);
         if (ci == WEIR_NONE) { /* all expired, or a chunk waits for a free one to split */
@@ -2336,7 +2373,6 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         }
         pos += n;
         ch = &c->chunks[ci];
-        l = &c->lanes[li];
         queue_remove(c, ci);
         if (ch->sent_once) {
             resent += ch->len;
@@ -2344,12 +2380,9 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
             ch->sent_once = 1;
             c->unsent_bytes -= ch->len;
         }
-        if (!c->msgs[ch->msg].credited && c->msgs[ch->msg].mode >= WEIR_RELIABLE_UNORDERED) {
-            c->msgs[ch->msg].credited = 1;
-            c->sent_data += c->outgoing.extents[ch->msg].len;
-        }
+        if (!c->msgs[ch->msg].credited && c->msgs[ch->msg].mode >= WEIR_RELIABLE_UNORDERED) take_credit(c, ch->msg);
         ch->state = CH_INFLIGHT;
-        l->inflight++;
+        c->lanes[li].inflight++;
         ch->last_pn = pn;
         if (c->msgs[ch->msg].slot != 0) *slot_ref(c, &c->msgs[ch->msg]) = WEIR_NONE; /* on the wire: no longer replaceable */
         c->refs[c->ref_head % c->ref_cap].chunk = ci;
@@ -2358,8 +2391,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         ref_count++;
         payload += ch->len;
         chunks_written++;
-        l->vtime += (uint64_t)n * WEIR_VT_SCALE / c->cfg.lane_weight[li];
-        c->vclock = l->vtime;
+        turn_take(c, OF_WIRE, li, n, blocked); /* any other that was ready had more */
     }
     if (!any_ready(c) && !any_held(c)) c->aggregate_until = WEIR_NO_TIME; /* before that, the rest has waited already */
     if (chunks_written > 0) ack_eliciting = true;
