@@ -1278,6 +1278,188 @@ static void test_budget(void)
     pair_close(&p);
 }
 
+/* One of the limits on the number of messages is small: on messages, on chunks, or the reliable window. */
+static void pair_open_few(pair *p, uint32_t limit, uint32_t few, uint32_t lanes)
+{
+    weir_config ca, cb;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.lane_count = cb.lane_count = lanes;
+    *(limit == 0 ? &ca.max_messages : limit == 1 ? &ca.max_chunks : &ca.reliable_window) = few;
+    pair_open_cfg(p, &ca, &cb);
+    p->now += 10000; /* the first offer takes time to gather */
+}
+
+static uint32_t offer(pair *p)
+{
+    weir_budget b;
+    weir_budget_get(p->a, p->now, &b);
+    return b.safe_bytes + b.probe_bytes;
+}
+
+/* Sends bytes in messages of len, on one lane after the other, until less than len is left or one is
+ * refused. Returns what is left. */
+static uint32_t use_up(pair *p, uint32_t bytes, uint32_t lanes, uint32_t mode, uint32_t len)
+{
+    static const uint8_t data[3000];
+    uint32_t i;
+    for (i = 0; bytes >= len && sendx(p->a, i % lanes, mode, data, len, 0, 0, 0) == WEIR_OK; i++) bytes -= len;
+    return bytes;
+}
+
+/* All that was sent arrives and is acknowledged. */
+static void settle(pair *p, uint64_t duration_us)
+{
+    weir_event ev[64];
+    run(p, duration_us);
+    while (weir_poll(p->a, ev, 64) > 0) {}
+    while (weir_poll(p->b, ev, 64) > 0) {}
+}
+
+/* An offer fits what counts messages, at the size that offers have been used for, and leaves an eighth.
+ * What goes out besides, here a state update, does not blur that size. */
+static void test_offer_fits_by_number(void)
+{
+    uint32_t limit, round, len, bytes;
+    for (limit = 0; limit < 3; limit++) {
+        for (len = 100; len <= 3000; len += 2900) {
+            pair p;
+            pair_open_few(&p, limit, 32, 1);
+            use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, len);
+            for (round = 0; round < 10; round++) {
+                settle(&p, 100000);
+                CHECK_EQ(use_up(&p, 1000, 1, WEIR_UNRELIABLE, 1000), 0);
+                bytes = offer(&p);
+                CHECK(bytes >= 20 * len / (limit == 1 && len == 3000 ? 3 : 1)); /* in three chunks */
+                CHECK(use_up(&p, bytes, 1, WEIR_RELIABLE_UNORDERED, len) < len);
+                CHECK_EQ(use_up(&p, 400, 1, WEIR_RELIABLE_UNORDERED, 100), 0);
+            }
+            pair_close(&p);
+        }
+    }
+}
+
+/* Where sizes vary the small ones decide: after large messages an offer still fits small ones. */
+static void test_offer_fits_where_sizes_vary(void)
+{
+    pair p;
+    uint32_t round, len;
+    pair_open_few(&p, 0, 32, 1);
+    use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, 100);
+    for (round = 0; round < 20; round++) {
+        settle(&p, 10000);
+        len = round % 2 ? 100 : 1000;
+        CHECK(use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, len) < len);
+    }
+    pair_close(&p);
+}
+
+/* A window limits only what goes through it: half of the data on two lanes, none that is unreliable. */
+static void test_window_limits_its_own(void)
+{
+    pair p;
+    uint32_t bytes;
+    pair_open_few(&p, 2, 32, 2);
+    use_up(&p, offer(&p), 2, WEIR_RELIABLE_UNORDERED, 100);
+    settle(&p, 100000);
+    bytes = offer(&p);
+    CHECK(bytes >= 5600);
+    CHECK(use_up(&p, bytes, 2, WEIR_RELIABLE_UNORDERED, 100) < 100);
+    pair_close(&p);
+    pair_open_few(&p, 2, 8, 1);
+    use_up(&p, offer(&p), 1, WEIR_UNRELIABLE, 1000);
+    settle(&p, 100000);
+    CHECK(offer(&p) >= 100000);
+    pair_close(&p);
+}
+
+static void test_limit_of_one_is_offered(void)
+{
+    uint32_t limit, round, bytes;
+    for (limit = 0; limit < 3; limit++) {
+        pair p;
+        pair_open_few(&p, limit, 1, 1);
+        for (round = 0; round < 3; round++) {
+            bytes = offer(&p);
+            CHECK(bytes >= 1000);
+            CHECK(use_up(&p, bytes, 1, WEIR_RELIABLE_UNORDERED, 1000) < bytes);
+            settle(&p, 100000);
+        }
+        pair_close(&p);
+    }
+}
+
+/* Small state updates that leave most of an offer do not make the next one smaller. */
+static void test_updates_alone_teach_nothing(void)
+{
+    pair p;
+    uint32_t i, bytes;
+    pair_open_few(&p, 0, 32, 1);
+    use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, 1000);
+    settle(&p, 100000);
+    bytes = offer(&p);
+    CHECK(bytes >= 28000);
+    for (i = 0; i < 10; i++) {
+        CHECK_EQ(use_up(&p, 100, 1, WEIR_UNRELIABLE, 20), 0);
+        settle(&p, 100000);
+        CHECK(offer(&p) >= bytes);
+    }
+    pair_close(&p);
+}
+
+/* After tiny messages, or empty ones, the offer grows back until a larger one fits, though nothing uses
+ * it meanwhile. */
+static void test_tiny_messages_wear_off(void)
+{
+    uint32_t len, i;
+    for (len = 0; len <= 20; len += 20) {
+        pair p;
+        pair_open_few(&p, 0, 32, 1);
+        i = offer(&p);
+        CHECK_EQ(use_up(&p, 1, 1, WEIR_RELIABLE_UNORDERED, 1), 0);
+        use_up(&p, i, 1, WEIR_RELIABLE_UNORDERED, len);
+        settle(&p, 100000);
+        CHECK(offer(&p) < 1000);
+        for (i = 0; i < 100 && offer(&p) < 1000; i++) p.now += 16000;
+        CHECK(i < 100);
+        pair_close(&p);
+    }
+}
+
+/* Some read the budget every frame and send every few: the offers between do not blur the size. */
+static void test_offer_fits_after_idle_frames(void)
+{
+    pair p;
+    uint32_t round, i;
+    pair_open_few(&p, 0, 32, 1);
+    use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, 100);
+    for (round = 0; round < 10; round++) {
+        settle(&p, 100000);
+        for (i = 0; i < 2; i++) {
+            offer(&p);
+            p.now += 16000;
+        }
+        CHECK(use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, 100) < 100);
+    }
+    pair_close(&p);
+}
+
+/* What waits for long is acknowledged all at once, and the offer that opens then still fits. */
+static void test_offer_fits_after_a_stall(void)
+{
+    pair p;
+    uint32_t i;
+    pair_open_few(&p, 0, 32, 1);
+    use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, 100);
+    for (i = 0; i < 100; i++) {
+        p.now += 10000;
+        CHECK_EQ(offer(&p), 0);
+    }
+    settle(&p, 100000);
+    CHECK(use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, 100) < 100);
+    pair_close(&p);
+}
+
 /* weir_probe pads packets out; padding is acknowledged and counted apart from payload. */
 static void test_probe_padding(void)
 {
@@ -1923,6 +2105,14 @@ int main(void)
     test_sleep_resume();
     test_pacing();
     test_budget();
+    test_offer_fits_by_number();
+    test_offer_fits_where_sizes_vary();
+    test_window_limits_its_own();
+    test_limit_of_one_is_offered();
+    test_updates_alone_teach_nothing();
+    test_tiny_messages_wear_off();
+    test_offer_fits_after_idle_frames();
+    test_offer_fits_after_a_stall();
     test_probe_padding();
     test_stats_split();
     test_trace();

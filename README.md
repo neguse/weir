@@ -112,10 +112,12 @@ nothing: data beyond the budget queues and leaves at the controlled rate (pacing
 
 The offer also stays within what `weir_send` can take. A message holds its bytes of the
 send buffer until it is acknowledged, or lost if nothing resends it. The budget fills three
-quarters of `send_bytes`, and seven eighths of `max_messages`, `max_chunks` and each
-`reliable_window`. The rest is for what the application sends whatever the budget says,
-such as state updates. How small the next messages are is not known, so an application
-that goes over to much smaller ones at once can still run out of `max_messages`.
+quarters of `send_bytes`, and seven eighths of what counts messages: `max_messages`,
+`max_chunks` and each `reliable_window`. The rest is for what the application sends
+whatever the budget says, such as state updates. The next messages are taken to be as long
+as those that earlier offers were used for, or where sizes vary, as the short ones. An
+application that goes over to much shorter ones at once, or sends a great many of them after
+a pause, can still be refused, the first time.
 
 Bulk data over a path that loses packets needs room for the few round trips a resend can
 take: `send_bytes` for the bytes sent meanwhile, and `reliable_window` for the messages,

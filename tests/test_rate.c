@@ -422,7 +422,11 @@ static void test_nothing_within_the_budget_is_refused(void)
     a.events = 0;
     a.msg_bytes = 100;
     run("late resends, both, 100 bytes", &sooner, &a);
+    a.msg_bytes = 30;
+    run("late resends, both, 30 bytes", &sooner, &a);
     a.unreliable = 1;
+    run("losses, both, 30 bytes", &sooner, &a);
+    a.msg_bytes = 100;
     run("losses, both, 100 bytes", &sooner, &a);
     a = both;
     a.max_chunks = 64;
