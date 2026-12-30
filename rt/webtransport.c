@@ -602,7 +602,7 @@ static void wt_feed(wt_ep *ep, const uint8_t *pkt, size_t len, const struct sock
 static void wt_tick(wt_ep *ep, ngtcp2_tstamp now)
 {
     if (ep->t.failed) return;
-    if (ngtcp2_conn_get_expiry2(ep->qc) <= now && ngtcp2_conn_handle_expiry(ep->qc, now) != 0) {
+    if (ngtcp2_conn_get_expiry(ep->qc) <= now && ngtcp2_conn_handle_expiry(ep->qc, now) != 0) {
         ep->t.failed = true;
         return;
     }
