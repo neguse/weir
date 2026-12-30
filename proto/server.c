@@ -368,7 +368,9 @@ static void path_proof(const weir_server *sv, uint32_t client, const uint8_t *ad
 
 /* An authenticated datagram came from an address that is not the client's: its NAT rebound, or someone sends its
  * datagrams on from elsewhere. Moves the client there if it has shown that it hears what goes there, else writes the
- * question. The proof changes with time, so that nobody can have data sent to an address they left long ago. */
+ * question. Until the answer, data goes on to the old address. A client that did move waits a round trip for it, but if
+ * data went to the new address at once, one copied datagram would turn it away from a client that did not. The proof
+ * changes with time, so that nobody can have data sent to an address they left long ago. */
 static size_t client_elsewhere(weir_server *sv, uint32_t client, const uint8_t *addr, size_t addr_len, uint64_t now,
                                uint8_t *reply)
 {
