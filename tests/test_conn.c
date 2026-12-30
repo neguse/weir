@@ -679,6 +679,36 @@ static void test_tracking_limits(void)
     pair_close(&p);
 }
 
+/* What goes without a message while every tracked packet is in flight takes the place of the oldest, and what became
+ * of the message in that one is told all the same. */
+static void test_a_ping_forgets_no_message(void)
+{
+    int rotate, i;
+    for (rotate = 0; rotate < 2; rotate++) {
+        pair p;
+        weir_config ca, cb;
+        uint8_t buf[MTU];
+        cfg_for(&ca, 0xC0);
+        cfg_for(&cb, 0xC1);
+        ca.max_sent_packets = 4;
+        ca.keepalive_us = rotate ? 0 : 10000;
+        pair_open_cfg(&p, &ca, &cb);
+        CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "u", 1, 1), WEIR_OK);
+        run(&p, 2 * p.cfg.max_ack_delay_us);
+        CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1);
+        for (i = 0; i < 4; i++) {
+            CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "u", 1, 1), WEIR_OK);
+            emit_one(p.a, buf, p.now); /* lost */
+        }
+        if (rotate) CHECK_EQ(weir_conn_rotate_keys(p.a), WEIR_OK);
+        else p.now += 10000;
+        emit_one(p.a, buf, p.now);
+        run(&p, 1000000);
+        CHECK_EQ(drain(p.a, WEIR_EV_LOST), 4);
+        pair_close(&p);
+    }
+}
+
 static void test_reliable_window(void)
 {
     pair p;
@@ -3182,6 +3212,7 @@ int main(void)
     test_a_late_packet_is_no_gain();
     test_a_sleep_is_no_loss();
     test_tracking_limits();
+    test_a_ping_forgets_no_message();
     test_reliable_window();
     test_unacked_holds_only_itself();
     test_free_room_in_pieces();

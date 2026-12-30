@@ -2300,7 +2300,7 @@ static uint32_t lane_next_chunk(weir_conn *c, uint32_t lane_id, uint64_t now)
 size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
 {
     uint8_t *out = (uint8_t *)out_v;
-    bool have_data, held, flow_probe, ack_due, ack_eliciting = false;
+    bool have_data, held, flow_probe, ack_due, ping_due, room, ack_eliciting = false;
     size_t pos, limit, n, hdr;
     uint32_t pn_len, size, blocked = 0;
     uint8_t nonce[12];
@@ -2395,12 +2395,12 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         paced_out = true;
     }
     if (!have_data && !held && !paced_out && !c->probes_pending) c->round_app_limited = true;
-    if (!have_data && !c->probes_pending && !ack_due && !c->ka_due && !c->rebind_pending && !c->rotate_ping &&
-        !flow_probe)
-        return 0;
-    if (c->probes_pending && !sent_make_room(c, now)) {
+    ping_due = c->probes_pending || c->ka_due || c->rebind_pending || c->rotate_ping || flow_probe;
+    if (!have_data && !ack_due && !ping_due) return 0;
+    room = sent_make_room(c, now);
+    if (ping_due && !room) { /* a ping goes all the same, and needs a record: the oldest in flight gives up its own */
         force_lose_oldest(c, now);
-        sent_make_room(c, now); /* the evicted record goes now: the probe needs its slot */
+        room = sent_make_room(c, now);
     }
     if (c->probes_pending && !have_data) {
         uint32_t ci = probe_candidate(c);
@@ -2409,7 +2409,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
             have_data = true;
         }
     }
-    if (have_data && (!sent_make_room(c, now) || refs_full(c))) have_data = false;
+    if (!room || refs_full(c)) have_data = false;
     size = cap < c->pmtu ? (uint32_t)cap : c->pmtu;
     /* Unanswered more than once: the path may have shrunk, and only the ack of a datagram that fits tells what was
      * lost before it. */
@@ -2553,7 +2553,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
             c->pace_credit -= (int64_t)pos;
             budget_spend(c, now, pos);
         }
-    } else if (sent_make_room(c, now)) {
+    } else if (room) {
         sent_push(c, pn, now, c->ref_head, 0, (uint32_t)pos, PK_ACKONLY); /* kept only for an RTT sample */
     }
     c->st.packets_sent++;
