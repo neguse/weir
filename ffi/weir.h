@@ -39,8 +39,8 @@ enum weir_mode {
 enum weir_result {
     WEIR_OK = 0,
     WEIR_E_INVALID = -1, /* bad argument */
-    WEIR_E_TOOBIG = -2,  /* message exceeds the limit for its mode, or is reliable and longer than the
-                            peer can ever hold: see recv_bytes */
+    WEIR_E_TOOBIG = -2,  /* message exceeds the limit for its mode, needs more than all of send_bytes or
+                            max_chunks, or is reliable and longer than the peer can ever hold: see recv_bytes */
     WEIR_E_NOSPACE = -3, /* send: buffers or the reliable window are full, retry after acks or polls;
                             recv: no room for the datagram, it is not acknowledged and the peer resends */
     WEIR_E_DROPPED = -4, /* datagram not accepted: malformed, duplicate, or not ours */

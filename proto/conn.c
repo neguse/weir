@@ -2110,6 +2110,7 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
     if (len32 > (uint64_t)WEIR_MAX_FRAGMENTS * c->max_chunk) return WEIR_E_TOOBIG; /* the bound the peer applies */
     if (reliable && len32 > c->peer_room) return WEIR_E_TOOBIG;                    /* it would wait forever */
     nchunks = len32 == 0 ? 1 : (len32 + whole - 1) / whole;
+    if (len32 > c->outgoing.cap || nchunks > c->chunk_cap) return WEIR_E_TOOBIG; /* there is never room */
     l = &c->lanes[d->lane];
     if (reliable) {
         k = d->mode == WEIR_RELIABLE_ORDERED ? 1u : 0u;

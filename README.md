@@ -136,7 +136,8 @@ the budget says, such as state updates.
 
 A message of any length gets its turn. One that is longer than what the budget holds is
 offered whole once half of that has gathered, and all of it comes off the next offers. One
-that needs more than the shares above is offered when nothing else is there.
+that needs more than the shares above is offered when nothing else is there. `weir_send`
+refuses one that needs more than all of `send_bytes` or `max_chunks` (`WEIR_E_TOOBIG`).
 
 Bulk data over a path that loses packets needs room for the few round trips a resend can
 take: `send_bytes` for the bytes sent meanwhile, and `reliable_window` for the messages,

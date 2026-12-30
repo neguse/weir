@@ -1708,6 +1708,22 @@ static void test_the_budget_leaves_errors_to_send(void)
     pair_close(&p);
 }
 
+/* What could never fit is refused for good: for the lack of room, the application would try again forever. */
+static void test_what_never_fits_is_too_big(void)
+{
+    static const uint8_t payload[3000];
+    static const struct { uint32_t limit, few, fits; } cases[] = {{3, 2500, 2500}, {1, 2, 2000}}; /* bytes, chunks */
+    size_t i;
+    for (i = 0; i < sizeof cases / sizeof *cases; i++) {
+        pair p;
+        pair_open_few(&p, cases[i].limit, cases[i].few, 1);
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, 0), WEIR_E_TOOBIG);
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, cases[i].fits, 0), WEIR_OK);
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, 1, 0), WEIR_E_NOSPACE);
+        pair_close(&p);
+    }
+}
+
 /* weir_probe pads packets out; padding is acknowledged and counted apart from payload. */
 static void test_probe_padding(void)
 {
@@ -3096,6 +3112,7 @@ int main(void)
     test_limit_of_one_is_offered();
     test_what_is_offered_is_taken();
     test_the_budget_leaves_errors_to_send();
+    test_what_never_fits_is_too_big();
     test_probe_padding();
     test_stats_split();
     test_trace();
