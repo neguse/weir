@@ -135,10 +135,13 @@ static size_t wt_varint_read(const uint8_t *in, size_t len, uint64_t *v)
 
 static void wt_sendto(wt_ep *ep, const uint8_t *data, size_t len)
 {
+    /* The client's socket is connected, and only some systems let one name the peer again. */
+    const struct sockaddr *to = ep->client ? NULL : (const struct sockaddr *)&ep->remote;
+    socklen_t to_len = ep->client ? 0 : ep->remote_len;
 #ifdef _WIN32
-    sendto(ep->t.fd, (const char *)data, (int)len, 0, (struct sockaddr *)&ep->remote, (int)ep->remote_len);
+    sendto(ep->t.fd, (const char *)data, (int)len, 0, to, (int)to_len);
 #else
-    ssize_t r = sendto(ep->t.fd, data, len, 0, (struct sockaddr *)&ep->remote, ep->remote_len);
+    ssize_t r = sendto(ep->t.fd, data, len, 0, to, to_len);
     (void)r; /* a lost packet is QUIC's problem */
 #endif
 }
