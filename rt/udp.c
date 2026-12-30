@@ -35,7 +35,7 @@ static int udp_send(weir_rt *t, const void *data, size_t len, const uint8_t *add
 #ifndef _WIN32
 /* The received TOS arrives as IP_TOS (int) on Linux and as IP_RECVTOS (one byte) on the
  * BSDs and Apple; IPv6 is IPV6_TCLASS everywhere. */
-static uint32_t ecn_from_cmsg(struct msghdr *msg)
+uint32_t weir_rt_ecn_of(struct msghdr *msg)
 {
     struct cmsghdr *c;
     for (c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
@@ -54,13 +54,20 @@ static uint32_t ecn_from_cmsg(struct msghdr *msg)
 }
 #endif
 
-static int udp_recv(weir_rt *t, void *buf, size_t cap, uint8_t *addr, size_t *addr_len, uint32_t *ecn)
+/* What is about one datagram and not about the socket is gone past, or whatever waits behind it would stay there until
+ * the next look, and anybody can send such a one: an empty datagram everywhere; on Windows also one that is longer than
+ * cap, and the news that a peer is not there. */
+int weir_rt_udp_take(weir_sock fd, void *buf, size_t cap, struct sockaddr_storage *from, weir_socklen *from_len,
+                     uint32_t *ecn)
 {
-    struct sockaddr_storage ss;
 #ifdef _WIN32
-    int sl = sizeof ss;
-    int r = recvfrom(t->fd, (char *)buf, (int)cap, 0, (struct sockaddr *)&ss, &sl);
-    if (ecn) *ecn = WEIR_ECN_NONE;
+    int r, err;
+    do {
+        *from_len = sizeof *from;
+        r = recvfrom(fd, (char *)buf, (int)cap, 0, (struct sockaddr *)from, from_len);
+        err = r < 0 ? weir_sock_errno() : 0;
+    } while (r == 0 || err == WSAEMSGSIZE || err == WSAECONNRESET || err == WSAENETRESET);
+    *ecn = WEIR_ECN_NONE;
 #else
     struct iovec iov;
     struct msghdr msg;
@@ -68,24 +75,34 @@ static int udp_recv(weir_rt *t, void *buf, size_t cap, uint8_t *addr, size_t *ad
     ssize_t r;
     iov.iov_base = buf;
     iov.iov_len = cap;
-    memset(&msg, 0, sizeof msg);
-    msg.msg_name = &ss;
-    msg.msg_namelen = sizeof ss;
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = ctl;
-    msg.msg_controllen = sizeof ctl;
-    r = recvmsg(t->fd, &msg, 0);
-    if (ecn) *ecn = r >= 0 && t->ecn ? ecn_from_cmsg(&msg) : WEIR_ECN_NONE;
+    do {
+        memset(&msg, 0, sizeof msg);
+        msg.msg_name = from;
+        msg.msg_namelen = sizeof *from;
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctl;
+        msg.msg_controllen = sizeof ctl;
+        r = recvmsg(fd, &msg, 0);
+    } while (r == 0);
+    *from_len = msg.msg_namelen;
+    *ecn = r > 0 ? weir_rt_ecn_of(&msg) : WEIR_ECN_NONE;
 #endif
-    if (r < 0) {
-        int err = weir_sock_errno();
-        if (weir_rt_would_block(err)) return 0;
-        t->error = err;
-        return -1;
-    }
+    if (r > 0) return (int)r;
+    return weir_rt_would_block(weir_sock_errno()) ? 0 : -1;
+}
+
+static int udp_recv(weir_rt *t, void *buf, size_t cap, uint8_t *addr, size_t *addr_len, uint32_t *ecn)
+{
+    struct sockaddr_storage ss;
+    weir_socklen sl;
+    uint32_t mark;
+    int r = weir_rt_udp_take(t->fd, buf, cap, &ss, &sl, &mark);
+    if (r < 0) t->error = weir_sock_errno();
+    if (r <= 0) return r;
+    if (ecn) *ecn = t->ecn ? mark : WEIR_ECN_NONE;
     if (addr && addr_len) *addr_len = weir_rt_from_sockaddr((struct sockaddr *)&ss, addr, WEIR_ADDR_MAX);
-    return (int)r;
+    return r;
 }
 
 #ifdef __linux__
@@ -119,7 +136,7 @@ static size_t udp_recv_batch(weir_rt *t, uint8_t *bufs, size_t *lens, uint8_t *a
     for (i = 0; i < (size_t)r; i++) {
         lens[i] = msgs[i].msg_len;
         addr_lens[i] = weir_rt_from_sockaddr((struct sockaddr *)&names[i], addrs + i * WEIR_ADDR_MAX, WEIR_ADDR_MAX);
-        ecns[i] = t->ecn ? ecn_from_cmsg(&msgs[i].msg_hdr) : WEIR_ECN_NONE;
+        ecns[i] = t->ecn ? weir_rt_ecn_of(&msgs[i].msg_hdr) : WEIR_ECN_NONE;
     }
     return (size_t)r;
 }

@@ -189,6 +189,74 @@ static void test_udp(void)
     weir_rt_close(b);
 }
 
+/* A datagram that is longer than the receiver's buffer is nobody's error: the next one still arrives. */
+static void test_udp_survives_a_long_datagram(void)
+{
+    static const uint8_t big[2 * MTU] = {0};
+    weir_rt_udp_config cfg;
+    weir_rt *a = udp_on("127.0.0.1:0", 0), *b;
+    uint8_t aa[WEIR_ADDR_MAX], from[WEIR_ADDR_MAX], buf[MTU];
+    size_t alen = weir_rt_local_addr(a, aa, sizeof aa), flen = 0;
+    uint32_t ecn;
+    int i, r = 0;
+    weir_rt_udp_config_default(&cfg);
+    cfg.mtu = sizeof big;
+    b = weir_rt_udp_open(&cfg);
+    CHECK(a && b);
+    CHECK_EQ(weir_rt_send(b, big, sizeof big, aa, alen, WEIR_ECN_NONE), 0);
+    CHECK_EQ(weir_rt_send(b, "next", 4, aa, alen, WEIR_ECN_NONE), 0);
+    for (i = 0; i < 100 && r != 4; i++) {
+        r = weir_rt_recv(a, buf, sizeof buf, from, &flen, &ecn);
+        CHECK(r >= 0);
+        if (r <= 0) nap_ms(10);
+    }
+    CHECK_EQ(r, 4);
+    weir_rt_close(a);
+    weir_rt_close(b);
+}
+
+/* An empty one is not the end of what waits: the pumps would stop there, and anybody can send one. */
+static void test_udp_empty_datagram_hides_nothing(void)
+{
+    weir_rt *a = udp_on("127.0.0.1:0", 0), *b = udp_on("127.0.0.1:0", 0);
+    uint8_t aa[WEIR_ADDR_MAX], from[WEIR_ADDR_MAX], buf[MTU];
+    size_t alen = weir_rt_local_addr(a, aa, sizeof aa), flen = 0;
+    uint32_t ecn;
+    CHECK(a && b);
+    CHECK_EQ(weir_rt_send(b, "", 0, aa, alen, WEIR_ECN_NONE), 0);
+    CHECK_EQ(weir_rt_send(b, "next", 4, aa, alen, WEIR_ECN_NONE), 0);
+    nap_ms(50);
+    CHECK_EQ(weir_rt_recv(a, buf, sizeof buf, from, &flen, &ecn), 4);
+    CHECK_EQ(weir_rt_recv(a, buf, sizeof buf, from, &flen, &ecn), 0);
+    weir_rt_close(a);
+    weir_rt_close(b);
+}
+
+/* Nor is a peer that is gone: what the network says about it does not end the socket for the others. */
+static void test_udp_survives_a_peer_that_left(void)
+{
+    weir_rt *a = udp_on("127.0.0.1:0", 0), *b = udp_on("127.0.0.1:0", 0), *gone = udp_on("127.0.0.1:0", 0);
+    uint8_t aa[WEIR_ADDR_MAX], ga[WEIR_ADDR_MAX], from[WEIR_ADDR_MAX], buf[MTU];
+    size_t alen, glen, flen = 0;
+    uint32_t ecn;
+    int i, r = 0;
+    CHECK(a && b && gone);
+    alen = weir_rt_local_addr(a, aa, sizeof aa);
+    glen = weir_rt_local_addr(gone, ga, sizeof ga);
+    weir_rt_close(gone);
+    for (i = 0; i < 3; i++) CHECK_EQ(weir_rt_send(a, "hello?", 6, ga, glen, WEIR_ECN_NONE), 0);
+    nap_ms(50);
+    CHECK_EQ(weir_rt_send(b, "next", 4, aa, alen, WEIR_ECN_NONE), 0);
+    for (i = 0; i < 100 && r != 4; i++) {
+        r = weir_rt_recv(a, buf, sizeof buf, from, &flen, &ecn);
+        CHECK(r >= 0);
+        if (r <= 0) nap_ms(10);
+    }
+    CHECK_EQ(r, 4);
+    weir_rt_close(a);
+    weir_rt_close(b);
+}
+
 typedef struct endpoints {
     weir_server *sv;
     weir_client *cl;
@@ -819,6 +887,9 @@ int main(void)
 {
     test_addr();
     test_udp();
+    test_udp_survives_a_long_datagram();
+    test_udp_empty_datagram_hides_nothing();
+    test_udp_survives_a_peer_that_left();
     test_udp_handshake();
     test_tcp();
     test_ws();

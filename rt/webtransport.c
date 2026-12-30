@@ -614,23 +614,14 @@ static void wt_poll(wt_ep *ep, ngtcp2_tstamp now)
     uint8_t pkt[WT_PKT_MAX];
     struct sockaddr_storage from;
     weir_socklen fl;
+    uint32_t ecn;
+    int r;
     if (ep->owner) {
         listener_pump(ep->owner);
         return;
     }
-    for (;;) {
-#ifdef _WIN32
-        int r;
-        fl = sizeof from;
-        r = recvfrom(ep->t.fd, (char *)pkt, (int)sizeof pkt, 0, (struct sockaddr *)&from, &fl);
-#else
-        ssize_t r;
-        fl = sizeof from;
-        r = recvfrom(ep->t.fd, pkt, sizeof pkt, 0, (struct sockaddr *)&from, &fl);
-#endif
-        if (r <= 0) break;
+    while ((r = weir_rt_udp_take(ep->t.fd, pkt, sizeof pkt, &from, &fl, &ecn)) > 0)
         wt_feed(ep, pkt, (size_t)r, (struct sockaddr *)&from, (socklen_t)fl, now);
-    }
     wt_tick(ep, now);
 }
 
@@ -875,20 +866,12 @@ static void listener_pump(wt_listener *l)
     struct sockaddr_storage from;
     weir_socklen fl;
     ngtcp2_tstamp now = wt_now();
+    uint32_t ecn;
     size_t i;
-    for (;;) {
+    int r;
+    while ((r = weir_rt_udp_take(l->fd, pkt, sizeof pkt, &from, &fl, &ecn)) > 0) {
         ngtcp2_version_cid vc;
         wt_ep *target;
-#ifdef _WIN32
-        int r;
-        fl = sizeof from;
-        r = recvfrom(l->fd, (char *)pkt, (int)sizeof pkt, 0, (struct sockaddr *)&from, &fl);
-#else
-        ssize_t r;
-        fl = sizeof from;
-        r = recvfrom(l->fd, pkt, sizeof pkt, 0, (struct sockaddr *)&from, &fl);
-#endif
-        if (r <= 0) break;
         if (ngtcp2_pkt_decode_version_cid(&vc, pkt, (size_t)r, WT_CIDLEN) != 0) continue;
         target = find_cid(l, vc.dcid, vc.dcidlen);
         if (!target) {

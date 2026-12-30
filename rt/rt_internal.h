@@ -89,6 +89,12 @@ void *weir_rt_open_private(const char *path);
 
 bool weir_rt_set_nonblocking(weir_sock fd);
 bool weir_rt_would_block(int err);
+/* One datagram off a UDP socket: its length, 0 when nothing waits, -1 on an error of the socket (weir_sock_errno). */
+int weir_rt_udp_take(weir_sock fd, void *buf, size_t cap, struct sockaddr_storage *from, weir_socklen *from_len,
+                     uint32_t *ecn);
+#ifndef _WIN32
+uint32_t weir_rt_ecn_of(struct msghdr *msg);
+#endif
 /* opaque address <-> sockaddr; v4 addresses map into v6 sockets */
 size_t weir_rt_to_sockaddr(const uint8_t *addr, size_t addr_len, bool v6_socket, struct sockaddr_storage *ss);
 size_t weir_rt_from_sockaddr(const struct sockaddr *sa, uint8_t *addr, size_t cap);
