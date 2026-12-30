@@ -352,7 +352,8 @@ static void endpoints_open(endpoints *e, uint32_t mtu, uint32_t client_max_mtu, 
     ccfg.retry_interval_us = 50000;
     n = weir_client_size(&ccfg);
     mem = alloc16(n, &e->cl_raw);
-    e->cl = weir_client_init(mem, n, &ccfg, token, sizeof token, now);
+    CHECK_EQ(weir_rt_random(random, sizeof random), 0);
+    e->cl = weir_client_init(mem, n, &ccfg, token, sizeof token, random, now);
     CHECK(e->cl != NULL);
 }
 

@@ -1,6 +1,6 @@
 /* Client side of the handshake: REQUEST until a CHALLENGE, RESPONSE until an ACCEPT, then
- * the connection runs. The connection exists from the start with the token's keys, so the
- * application can queue messages before the server has answered. */
+ * the connection runs. The connection exists from the start, so the application can queue
+ * messages before the server has answered. */
 #include "weir_internal.h"
 
 #define ALIGN16(x) (((x) + (size_t)15) & ~(size_t)15)
@@ -9,7 +9,10 @@ struct weir_client {
     weir_client_config cfg;
     weir_conn *conn;
     uint8_t token[WEIR_TOKEN_SIZE];
+    uint8_t salt[WEIR_SALT_SIZE];
     uint8_t cookie[WEIR_COOKIE_SIZE];
+    uint8_t c2s[32]; /* the keys of this try, not the token's */
+    uint8_t s2c[32];
     uint8_t resume[WEIR_TOKEN_SIZE];
     size_t resume_len;
     uint32_t state;
@@ -46,24 +49,32 @@ size_t weir_client_size(const weir_client_config *cfg)
     return n == 0 ? 0 : ALIGN16(sizeof(struct weir_client)) + n;
 }
 
+/* Without a cookie these open what answers a REQUEST. No data comes under them. */
+static void set_keys(weir_client *cl, const uint8_t *cookie)
+{
+    weir_hs_key(cl->token + WEIR_TOK_C2S, cl->salt, cookie, cl->c2s);
+    weir_hs_key(cl->token + WEIR_TOK_S2C, cl->salt, cookie, cl->s2c);
+    weir_conn_set_keys(cl->conn, cl->c2s, cl->s2c);
+}
+
 weir_client *weir_client_init(void *mem, size_t mem_len, const weir_client_config *cfg, const uint8_t *token,
-                              size_t token_len, uint64_t now_us)
+                              size_t token_len, const uint8_t *random, uint64_t now_us)
 {
     weir_client *cl;
     weir_config cc;
     size_t need = weir_client_size(cfg), off;
-    if (!mem || need == 0 || mem_len < need || !token || token_len != WEIR_TOKEN_SIZE) return NULL;
+    if (!mem || need == 0 || mem_len < need || !token || token_len != WEIR_TOKEN_SIZE || !random) return NULL;
     if (((uintptr_t)mem & 15u) != 0) return NULL;
     memset(mem, 0, need);
     cl = (weir_client *)mem;
     cl->cfg = *cfg;
     memcpy(cl->token, token, WEIR_TOKEN_SIZE);
+    memcpy(cl->salt, random, WEIR_SALT_SIZE);
     conn_config(cfg, &cc);
-    memcpy(cc.send_key, token + WEIR_TOK_C2S, 32);
-    memcpy(cc.recv_key, token + WEIR_TOK_S2C, 32);
     off = ALIGN16(sizeof(struct weir_client));
     cl->conn = weir_conn_init((uint8_t *)mem + off, mem_len - off, &cc, now_us);
     if (!cl->conn) return NULL;
+    set_keys(cl, NULL);
     cl->state = WEIR_CLIENT_CONNECTING;
     cl->started = now_us;
     cl->next_send = now_us;
@@ -82,36 +93,29 @@ static int handle_challenge(weir_client *cl, const uint8_t *d, size_t len)
     size_t body = WEIR_COOKIE_SIZE;
     if (len != WEIR_HS_HEADER + body + 16) return WEIR_E_DROPPED;
     weir_hs_nonce(nonce, WEIR_NONCE_CHALLENGE, weir_ld64(d + 5));
-    if (weir_crypto_default()->open(NULL, cl->token + WEIR_TOK_S2C, nonce, d, WEIR_HS_HEADER, d + WEIR_HS_HEADER, body,
+    if (weir_crypto_default()->open(NULL, cl->s2c, nonce, d, WEIR_HS_HEADER, d + WEIR_HS_HEADER, body,
                                     d + WEIR_HS_HEADER + body, cl->cookie) != 0)
         return WEIR_E_DROPPED;
+    set_keys(cl, cl->cookie); /* so a second CHALLENGE does not open: the server may have made the connection by then */
     cl->have_cookie = true;
     cl->next_send = 0; /* answer right away */
     return WEIR_OK;
 }
 
-/* ACCEPT body: status u8, server version u32, cid length u8, cid 8, resume token length u16, token. */
-static int handle_accept(weir_client *cl, const uint8_t *d, size_t len, uint64_t now)
+static int handle_accept(weir_client *cl, const uint8_t *d, size_t len)
 {
     uint8_t nonce[12], body[WEIR_ACCEPT_BODY];
-    size_t blen;
-    uint32_t status;
-    (void)now;
-    if (len < WEIR_HS_HEADER + 16 || len - WEIR_HS_HEADER - 16 > sizeof body) return WEIR_E_DROPPED;
-    blen = len - WEIR_HS_HEADER - 16;
+    if (len != WEIR_HS_HEADER + sizeof body + 16) return WEIR_E_DROPPED;
     weir_hs_nonce(nonce, WEIR_NONCE_ACCEPT, weir_ld64(d + 5));
-    if (weir_crypto_default()->open(NULL, cl->token + WEIR_TOK_S2C, nonce, d, WEIR_HS_HEADER, d + WEIR_HS_HEADER, blen,
+    if (weir_crypto_default()->open(NULL, cl->s2c, nonce, d, WEIR_HS_HEADER, d + WEIR_HS_HEADER, sizeof body,
                                     d + len - 16, body) != 0)
         return WEIR_E_DROPPED;
-    if (blen < 6) return WEIR_E_DROPPED;
-    status = body[0];
     cl->server_version = weir_ld32(body + 1);
-    if (status != 0) {
-        if (cl->state == WEIR_CLIENT_CONNECTING) client_fail(cl, WEIR_CLIENT_DENIED, status);
+    if (body[0] != 0) {
+        client_fail(cl, WEIR_CLIENT_DENIED, body[0]);
         return WEIR_OK;
     }
-    if (blen != sizeof body || body[5] > WEIR_CID_MAX) return WEIR_E_DROPPED;
-    if (cl->state != WEIR_CLIENT_CONNECTING) return WEIR_OK; /* a repeat of one already taken */
+    if (body[5] > WEIR_CID_MAX) return WEIR_E_DROPPED;
     weir_conn_set_remote_cid(cl->conn, body + 6, body[5]);
     cl->resume_len = (size_t)body[14] | ((size_t)body[15] << 8);
     if (cl->resume_len > WEIR_TOKEN_SIZE) cl->resume_len = 0;
@@ -128,10 +132,9 @@ int weir_client_recv(weir_client *cl, const void *datagram, size_t len, uint64_t
     if ((d[0] & WEIR_FIRST_LONG_MASK) == WEIR_FIRST_LONG) {
         /* the version in the header is authenticated with the packet; a server on another
          * version says so in a sealed ACCEPT, so it is not filtered here */
-        if (len < WEIR_HS_HEADER) return WEIR_E_DROPPED;
-        if (d[0] == WEIR_HS_CHALLENGE)
-            return cl->state == WEIR_CLIENT_CONNECTING ? handle_challenge(cl, d, len) : WEIR_E_DROPPED;
-        if (d[0] == WEIR_HS_ACCEPT) return handle_accept(cl, d, len, now_us);
+        if (len < WEIR_HS_HEADER || cl->state != WEIR_CLIENT_CONNECTING) return WEIR_E_DROPPED;
+        if (d[0] == WEIR_HS_CHALLENGE) return handle_challenge(cl, d, len);
+        if (d[0] == WEIR_HS_ACCEPT) return handle_accept(cl, d, len);
         return WEIR_E_DROPPED;
     }
     return weir_recv(cl->conn, datagram, len, now_us);
@@ -144,23 +147,25 @@ static size_t write_request(weir_client *cl, uint8_t *out, size_t cap)
     out[0] = WEIR_HS_REQUEST;
     weir_st32(out + 1, cl->cfg.version);
     memcpy(out + 5, cl->token + WEIR_TOK_CORE, WEIR_TOKEN_CORE);
+    memcpy(out + 5 + WEIR_TOKEN_CORE, cl->salt, WEIR_SALT_SIZE);
     return WEIR_REQUEST_SIZE;
 }
 
-/* The cookie, and behind it our receive credit. The tag proves that we hold the token's key. */
+/* The tag on our receive credit proves that we hold the token's key. */
 static size_t write_response(weir_client *cl, uint8_t *out, size_t cap)
 {
     uint8_t nonce[12], credit[WEIR_CREDIT_BODY];
-    size_t pos = WEIR_HS_HEADER + WEIR_COOKIE_SIZE;
+    size_t pos = WEIR_HS_HEADER + WEIR_COOKIE_SIZE + WEIR_SALT_SIZE;
     if (cap < WEIR_RESPONSE_SIZE) return 0;
     memset(out, 0, WEIR_RESPONSE_SIZE);
     out[0] = WEIR_HS_RESPONSE;
     weir_st32(out + 1, cl->cfg.version);
     weir_st64(out + 5, cl->resp_seq);
     memcpy(out + WEIR_HS_HEADER, cl->cookie, WEIR_COOKIE_SIZE);
+    memcpy(out + WEIR_HS_HEADER + WEIR_COOKIE_SIZE, cl->salt, WEIR_SALT_SIZE);
     weir_st32(credit, weir_conn_own_credit(cl->conn));
     weir_hs_nonce(nonce, WEIR_NONCE_RESPONSE, cl->resp_seq++);
-    weir_crypto_default()->seal(NULL, cl->token + WEIR_TOK_C2S, nonce, out, pos, credit, sizeof credit, out + pos,
+    weir_crypto_default()->seal(NULL, cl->c2s, nonce, out, pos, credit, sizeof credit, out + pos,
                                 out + pos + sizeof credit);
     return WEIR_RESPONSE_SIZE;
 }

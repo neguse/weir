@@ -1,5 +1,5 @@
 /* Connect tokens: issued by a backend that shares server_key with the server. The public
- * part gives the client its keys; the private part gives the server the same keys, the
+ * part gives the client two keys; the private part gives the server the same keys, the
  * client id and user data, readable by nobody else. Resume tokens use the same format. */
 #include "weir_internal.h"
 
@@ -29,6 +29,13 @@ int weir_token_open(const uint8_t *core, const uint8_t *server_key, uint8_t *pla
 {
     return weir_xaead_open(server_key, core + 8, core, 8, core + 32, WEIR_TOKEN_PRIVATE, core + 32 + WEIR_TOKEN_PRIVATE,
                            plain);
+}
+
+void weir_hs_key(const uint8_t *token_key, const uint8_t *salt, const uint8_t *cookie, uint8_t *out)
+{
+    static const uint8_t none[16] = {0};
+    weir_hchacha20(token_key, salt, out);
+    weir_hchacha20(out, cookie ? cookie + WEIR_COOKIE_SIZE - 16 : none, out); /* its tag: no two cookies share one */
 }
 
 void weir_hs_nonce(uint8_t *nonce, uint32_t kind, uint64_t seq)

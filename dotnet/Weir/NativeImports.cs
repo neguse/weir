@@ -59,6 +59,9 @@ namespace Weir
         public static extern int weir_conn_rotate_keys(void* c);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void weir_conn_keys(void* c, byte* sendKey, byte* recvKey);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         public static extern void weir_budget_get(void* c, ulong nowUs, WeirMsg* m, nuint len, WeirBudget* output);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
@@ -83,7 +86,7 @@ namespace Weir
         public static extern nuint weir_client_size(WeirClientConfig* cfg);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        public static extern void* weir_client_init(void* mem, nuint memLen, WeirClientConfig* cfg, byte* token, nuint tokenLen, ulong nowUs);
+        public static extern void* weir_client_init(void* mem, nuint memLen, WeirClientConfig* cfg, byte* token, nuint tokenLen, byte* random, ulong nowUs);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         public static extern int weir_client_recv(void* cl, byte* datagram, nuint len, ulong nowUs);
@@ -363,6 +366,9 @@ namespace Weir
         public static partial int weir_conn_rotate_keys(void* c);
 
         [LibraryImport(Lib)]
+        public static partial void weir_conn_keys(void* c, byte* sendKey, byte* recvKey);
+
+        [LibraryImport(Lib)]
         public static partial void weir_budget_get(void* c, ulong nowUs, WeirMsg* m, nuint len, WeirBudget* output);
 
         [LibraryImport(Lib)]
@@ -387,7 +393,7 @@ namespace Weir
         public static partial nuint weir_client_size(WeirClientConfig* cfg);
 
         [LibraryImport(Lib)]
-        public static partial void* weir_client_init(void* mem, nuint memLen, WeirClientConfig* cfg, byte* token, nuint tokenLen, ulong nowUs);
+        public static partial void* weir_client_init(void* mem, nuint memLen, WeirClientConfig* cfg, byte* token, nuint tokenLen, byte* random, ulong nowUs);
 
         [LibraryImport(Lib)]
         public static partial int weir_client_recv(void* cl, byte* datagram, nuint len, ulong nowUs);

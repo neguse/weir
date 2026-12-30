@@ -97,6 +97,14 @@ namespace Weir
             return (Result)Native.weir_conn_rotate_keys(_conn);
         }
 
+        /// <summary>The keys in use, 32 bytes each, for Capture.Keys. A client has them once it is connected.</summary>
+        public void Keys(Span<byte> sendKey, Span<byte> recvKey)
+        {
+            ThrowIfDisposed();
+            if (sendKey.Length != 32 || recvKey.Length != 32) throw new ArgumentOutOfRangeException(nameof(sendKey));
+            fixed (byte* s = sendKey, r = recvKey) Native.weir_conn_keys(_conn, s, r);
+        }
+
         public Result Send(in WeirMsg msg, ReadOnlySpan<byte> data)
         {
             ThrowIfDisposed();

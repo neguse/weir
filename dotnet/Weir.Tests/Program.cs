@@ -214,7 +214,11 @@ unsafe
     Check(client.ResumeToken.Length == Token.Size, "resume token issued");
     var sconn = server.ConnectionOf(serverSide);
     Check(sconn != null, "server connection exists");
-    sconn!.Send(DeliveryMode.ReliableOrdered, "world"u8, 2);
+    byte[] up = new byte[32], down = new byte[32], serverUp = new byte[32], serverDown = new byte[32];
+    client.Connection.Keys(up, down);
+    sconn!.Keys(serverDown, serverUp);
+    Check(up.AsSpan().SequenceEqual(serverUp) && down.AsSpan().SequenceEqual(serverDown), "both ends have the same keys");
+    sconn.Send(DeliveryMode.ReliableOrdered, "world"u8, 2);
     bool gotEarly = false, gotWorld = false;
     for (int tick = 0; tick < 100 && !(gotEarly && gotWorld); tick++)
     {

@@ -45,10 +45,12 @@ namespace Weir
             WeirClientConfig cfg = config;
             nuint size = Native.weir_client_size(&cfg);
             if (size == 0) throw new ArgumentException("invalid configuration", nameof(config));
+            byte* random = stackalloc byte[16];
+            Rt.Random(new Span<byte>(random, 16));
             _mem = Mem.AlignedAlloc(size, 16);
             fixed (byte* t = token)
             {
-                _client = Native.weir_client_init(_mem, size, &cfg, t, (nuint)token.Length, nowUs);
+                _client = Native.weir_client_init(_mem, size, &cfg, t, (nuint)token.Length, random, nowUs);
             }
             if (_client == null)
             {

@@ -130,7 +130,8 @@ WEIR_API int weir_rt_wait_ms(uint64_t next_timeout_us, uint64_t now_us);
 
 /* ---- pcap-ng capture for development ----
  * Datagrams are written inside synthetic IPv4 or IPv6 + UDP headers carrying the real
- * addresses, so Wireshark shows the conversation; the AEAD keys go into a comment block. */
+ * addresses, so Wireshark shows the conversation; the AEAD keys, which weir_conn_keys tells,
+ * go into a comment block. */
 typedef struct weir_pcap weir_pcap;
 WEIR_API weir_pcap *weir_pcap_open(const char *path, const char *comment);
 WEIR_API int weir_pcap_write(weir_pcap *p, uint64_t now_us, const void *datagram, size_t len, const uint8_t *src,

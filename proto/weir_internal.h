@@ -132,8 +132,14 @@ static inline void weir_st64(uint8_t *p, uint64_t v)
     weir_st32(p + 4, (uint32_t)(v >> 32));
 }
 
-/* Handshake packets (first byte 0b0000_01tt) and the nonce prefixes that keep their
- * AEAD nonces apart from data packet numbers. */
+/* Handshake packets: the first byte 0b0000_01tt, the sender's version u32 and, except in a REQUEST, a sequence number
+ * u64. Then, with what is sealed in brackets:
+ *   REQUEST    core of the token | salt 16 | zeros
+ *   CHALLENGE  [cookie]
+ *   RESPONSE   cookie | salt 16 | [the client's credit u32] | zeros
+ *   ACCEPT     [status u8 | the server's version u32 | cid length u8 | cid 8 | resume token length u16 | resume token |
+ *              the server's credit u32], with zeros after a status that is not 0 but an enum weir_deny_reason
+ * The nonce is the sequence number behind a prefix that keeps it apart from the packet numbers of data. */
 #define WEIR_HS_REQUEST 0x04u
 #define WEIR_HS_CHALLENGE 0x05u
 #define WEIR_HS_RESPONSE 0x06u
@@ -148,7 +154,7 @@ static inline void weir_st64(uint8_t *p, uint64_t v)
 #define WEIR_RESPONSE_SIZE 512
 #define WEIR_TOKEN_PRIVATE 140 /* version, client_id, two keys, user data */
 #define WEIR_TOKEN_SEALED (WEIR_TOKEN_PRIVATE + 16)
-/* What a request carries of a token, and the token's last part: expire_s u64 | nonce 24 | sealed */
+/* What a REQUEST carries of a token, and the token's last part: expire_s u64 | nonce 24 | sealed */
 #define WEIR_TOKEN_CORE (8 + 24 + WEIR_TOKEN_SEALED)
 /* Token layout: version u32 | client_id u64 | c2s 32 | s2c 32 | core */
 #define WEIR_TOK_CLIENT 4
@@ -164,14 +170,21 @@ static inline void weir_st64(uint8_t *p, uint64_t v)
 #define WEIR_CK_ISSUED 169
 #define WEIR_CK_TOKEN 177
 #define WEIR_COOKIE_PLAIN 185
-#define WEIR_ACCEPT_BODY (1 + 4 + 1 + WEIR_CID_MAX + 2 + WEIR_TOKEN_SIZE + 4) /* ... and the server's credit */
-#define WEIR_CREDIT_BODY 4 /* the client's credit, in the response */
-#define WEIR_COOKIE_SIZE (8 + WEIR_COOKIE_PLAIN + 16)
+#define WEIR_ACCEPT_BODY (1 + 4 + 1 + WEIR_CID_MAX + 2 + WEIR_TOKEN_SIZE + 4)
+#define WEIR_CREDIT_BODY 4
+#define WEIR_COOKIE_SIZE (8 + WEIR_COOKIE_PLAIN + 16) /* its number, which is its nonce | sealed */
+#define WEIR_SALT_SIZE 16 /* random bytes, new for each weir_client */
 
+/* What takes the place of one of the token's keys in a handshake and in the connection that comes of it. A token can be
+ * used more than once, by a client that starts over and at a server that does not know of it, so its own keys seal
+ * nothing. With the salt in it, what answered an earlier try does not open. With the cookie in it, every cookie that
+ * the server gives out makes a connection with keys of its own. cookie is NULL for what answers a REQUEST. */
+void weir_hs_key(const uint8_t *token_key, const uint8_t *salt, const uint8_t *cookie, uint8_t *out);
 void weir_hs_nonce(uint8_t *nonce, uint32_t kind, uint64_t seq);
 int weir_token_open(const uint8_t *core, const uint8_t *server_key, uint8_t *plain);
 
 /* conn hooks for the handshake layer */
+void weir_conn_set_keys(weir_conn *c, const uint8_t *send_key, const uint8_t *recv_key);
 void weir_conn_set_remote_cid(weir_conn *c, const uint8_t *cid, uint8_t len);
 bool weir_conn_closed(const weir_conn *c);
 /* The server's side of a change of address: a datagram of its own that asks for proof back, whether that was the last

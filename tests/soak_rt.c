@@ -142,7 +142,8 @@ int main(int argc, char **argv)
         cfg.conn.lane_priority[1] = 1;
         weir_token_write(token, sizeof token, server_key, 0, weir_rt_wall_s() + 60, 1, user, random);
         n = weir_client_size(&cfg);
-        cl = weir_client_init(alloc16(n, &raw), n, &cfg, token, sizeof token, now);
+        weir_rt_random(random, sizeof random);
+        cl = weir_client_init(alloc16(n, &raw), n, &cfg, token, sizeof token, random, now);
         while (now < start + (uint64_t)seconds * 1000000) {
             weir_event evs[64];
             size_t k, m;

@@ -22,7 +22,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     weir_client *cl;
     uint64_t now = 1, wall = 1000;
     size_t pos = 0, n, rn, alen;
-    uint8_t out[1200], reply[1200], addr[WEIR_ADDR_MAX];
+    uint8_t out[1200], reply[1200], addr[WEIR_ADDR_MAX], random[16] = {0};
     static const uint8_t caddr[2][4] = {{1, 2, 3, 4}, {5, 6, 7, 8}};
     int at = 0, from, heard[2] = {0, 0};
     uint32_t client;
@@ -53,7 +53,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         uint8_t seed[32] = {2};
         sv = weir_server_init(sv_mem, sv_len, &scfg, seed, now);
     }
-    cl = weir_client_init(cl_mem, cl_len, &ccfg, token, sizeof token, now);
+    cl = weir_client_init(cl_mem, cl_len, &ccfg, token, sizeof token, random, now);
     while (pos + 2 <= size) {
         uint8_t op = data[pos] & 7;
         size_t len = data[pos + 1];
@@ -64,8 +64,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             weir_server_recv(sv, data + pos, len, caddr[at], 4, now, wall, reply, sizeof reply, &rn);
             break;
         case 1: /* connect again with the token the server gave out */
+            random[0]++;
             if (weir_client_resume_token(cl, out, sizeof out) > 0)
-                cl = weir_client_init(cl_mem, cl_len, &ccfg, out, WEIR_TOKEN_SIZE, now);
+                cl = weir_client_init(cl_mem, cl_len, &ccfg, out, WEIR_TOKEN_SIZE, random, now);
             break;
         case 2:
             weir_client_recv(cl, data + pos, len, now);

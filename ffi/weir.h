@@ -242,6 +242,10 @@ WEIR_API void weir_conn_resume(weir_conn *c, uint64_t now_us);
  * rotation has not been acknowledged yet, WEIR_E_INVALID before the first ack. */
 WEIR_API int weir_conn_rotate_keys(weir_conn *c);
 
+/* The keys in use, 32 bytes each, for a capture that someone is to read (weir_pcap_keys in
+ * rt/weir_rt.h). A client has those of its connection from WEIR_CLIENT_CONNECTED on. */
+WEIR_API void weir_conn_keys(const weir_conn *c, uint8_t *send_key, uint8_t *recv_key);
+
 /* Queue a message; data is copied. */
 WEIR_API int weir_send(weir_conn *c, const weir_msg *m, const void *data, size_t len);
 
@@ -344,11 +348,11 @@ enum weir_ecn { WEIR_ECN_NONE = 0, WEIR_ECN_ECT1 = 1, WEIR_ECN_ECT0 = 2, WEIR_EC
 
 /* ---- connect tokens ----
  * The token issuer (a backend the server trusts) and the server share server_key. A token
- * carries fresh keys for one connection; the private part only the server can read. The
- * client hands the whole token to weir_client_init. A server takes it once, until expire_s,
- * which is Unix time. It does not know what another server took, or itself before a restart,
- * so let a token expire soon. random is 88 bytes: two keys and a nonce, drawn by the issuer.
- * Returns WEIR_TOKEN_SIZE, or 0 if out is too small. */
+ * carries two keys that the connection's are made from; the private part only the server can
+ * read. The client hands the whole token to weir_client_init. A server takes it once, until
+ * expire_s, which is Unix time. It does not know what another server took, or itself before
+ * a restart, so let a token expire soon. random is 88 bytes: two keys and a nonce, drawn by
+ * the issuer. Returns WEIR_TOKEN_SIZE, or 0 if out is too small. */
 WEIR_API size_t weir_token_write(uint8_t *out, size_t cap, const uint8_t *server_key, uint32_t version,
                                  uint64_t expire_s, uint64_t client_id, const uint8_t *user_data,
                                  const uint8_t *random);
@@ -371,7 +375,7 @@ enum weir_deny_reason {
 };
 
 typedef struct weir_client_config {
-    weir_config conn; /* cids and keys are taken from the token */
+    weir_config conn; /* cids and keys come from the handshake */
     uint32_t version;
     uint32_t handshake_timeout_us;
     uint32_t retry_interval_us;
@@ -381,8 +385,9 @@ typedef struct weir_client weir_client;
 
 WEIR_API void weir_client_config_default(weir_client_config *cfg);
 WEIR_API size_t weir_client_size(const weir_client_config *cfg);
+/* random: 16 bytes, drawn anew for each call. The connection's keys are made from them too. */
 WEIR_API weir_client *weir_client_init(void *mem, size_t mem_len, const weir_client_config *cfg, const uint8_t *token,
-                                       size_t token_len, uint64_t now_us);
+                                       size_t token_len, const uint8_t *random, uint64_t now_us);
 WEIR_API int weir_client_recv(weir_client *cl, const void *datagram, size_t len, uint64_t now_us);
 WEIR_API size_t weir_client_emit(weir_client *cl, void *out, size_t cap, uint64_t now_us);
 WEIR_API uint64_t weir_client_next_timeout(const weir_client *cl);

@@ -880,6 +880,20 @@ void weir_conn_set_crypto(weir_conn *c, const weir_crypto *crypto)
     c->crypto = *crypto;
 }
 
+/* Only before the first datagram. */
+void weir_conn_set_keys(weir_conn *c, const uint8_t *send_key, const uint8_t *recv_key)
+{
+    memcpy(c->cfg.send_key, send_key, 32);
+    memcpy(c->cfg.recv_key, recv_key, 32);
+}
+
+void weir_conn_keys(const weir_conn *c, uint8_t *send_key, uint8_t *recv_key)
+{
+    if (!c) return;
+    if (send_key) memcpy(send_key, c->cfg.send_key, 32);
+    if (recv_key) memcpy(recv_key, c->cfg.recv_key, 32);
+}
+
 void weir_conn_set_remote_cid(weir_conn *c, const uint8_t *cid, uint8_t len)
 {
     memcpy(c->cfg.remote_cid, cid, len);
