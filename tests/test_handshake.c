@@ -457,6 +457,69 @@ static void test_a_request_alone_connects_nobody(void)
     world_close(&w);
 }
 
+/* Somebody sends a client's RESPONSE on from elsewhere, before the server has it from the client, and after. What comes
+ * back is shorter and asks who is there. No connection comes of it, and the client's own goes on. */
+static void test_a_response_from_elsewhere_connects_nobody(void)
+{
+    static const uint8_t elsewhere[4] = {9, 9, 9, 9};
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE], buf[MTU], reply[MTU];
+    weir_server_event ev, none[8];
+    size_t n, rn;
+    int i;
+    world_open(&w, 4);
+    issue_token(tok, 4151, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    n = ask(&w, 0, buf);
+    CHECK_EQ(answer_arrives(&w, 0, buf, n), WEIR_OK);
+    n = weir_client_emit(w.cl[0], buf, sizeof buf, w.now);
+    CHECK_EQ(n, WEIR_RESPONSE_SIZE);
+    for (i = 0; i < 2; i++) {
+        CHECK_EQ(weir_server_recv(w.sv, buf, n, elsewhere, 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
+        CHECK(rn > 0 && rn < n && reply[0] == WEIR_HS_CHALLENGE);
+        CHECK_EQ(weir_server_poll(w.sv, none, 8), 0);
+        if (i > 0) break;
+        CHECK(connect_within(&w, 0, 1000000));
+        CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    }
+    CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "still here"), WEIR_OK);
+    run(&w, 100000);
+    CHECK(got_text(weir_client_conn(w.cl[0]), "still here"));
+    world_close(&w);
+}
+
+/* The client's address changes while it connects: before it has the CHALLENGE, before it answers, and when the server
+ * has made a connection, but the ACCEPT did not get through. It connects from where it is as soon as it sends again. */
+static void test_the_address_changes_on_the_way_in(void)
+{
+    int t;
+    for (t = 0; t < 3; t++) {
+        world w;
+        uint8_t tok[WEIR_TOKEN_SIZE], answer[MTU];
+        weir_server_event ev;
+        const uint8_t *at;
+        size_t n;
+        world_open(&w, 4);
+        issue_token(tok, 4161, w.wall_s + 30, VERSION, 1);
+        client_open(&w, 0, tok, VERSION);
+        n = ask(&w, 0, answer);
+        if (t > 0) CHECK_EQ(answer_arrives(&w, 0, answer, n), WEIR_OK);
+        if (t > 1) ask(&w, 0, answer);
+        if (t != 1) w.now = weir_client_next_timeout(w.cl[0]);
+        w.addr[0][3] = 99;
+        CHECK(connect_within(&w, 0, 20000));
+        CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), t > 1 ? 2 : 1);
+        at = weir_server_client_addr(w.sv, ev.client, &n);
+        CHECK(at && n == 4 && memcmp(at, w.addr[0], 4) == 0);
+        CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "there you are"), WEIR_OK);
+        CHECK_EQ(send_text(weir_client_conn(w.cl[0]), "here"), WEIR_OK);
+        run(&w, 100000);
+        CHECK(got_text(weir_client_conn(w.cl[0]), "there you are"));
+        CHECK(got_text(weir_server_conn(w.sv, ev.client), "here"));
+        world_close(&w);
+    }
+}
+
 /* The client's own way out: it says so, and the application gives the slot back. */
 static void client_leaves(world *w, int i)
 {
@@ -477,6 +540,57 @@ static void again(world *w, const uint8_t *datagram, size_t len, const uint8_t *
     CHECK_EQ(weir_server_recv(w->sv, datagram, len, addr, 4, w->now, w->wall_s, reply, sizeof reply, &rn), WEIR_OK);
     CHECK_EQ(rn, 0);
     CHECK_EQ(weir_server_poll(w->sv, none, 8), 0);
+}
+
+/* However often its address changes, a client has handshake_timeout_us from its first CHALLENGE on. Else one that had a
+ * good token once could keep the door open for as long as it liked. */
+static void test_another_address_gives_no_more_time(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE], buf[MTU];
+    size_t n;
+    world_open(&w, 4);
+    issue_token(tok, 4171, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    n = ask(&w, 0, buf);
+    CHECK_EQ(answer_arrives(&w, 0, buf, n), WEIR_OK);
+    w.now += 9000000;
+    w.addr[0][3] = 99;
+    n = ask(&w, 0, buf);
+    CHECK_EQ(buf[0], WEIR_HS_CHALLENGE);
+    CHECK_EQ(answer_arrives(&w, 0, buf, n), WEIR_OK);
+    n = weir_client_emit(w.cl[0], buf, sizeof buf, w.now);
+    CHECK_EQ(n, WEIR_RESPONSE_SIZE);
+    w.now += 2000000;
+    again(&w, buf, n, w.addr[0]);
+    world_close(&w);
+}
+
+/* The first data of the connection gets to the client, but the ACCEPT does not, and then the client's address changes.
+ * It has begun with those keys and cannot take others, so it fails as soon as it knows. The token is still good. */
+static void test_the_address_changes_after_the_first_data(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE], buf[MTU], addr[WEIR_ADDR_MAX];
+    weir_server_event ev;
+    size_t n, alen;
+    uint32_t client;
+    world_open(&w, 4);
+    issue_token(tok, 4181, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    n = ask(&w, 0, buf);
+    CHECK_EQ(answer_arrives(&w, 0, buf, n), WEIR_OK);
+    ask(&w, 0, buf);
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "first"), WEIR_OK);
+    n = weir_server_emit(w.sv, buf, sizeof buf, addr, &alen, &client, w.now);
+    CHECK_EQ(weir_client_recv(w.cl[0], buf, n, w.now), WEIR_OK);
+    w.addr[0][3] = 99;
+    CHECK(!connect_within(&w, 0, 300000));
+    CHECK_EQ(weir_client_state(w.cl[0]), WEIR_CLIENT_FAILED);
+    client_open(&w, 1, tok, VERSION);
+    CHECK(connect_within(&w, 1, 300000));
+    world_close(&w);
 }
 
 /* A client that crashed comes back while the server still has its connection, and no slot besides. It gets in once the
@@ -1198,7 +1312,7 @@ static void test_server_ecn(void)
     world_close(&w);
 }
 
-/* Garbage, stray handshake packets and responses from the wrong address get nothing. */
+/* Garbage and stray handshake packets get nothing. */
 static void test_junk(void)
 {
     world w;
@@ -1220,17 +1334,6 @@ static void test_junk(void)
     CHECK_EQ(n, WEIR_REQUEST_SIZE);
     CHECK_EQ(weir_server_recv(w.sv, buf, n - 1, w.addr[0], 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
     CHECK_EQ(rn, 0);
-    /* the challenge answered from another address is ignored */
-    CHECK_EQ(weir_server_recv(w.sv, buf, n, w.addr[0], 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
-    CHECK(rn > 0 && reply[0] == WEIR_HS_CHALLENGE);
-    CHECK_EQ(weir_client_recv(w.cl[0], reply, rn, w.now), WEIR_OK);
-    w.now += 300000;
-    n = weir_client_emit(w.cl[0], buf, sizeof buf, w.now);
-    CHECK_EQ(n, WEIR_RESPONSE_SIZE);
-    CHECK_EQ(weir_server_recv(w.sv, buf, n, w.addr[1], 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
-    CHECK_EQ(rn, 0);
-    CHECK_EQ(weir_server_recv(w.sv, buf, n, w.addr[0], 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
-    CHECK(rn > 0 && reply[0] == WEIR_HS_ACCEPT);
     world_close(&w);
 }
 
@@ -1246,26 +1349,35 @@ static void test_an_error_leaves_no_answer(void)
     world_close(&w);
 }
 
-/* More requests than requests_per_second from one address are not answered. */
+/* No more than requests_per_second CHALLENGEs go to one address, whether for a REQUEST or for a RESPONSE with a cookie
+ * for another address. */
 static void test_rate_limit(void)
 {
-    world w;
-    uint8_t buf[MTU], reply[MTU], tok[WEIR_TOKEN_SIZE];
-    size_t rn, n;
-    int answered = 0, i;
-    world_open(&w, 4);
-    issue_token(tok, 8001, w.wall_s + 30, VERSION, 1);
-    client_open(&w, 0, tok, VERSION);
-    n = weir_client_emit(w.cl[0], buf, sizeof buf, w.now);
-    for (i = 0; i < 150; i++) {
+    int t;
+    for (t = 0; t < 2; t++) {
+        world w;
+        uint8_t buf[MTU], reply[MTU], tok[WEIR_TOKEN_SIZE];
+        size_t rn, n;
+        int answered = 0, i;
+        world_open(&w, 4);
+        issue_token(tok, 8001, w.wall_s + 30, VERSION, 1);
+        client_open(&w, 0, tok, VERSION);
+        if (t) {
+            n = ask(&w, 0, reply);
+            CHECK_EQ(answer_arrives(&w, 0, reply, n), WEIR_OK);
+            w.addr[0][3] = 99;
+        }
+        n = weir_client_emit(w.cl[0], buf, sizeof buf, w.now);
+        for (i = 0; i < 150; i++) {
+            CHECK_EQ(weir_server_recv(w.sv, buf, n, w.addr[0], 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
+            answered += rn > 0;
+        }
+        CHECK_EQ(answered, 100);
+        w.now += 1000000;
         CHECK_EQ(weir_server_recv(w.sv, buf, n, w.addr[0], 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
-        answered += rn > 0;
+        CHECK(rn > 0 && reply[0] == WEIR_HS_CHALLENGE);
+        world_close(&w);
     }
-    CHECK_EQ(answered, 100);
-    w.now += 1000000;
-    CHECK_EQ(weir_server_recv(w.sv, buf, n, w.addr[0], 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
-    CHECK(rn > 0);
-    world_close(&w);
 }
 
 int main(void)
@@ -1278,6 +1390,10 @@ int main(void)
     test_send_before_connected();
     test_lossy_handshake();
     test_a_request_alone_connects_nobody();
+    test_a_response_from_elsewhere_connects_nobody();
+    test_the_address_changes_on_the_way_in();
+    test_another_address_gives_no_more_time();
+    test_the_address_changes_after_the_first_data();
     test_back_to_a_full_server();
     test_a_response_connects_once();
     test_a_response_is_remembered();

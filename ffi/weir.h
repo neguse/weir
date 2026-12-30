@@ -373,7 +373,8 @@ enum weir_client_state {
     WEIR_CLIENT_CONNECTING = 0,
     WEIR_CLIENT_CONNECTED = 1,
     WEIR_CLIENT_DENIED = 2,  /* see weir_client_deny_reason */
-    WEIR_CLIENT_FAILED = 3,  /* no answer within handshake_timeout_us */
+    WEIR_CLIENT_FAILED = 3,  /* no answer within handshake_timeout_us, or our address changed just as
+                                the connection began */
     WEIR_CLIENT_CLOSED = 4   /* the connection timed out or was closed by either side */
 };
 

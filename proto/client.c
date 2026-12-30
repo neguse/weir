@@ -17,6 +17,7 @@ struct weir_client {
     uint32_t deny_reason;
     uint32_t server_version;
     bool have_cookie;
+    bool heard; /* something has come over the connection */
     uint64_t started;
     uint64_t next_send;
     uint64_t resp_seq;
@@ -85,6 +86,8 @@ static void client_fail(weir_client *cl, uint32_t state, uint32_t reason)
     cl->deny_reason = reason;
 }
 
+/* The first cookie comes for a REQUEST. Another answer to one does not open after that: the server may have made the
+ * connection by then. What answers a RESPONSE opens: our address has changed, and the cookie was for the old one. */
 static int handle_challenge(weir_client *cl, const uint8_t *d, size_t len)
 {
     uint8_t nonce[12];
@@ -94,7 +97,11 @@ static int handle_challenge(weir_client *cl, const uint8_t *d, size_t len)
     if (weir_crypto_default()->open(NULL, cl->s2c, nonce, d, WEIR_HS_HEADER, d + WEIR_HS_HEADER, body,
                                     d + WEIR_HS_HEADER + body, cl->cookie) != 0)
         return WEIR_E_DROPPED;
-    set_keys(cl, cl->cookie); /* so a second CHALLENGE does not open: the server may have made the connection by then */
+    if (cl->heard) { /* the connection has begun at the old address, and cannot begin again with other keys */
+        client_fail(cl, WEIR_CLIENT_FAILED, 0);
+        return WEIR_OK;
+    }
+    set_keys(cl, cl->cookie);
     cl->have_cookie = true;
     cl->next_send = 0; /* answer right away */
     return WEIR_OK;
@@ -122,6 +129,7 @@ static int handle_accept(weir_client *cl, const uint8_t *d, size_t len)
 int weir_client_recv(weir_client *cl, const void *datagram, size_t len, uint64_t now_us)
 {
     const uint8_t *d = (const uint8_t *)datagram;
+    int r;
     if (!cl || !datagram || len == 0) return WEIR_E_INVALID;
     if ((d[0] & WEIR_FIRST_LONG_MASK) == WEIR_FIRST_LONG) {
         /* the version in the header is authenticated with the packet; a server on another
@@ -131,7 +139,9 @@ int weir_client_recv(weir_client *cl, const void *datagram, size_t len, uint64_t
         if (d[0] == WEIR_HS_ACCEPT) return handle_accept(cl, d, len);
         return WEIR_E_DROPPED;
     }
-    return weir_recv(cl->conn, datagram, len, now_us);
+    r = weir_recv(cl->conn, datagram, len, now_us);
+    if (r != WEIR_E_DROPPED) cl->heard = true;
+    return r;
 }
 
 static size_t write_request(weir_client *cl, uint8_t *out, size_t cap)

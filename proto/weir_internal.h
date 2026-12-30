@@ -135,7 +135,7 @@ static inline void weir_st64(uint8_t *p, uint64_t v)
 /* Handshake packets: the first byte 0b0000_01tt, the sender's version u32 and, except in a REQUEST, a sequence number
  * u64. Then, with what is sealed in brackets:
  *   REQUEST    core of the token | salt 16 | zeros
- *   CHALLENGE  [cookie]
+ *   CHALLENGE  [cookie], for a REQUEST, and for a RESPONSE from an address that its cookie is not for
  *   RESPONSE   cookie | salt 16 | [the client's credit u32] | zeros
  *   ACCEPT     [status u8 | the server's version u32 | cid 8 | the server's credit u32], with zeros after a status that
  *              is not 0 but an enum weir_deny_reason
