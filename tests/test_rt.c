@@ -367,7 +367,7 @@ static void test_tcp(void)
     exchange(&e, srt, crt, saddr, slen, NULL);
     endpoints_close(&e);
     weir_rt_close(crt);
-    for (i = 0, r = 0; i < 100 && r == 0; i++) { /* the peer went away: the stream reports it */
+    for (i = 0, r = 0; i < 100 && r >= 0; i++) { /* the peer went away: the stream says so after its last datagrams */
         r = weir_rt_recv(srt, buf, sizeof buf, from, &flen, &ecn);
         if (r == 0) nap_ms(10);
     }
@@ -418,7 +418,7 @@ static void test_ws(void)
     exchange(&e, srt, crt, saddr, slen, NULL);
     endpoints_close(&e);
     weir_rt_close(crt);
-    for (i = 0, r = 0; i < 100 && r == 0; i++) { /* the close frame ends the stream */
+    for (i = 0, r = 0; i < 100 && r >= 0; i++) { /* the close frame ends the stream, after the last datagrams */
         r = weir_rt_recv(srt, buf, sizeof buf, from, &flen, &ecn);
         if (r == 0) nap_ms(10);
     }
@@ -509,7 +509,7 @@ static void test_wt(void)
     exchange(&e, srt, crt, saddr, slen, NULL);
     endpoints_close(&e);
     weir_rt_close(crt);
-    for (i = 0, r = 0; i < 100 && r == 0; i++) { /* the connection close ends the session */
+    for (i = 0, r = 0; i < 100 && r >= 0; i++) { /* the connection close ends the session, after what came before it */
         r = weir_rt_recv(srt, buf, sizeof buf, from, &flen, &ecn);
         if (r == 0) nap_ms(10);
     }
