@@ -364,6 +364,33 @@ static void again(world *w, const uint8_t *datagram, size_t len, const uint8_t *
     CHECK_EQ(weir_server_poll(w->sv, none, 8), 0);
 }
 
+/* A client that crashed comes back while the server still has its connection, and no slot besides. It gets in once the
+ * application has released the old one. Only others are told that the server is full. */
+static void test_back_to_a_full_server(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE];
+    weir_server_event ev;
+    world_open(&w, 1);
+    issue_token(tok, 4201, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    CHECK(connect_within(&w, 0, 1000000));
+    client_close_mem(&w, 0);
+    issue_token(tok, 4201, w.wall_s + 30, VERSION, 2);
+    client_open(&w, 0, tok, VERSION);
+    CHECK(!connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_DISCONNECTED, &ev), 1);
+    CHECK_EQ(ev.reason, WEIR_DC_REPLACED);
+    issue_token(tok, 4202, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 1, tok, VERSION);
+    CHECK(!connect_within(&w, 1, 1000000));
+    CHECK_EQ(weir_client_deny_reason(w.cl[1]), WEIR_DENY_FULL);
+    CHECK_EQ(weir_client_state(w.cl[0]), WEIR_CLIENT_CONNECTING);
+    weir_server_release(w.sv, ev.client);
+    CHECK(connect_within(&w, 0, 1000000));
+    world_close(&w);
+}
+
 /* Whoever saw a RESPONSE can send it again, with the client's address on it. No connection comes of that: not after the
  * client has left, and not in place of the one that it has made since. */
 static void test_a_response_connects_once(void)
@@ -1062,6 +1089,7 @@ int main(void)
     test_send_before_connected();
     test_lossy_handshake();
     test_a_request_alone_connects_nobody();
+    test_back_to_a_full_server();
     test_a_response_connects_once();
     test_a_used_token_is_remembered();
     test_a_token_is_no_way_back();

@@ -176,11 +176,11 @@ static void token_use(weir_server *sv, uint64_t token)
     sv->used_next = (sv->used_next + 1) % used_cap(&sv->cfg);
 }
 
-static uint32_t find_client(const weir_server *sv, uint64_t client_id)
+static uint32_t find_client(const weir_server *sv, uint64_t client_id, uint8_t state)
 {
     uint32_t i;
     for (i = 0; i < sv->cfg.max_clients; i++)
-        if (sv->slots[i].state == SL_ACTIVE && sv->slots[i].client_id == client_id) return i;
+        if (sv->slots[i].state == state && sv->slots[i].client_id == client_id) return i;
     return WEIR_NONE;
 }
 
@@ -234,7 +234,7 @@ static size_t accept_client(weir_server *sv, const uint8_t *cookie, uint32_t cre
     uint64_t client_id = weir_ld64(cookie), token = weir_ld64(cookie + WEIR_CK_TOKEN);
     const uint8_t *s2c = cookie + WEIR_CK_S2C, *user = cookie + WEIR_CK_USER, *addr = cookie + WEIR_CK_ADDR;
     size_t addr_len = cookie[WEIR_CK_ADDR_LEN];
-    uint32_t i = find_client(sv, client_id), free_slot = WEIR_NONE;
+    uint32_t i = find_client(sv, client_id, SL_ACTIVE), free_slot = WEIR_NONE;
     weir_config cc;
     slot *sl;
     uint8_t random[88];
@@ -257,8 +257,11 @@ static size_t accept_client(weir_server *sv, const uint8_t *cookie, uint32_t cre
             free_slot = i;
             break;
         }
-    if (free_slot == WEIR_NONE || sv->ev_head - sv->ev_tail + 2 > sv->ev_cap)
+    if (free_slot == WEIR_NONE || sv->ev_head - sv->ev_tail + 2 > sv->ev_cap) {
+        /* The slot that it had goes free once the application releases it. The client asks again until then. */
+        if (find_client(sv, client_id, SL_DONE) != WEIR_NONE) return 0;
         return write_accept(sv, reply, cap, s2c, WEIR_DENY_FULL, 0);
+    }
     token_use(sv, token);
     sl = &sv->slots[free_slot];
     memset(sl, 0, sizeof *sl);
