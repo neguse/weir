@@ -1224,6 +1224,63 @@ static void test_pacing(void)
     pair_close(&p);
 }
 
+/* What leaves in a second at 1 Mbit/s: called every step_us, or for 0 exactly when it asks to be. */
+static uint64_t sent_in_a_second(uint64_t step_us, uint32_t *turns)
+{
+    static const uint8_t payload[1000];
+    pair p;
+    uint8_t buf[MTU];
+    uint64_t end, next, bytes = 0;
+    size_t n, i;
+    pair_open_rates(&p, 1000000, 1000000, 1000000);
+    for (i = 0; i < 200; i++) CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, payload, sizeof payload, 0), WEIR_OK);
+    for (*turns = 0, end = p.now + 1000000; p.now < end; p.now = next, ++*turns) {
+        while ((n = weir_emit(p.a, buf, sizeof buf, p.now)) > 0) {
+            CHECK_EQ(weir_recv(p.b, buf, n, p.now), WEIR_OK);
+            bytes += n;
+        }
+        while ((n = weir_emit(p.b, buf, sizeof buf, p.now)) > 0) CHECK_EQ(weir_recv(p.a, buf, n, p.now), WEIR_OK);
+        drain(p.b, WEIR_EV_MESSAGE);
+        next = weir_next_timeout(p.a) < weir_next_timeout(p.b) ? weir_next_timeout(p.a) : weir_next_timeout(p.b);
+        if (step_us > 0 || next <= p.now) next = p.now + (step_us > 0 ? step_us : 1);
+    }
+    pair_close(&p);
+    return bytes;
+}
+
+/* A loop that never sleeps sends as much as one that does: what the rate lets through between two
+ * calls can be less than a byte. One that sleeps just as long as it may does not wake up for nothing. */
+static void test_pacing_does_not_depend_on_the_calls(void)
+{
+    uint32_t turns;
+    uint64_t slow = sent_in_a_second(1000, &turns), fast = sent_in_a_second(1, &turns);
+    uint64_t told = sent_in_a_second(0, &turns);
+    CHECK(slow >= 150000 && slow <= 160000); /* a quarter above the rate */
+    CHECK(fast + 2 * MTU >= slow && fast <= slow + 2 * MTU);
+    CHECK(told + 2 * MTU >= slow && told <= slow + 2 * MTU);
+    CHECK(turns <= 3 * told / 1000); /* a datagram, its ack, and once for neither */
+}
+
+/* However often the budget is read, and however rarely, the same time gathers the same offer. */
+static void test_budget_does_not_depend_on_the_reads(void)
+{
+    static const uint64_t step_us[] = {1, 1000, 100000, 200000};
+    size_t i;
+    for (i = 0; i < sizeof step_us / sizeof *step_us; i++) {
+        pair p;
+        weir_budget b = {0, 0};
+        uint64_t end;
+        pair_open_rates(&p, 64000, 64000, 0); /* 8 KB/s and a quarter to try: fifty milliseconds are 400 bytes */
+        for (end = p.now + 200000; p.now < end;) {
+            p.now += step_us[i];
+            weir_budget_get(p.a, p.now, &b);
+        }
+        CHECK(b.safe_bytes >= 1300 && b.safe_bytes <= 1400); /* 1600 of datagrams, about 85% payload */
+        CHECK(b.probe_bytes >= 80 && b.probe_bytes <= 90);   /* fifty milliseconds of it are the most */
+        pair_close(&p);
+    }
+}
+
 /* The budget is the rate times the time elapsed, in payload bytes, less what is already
  * queued; probe is a quarter of safe and nothing at max. */
 static void test_budget(void)
@@ -2810,6 +2867,8 @@ int main(void)
     test_idle_timeout();
     test_sleep_resume();
     test_pacing();
+    test_pacing_does_not_depend_on_the_calls();
+    test_budget_does_not_depend_on_the_reads();
     test_budget();
     test_offer_fits_by_number();
     test_offer_fits_where_sizes_vary();

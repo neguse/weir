@@ -238,9 +238,12 @@ struct weir_conn {
     int64_t trend;
     uint64_t cc_updated;
     int64_t pace_credit;
+    uint64_t pace_rest; /* millionths of a byte, as the two below */
     uint64_t pace_last;
     int64_t budget_safe;
     int64_t budget_probe;
+    uint64_t budget_safe_rest;
+    uint64_t budget_probe_rest;
     uint64_t budget_last;
     uint64_t budget_gap;     /* the usual time between two reads */
     uint64_t budget_offered; /* at the last read */
@@ -1517,12 +1520,21 @@ static int64_t pace_cap(const weir_conn *c)
     return cap < 2 * (int64_t)c->cfg.mtu ? 2 * (int64_t)c->cfg.mtu : cap;
 }
 
+/* What a rate lets through in so long. Less than a byte stays for the next time, or who calls often
+ * gets nothing at all. */
+static int64_t grown(uint64_t *rest, uint64_t rate, uint64_t dt)
+{
+    uint64_t sum = rate * dt + *rest;
+    *rest = sum % 1000000;
+    return (int64_t)(sum / 1000000);
+}
+
 static void pace_refill(weir_conn *c, uint64_t now)
 {
     uint64_t rate = pace_rate(c);
     int64_t cap = pace_cap(c);
     if (now > c->pace_last) {
-        c->pace_credit += (int64_t)(rate * (now - c->pace_last) / 1000000);
+        c->pace_credit += grown(&c->pace_rest, rate, now - c->pace_last);
         c->pace_last = now;
     }
     if (c->pace_credit > cap) c->pace_credit = cap;
@@ -1532,7 +1544,7 @@ static uint64_t pace_next(const weir_conn *c)
 {
     uint64_t rate = pace_rate(c);
     if (c->pace_credit > 0) return c->pace_last;
-    return c->pace_last + (uint64_t)(-c->pace_credit) * 1000000 / rate + 1;
+    return c->pace_last + ((uint64_t)(1 - c->pace_credit) * 1000000 + rate - 1) / rate;
 }
 
 /* Small messages count at once and wear off slowly, so where sizes vary the small ones decide. At
@@ -1572,13 +1584,14 @@ static void budget_refill(weir_conn *c, uint64_t now)
     /* at low rates the window is less than a message: two datagrams can always gather,
      * which is also the burst the pacer lets out (seen on the netem soak at 64 kbps) */
     if (cap_safe < 2 * (int64_t)c->cfg.mtu) cap_safe = 2 * (int64_t)c->cfg.mtu;
-    if (dt > WEIR_BUDGET_CAP_US) dt = WEIR_BUDGET_CAP_US;
     c->budget_last = now;
-    c->budget_gap = umax(dt, c->budget_gap * 7 / 8); /* some read it more than once a frame */
-    c->budget_safe += (int64_t)(c->rate_safe * dt / 1000000);
-    c->budget_probe += (int64_t)(c->rate_probe * dt / 1000000);
+    c->budget_safe += grown(&c->budget_safe_rest, c->rate_safe, dt);
+    c->budget_probe += grown(&c->budget_probe_rest, c->rate_probe, dt);
     if (c->budget_safe > cap_safe) c->budget_safe = cap_safe;
     if (c->budget_probe > cap_probe) c->budget_probe = cap_probe;
+    if (dt > WEIR_BUDGET_CAP_US) dt = WEIR_BUDGET_CAP_US;
+    c->budget_gap -= umin(c->budget_gap, (dt + 7) / 8); /* by time: some read it more than once a frame */
+    c->budget_gap = umax(c->budget_gap, dt);
     budget_learn(c, dt);
 }
 
