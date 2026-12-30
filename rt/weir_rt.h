@@ -67,11 +67,14 @@ WEIR_API size_t weir_rt_send_batch(weir_rt *t, const uint8_t *bufs, const size_t
                                    const size_t *addr_lens, uint32_t ecn, size_t count);
 
 /* ---- io_uring (Linux) ----
- * Receives stay posted on a ring and sends are queued to it: a batch costs one system
- * call, or none while the ring is busy. Opens on a UDP transport; NULL where the kernel
- * or platform has no io_uring, in which case the plain batches above still work. The
- * ring's fd is readable when completions wait. Sends are copied, so the caller's buffers
- * are free on return. */
+ * Receives stay posted on a ring and sends are queued to it: a look for what has come costs
+ * no system call, a batch costs one. Measure before choosing it: over loopback it is slower than
+ * the plain batches above, because each datagram wakes every receive that is posted, and more
+ * entries make it worse. Opens on a UDP transport; NULL where the platform or the kernel (before
+ * 5.7, or with io_uring switched off) has none, in which case the plain batches still work. The
+ * ring's fd is readable when completions wait, those of sends too. Sends are copied, so the
+ * caller's buffers are free on return. Close the ring before the transport, which goes on as a
+ * plain one; what the ring received and nobody took is lost then. */
 typedef struct weir_rt_uring weir_rt_uring;
 WEIR_API weir_rt_uring *weir_rt_uring_open(weir_rt *udp, uint32_t entries);
 WEIR_API void weir_rt_uring_close(weir_rt_uring *u);
