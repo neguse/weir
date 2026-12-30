@@ -91,7 +91,8 @@ namespace Weir
             return (Result)r;
         }
 
-        /// <summary>Next datagram from any connection; addr receives its destination. 0 if none.</summary>
+        /// <summary>Next datagram from any connection; addr receives its destination. 0 if none. An empty buffer is for
+        /// want of room, as in Connection.Emit.</summary>
         public int Emit(Span<byte> buffer, Span<byte> addr, out int addrLength, out uint client, ulong nowUs)
         {
             ThrowIfDisposed();

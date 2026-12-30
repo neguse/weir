@@ -1030,6 +1030,23 @@ static void test_ack_range_overflow(void)
     pair_close(&p);
 }
 
+/* With no room to send, the wait is short but not zero, and nothing is lost by it. */
+static void test_emit_without_room(void)
+{
+    pair p;
+    uint8_t buf[MTU];
+    pair_open(&p);
+    CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "u", 1, 1), WEIR_OK);
+    CHECK_EQ(weir_emit(p.a, NULL, 0, p.now), 0);
+    CHECK_EQ(weir_next_timeout(p.a), p.now + 1000);
+    CHECK_EQ(weir_emit(p.a, buf, MTU - 1, p.now), 0);
+    CHECK_EQ(weir_next_timeout(p.a), p.now + 1000);
+    emit_one(p.a, buf, p.now);
+    CHECK_EQ(weir_emit(p.a, buf, MTU, p.now), 0);
+    CHECK(weir_next_timeout(p.a) > p.now + 1000);
+    pair_close(&p);
+}
+
 static void test_peer_timeout(void)
 {
     pair p;
@@ -3146,6 +3163,7 @@ int main(void)
     test_torn_message_becomes_whole();
     test_poll_small_cap();
     test_ack_range_overflow();
+    test_emit_without_room();
     test_peer_timeout();
     return check_done("test_conn");
 }

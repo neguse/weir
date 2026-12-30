@@ -1,5 +1,9 @@
 /* The runtime against real sockets on the loopback interface: UDP (dual stack, ECN, batches),
- * TCP framing, WebSocket, WebTransport, the handshake and data through each, and the pcap-ng writer. */
+ * TCP framing, WebSocket, WebTransport, the handshake and data through each, and the pcap-ng writer.
+ * The pumps also run over a transport of the test's own, which has room for as much as the test says. */
+#include "../rt/rt_internal.h"
+
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +15,6 @@
 #include <unistd.h>
 #endif
 
-#include "../rt/weir_rt.h"
 #include "check.h"
 
 #define MTU 1200
@@ -494,6 +497,146 @@ static void test_tcp_batch_loses_only_the_refused(void)
     }
     weir_rt_close(srt);
     weir_rt_close(crt);
+}
+
+/* It takes as many datagrams as it is given room for, and its peer has them at once. */
+typedef struct link_end {
+    weir_rt t;
+    struct link_end *peer;
+    int room;
+    uint8_t bufs[32][MTU];
+    size_t lens[32];
+    uint32_t head, count;
+} link_end;
+
+static int link_send(weir_rt *t, const void *data, size_t len, const uint8_t *addr, size_t addr_len, uint32_t ecn)
+{
+    link_end *e = (link_end *)t, *to = e->peer;
+    uint32_t i = (to->head + to->count) % 32;
+    (void)addr, (void)addr_len, (void)ecn;
+    if (e->room == 0) return -1;
+    CHECK(to->count < 32);
+    e->room--;
+    memcpy(to->bufs[i], data, len);
+    to->lens[i] = len;
+    to->count++;
+    return 0;
+}
+
+static int link_recv(weir_rt *t, void *buf, size_t cap, uint8_t *addr, size_t *addr_len, uint32_t *ecn)
+{
+    link_end *e = (link_end *)t;
+    uint32_t i = e->head;
+    if (e->count == 0) return 0;
+    CHECK(e->lens[i] <= cap);
+    memcpy(buf, e->bufs[i], e->lens[i]);
+    memset(addr, 1, WEIR_RT_ADDR_V4);
+    *addr_len = WEIR_RT_ADDR_V4;
+    *ecn = WEIR_ECN_NONE;
+    e->head = (i + 1) % 32;
+    e->count--;
+    return (int)e->lens[i];
+}
+
+static void link_close(weir_rt *t) { (void)t; }
+
+static link_end *link_open(void)
+{
+    static const weir_rt_ops ops = {link_send, link_recv, NULL, NULL, link_close};
+    link_end *e = (link_end *)calloc(1, sizeof *e);
+    CHECK(e != NULL);
+    e->t.ops = &ops;
+    e->t.mtu = MTU;
+    e->room = INT_MAX;
+    return e;
+}
+
+/* A client and a server connected over such a link; the server's side is client 0. Returns the time. */
+static uint64_t connect_over(endpoints *e, link_end *s, link_end *c)
+{
+    uint64_t now = 1000000;
+    int i;
+    s->peer = c;
+    c->peer = s;
+    endpoints_open(e, MTU, 0, now);
+    for (i = 0; i < 100 && weir_client_state(e->cl) != WEIR_CLIENT_CONNECTED; i++, now += 1000) {
+        weir_rt_client_pump(e->cl, &c->t, NULL, 0, now);
+        weir_rt_server_pump(e->sv, &s->t, now, weir_rt_wall_s());
+    }
+    CHECK_EQ(weir_client_state(e->cl), WEIR_CLIENT_CONNECTED);
+    return now;
+}
+
+static void send_some(weir_conn *c, int count)
+{
+    static const uint8_t payload[1000] = {0};
+    weir_msg m;
+    memset(&m, 0, sizeof m);
+    m.mode = WEIR_UNRELIABLE;
+    weir_set_rate_bounds(c, 8000000000u, 0); /* the pacer lets all of them go at once */
+    while (count-- > 0) CHECK_EQ(weir_send(c, &m, payload, sizeof payload), WEIR_OK);
+}
+
+/* What a pump finds no room for is not lost: it goes with a later one, whichever side sends. */
+static void test_pumps_wait_for_room(void)
+{
+    int side, i, got;
+    for (side = 0; side < 2; side++) {
+        endpoints e;
+        link_end *s = link_open(), *c = link_open();
+        uint64_t now = connect_over(&e, s, c);
+        weir_conn *from = side ? weir_client_conn(e.cl) : weir_server_conn(e.sv, 0);
+        weir_conn *to = side ? weir_server_conn(e.sv, 0) : weir_client_conn(e.cl);
+        weir_event ev[32];
+        weir_stats st;
+        size_t n;
+        send_some(from, 20);
+        (side ? c : s)->room = 5;
+        for (i = 0; i < 3; i++) {
+            if (side) weir_rt_client_pump(e.cl, &c->t, NULL, 0, now);
+            else weir_rt_server_pump(e.sv, &s->t, now, weir_rt_wall_s());
+        }
+        /* a loop that waits for the next timeout sleeps until then */
+        CHECK_EQ(weir_rt_wait_ms(side ? weir_client_next_timeout(e.cl) : weir_server_next_timeout(e.sv), now), 1);
+        (side ? c : s)->room = INT_MAX;
+        for (i = 0; i < 2; i++) {
+            weir_rt_client_pump(e.cl, &c->t, NULL, 0, now);
+            weir_rt_server_pump(e.sv, &s->t, now, weir_rt_wall_s());
+        }
+        n = weir_poll(to, ev, 32);
+        for (got = 0; n > 0; n--) got += ev[n - 1].type == WEIR_EV_MESSAGE;
+        CHECK_EQ(got, 20);
+        weir_stats_get(from, &st);
+        CHECK_EQ(st.packets_lost, 0);
+        endpoints_close(&e);
+        weir_rt_close(&s->t);
+        weir_rt_close(&c->t);
+    }
+}
+
+/* If the room never comes, the peer is found to be gone all the same. */
+static void test_pumps_time_out_without_room(void)
+{
+    endpoints e;
+    link_end *s = link_open(), *c = link_open();
+    uint64_t now = connect_over(&e, s, c);
+    weir_server_event ev[8];
+    size_t n;
+    int i, gone = 0;
+    s->room = c->room = 0;
+    send_some(weir_server_conn(e.sv, 0), 1);
+    send_some(weir_client_conn(e.cl), 1);
+    for (i = 0; i < 40; i++, now += 1000000) {
+        weir_rt_server_pump(e.sv, &s->t, now, weir_rt_wall_s());
+        weir_rt_client_pump(e.cl, &c->t, NULL, 0, now);
+    }
+    n = weir_server_poll(e.sv, ev, 8);
+    for (; n > 0; n--) gone += ev[n - 1].type == WEIR_SV_DISCONNECTED && ev[n - 1].reason == WEIR_DC_TIMEOUT;
+    CHECK_EQ(gone, 1);
+    CHECK_EQ(weir_client_state(e.cl), WEIR_CLIENT_CLOSED);
+    endpoints_close(&e);
+    weir_rt_close(&s->t);
+    weir_rt_close(&c->t);
 }
 
 /* The same core over a lossless stream: nothing in proto had to change for it. */
@@ -1004,6 +1147,8 @@ int main(void)
     test_udp_handshake();
     test_client_pump_goes_past_the_refused();
     test_tcp_batch_loses_only_the_refused();
+    test_pumps_wait_for_room();
+    test_pumps_time_out_without_room();
     test_tcp();
     test_ws();
     test_wt();

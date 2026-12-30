@@ -504,7 +504,7 @@ weir_rt *weir_rt_ws_accept(weir_rt_listener *l)
     tcp->fd = WEIR_BAD_SOCK; /* ownership moved */
     free(tcp->in);
     free(tcp->out);
-    free(tcp->scratch);
+    free(tcp->pump);
     free(tcp);
     return &w->t;
 }

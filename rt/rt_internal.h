@@ -80,12 +80,10 @@ struct weir_rt {
     bool failed;
     uint8_t peer[WEIR_ADDR_MAX];
     size_t peer_len;
-    /* pump scratch: a receive batch, a send batch and one reply, mtu bytes each */
-    uint8_t *scratch;
+    struct weir_rt_pump *pump; /* what the pumps keep, one allocation */
     uint8_t *gso_buf; /* one segmented send, up to 64 KB */
 };
 
-uint8_t *weir_rt_scratch(weir_rt *t);
 /* A file for keys or captures: created readable by the owner only, never through a symlink. */
 void *weir_rt_open_private(const char *path);
 

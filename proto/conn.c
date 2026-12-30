@@ -315,6 +315,9 @@ struct weir_conn {
     /* send aggregation: the oldest fresh data waits until this time */
     uint64_t aggregate_until;
 
+    /* the last emit had no room to send: when to look for some again; else WEIR_NO_TIME */
+    uint64_t room_timer;
+
     /* byte flow control: fresh reliable bytes stop at the peer's credit; we advertise ours */
     uint64_t sent_data;     /* reliable payload bytes sent for the first time */
     uint64_t peer_max_data; /* what the peer allows, cumulative */
@@ -641,6 +644,7 @@ weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uin
     c->pmtu_probe_pn = WEIR_NO_TIME;
     c->pmtu_next = cfg->max_mtu > cfg->mtu ? 0 : WEIR_NO_TIME;
     c->aggregate_until = WEIR_NO_TIME;
+    c->room_timer = WEIR_NO_TIME;
     c->peer_max_data = cfg->initial_peer_credit;
     c->peer_room = UINT32_MAX;
     return c;
@@ -2289,10 +2293,11 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
     uint64_t pn, ref_first;
     uint32_t ref_count = 0, payload = 0, resent = 0, chunks_written = 0, ack_len = 0, pad_len = 0, ping_len = 0;
     bool paced_out = false;
-    if (!c || !out || cap < c->cfg.mtu) return 0;
+    if (!c) return 0;
     note_call(c, now);
     run_timers(c, now);
-    if (conn_over(c)) return 0;
+    c->room_timer = out && cap >= c->cfg.mtu ? WEIR_NO_TIME : now + WEIR_ROOM_RETRY_US;
+    if (conn_over(c) || c->room_timer != WEIR_NO_TIME) return 0;
     if (c->close_pending) {
         /* Only CLOSE goes out now; the third one ends the connection. */
         pn = c->next_pn++;
@@ -2561,6 +2566,7 @@ uint64_t weir_next_timeout(const weir_conn *c)
 {
     uint64_t t;
     if (!c || conn_over(c)) return WEIR_NO_TIME;
+    if (c->room_timer != WEIR_NO_TIME) return c->room_timer;
     if (c->probes_pending || c->close_pending) return 0;
     if ((any_ready(c) || c->probe_pending) && c->inflight_ae < c->sent_cap && !refs_full(c)) {
         t = c->pace_credit > 0 ? 0 : pace_next(c);

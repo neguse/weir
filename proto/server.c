@@ -408,7 +408,7 @@ size_t weir_server_emit(weir_server *sv, void *out, size_t cap, uint8_t *addr, s
                         uint64_t now_us)
 {
     uint32_t k;
-    if (!sv || !out || !addr || !addr_len) return 0;
+    if (!sv || !addr || !addr_len) return 0;
     for (k = 0; k < sv->cfg.max_clients; k++) {
         uint32_t i = (sv->cursor + k) % sv->cfg.max_clients;
         slot *sl = &sv->slots[i];

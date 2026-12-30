@@ -591,6 +591,22 @@ static void test_too_long_for_the_peer(void)
     world_close(&w);
 }
 
+/* A request that found no room is due again at once, not a retry later. */
+static void test_request_without_room(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE], buf[MTU];
+    world_open(&w, 1);
+    issue_token(tok, 9401, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    CHECK_EQ(weir_client_emit(w.cl[0], NULL, 0, w.now), 0);
+    CHECK_EQ(weir_client_next_timeout(w.cl[0]), w.now + 1000);
+    w.now += 1000;
+    CHECK(weir_client_emit(w.cl[0], buf, sizeof buf, w.now) > 0);
+    CHECK(weir_client_next_timeout(w.cl[0]) > w.now + 1000);
+    world_close(&w);
+}
+
 /* Queued before the client knew what the server holds, it is lost once connected, and nothing waits for it. */
 static void test_too_long_before_connected(void)
 {
@@ -736,6 +752,7 @@ int main(void)
     test_client_credit();
     test_too_long_for_the_peer();
     test_too_long_before_connected();
+    test_request_without_room();
     test_junk();
     test_rate_limit();
     return check_done("test_handshake");

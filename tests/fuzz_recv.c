@@ -80,7 +80,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         case 4:
             now += (uint64_t)len * 1000;
-            weir_emit(c, out, sizeof out, now);
+            weir_emit(c, out, len & 1 ? 0 : sizeof out, now); /* half the time without room */
             break;
         case 5: {
             size_t n;

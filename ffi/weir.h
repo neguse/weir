@@ -243,7 +243,8 @@ WEIR_API int weir_recv_ecn(weir_conn *c, const void *datagram, size_t len, uint6
 /* Run timers and build the next datagram to send. Returns its length, 0 if there is
  * nothing to send right now. cap must be at least cfg.mtu; datagrams larger than that
  * (probing, or an mtu already proven) are only built when cap holds them. Call until it
- * returns 0. */
+ * returns 0. While there is no room to send another, call it with a cap of 0 (out may be
+ * NULL): only the timers run, and weir_next_timeout says when to look for room again. */
 WEIR_API size_t weir_emit(weir_conn *c, void *out, size_t cap, uint64_t now_us);
 
 /* Time (us) at which weir_emit should be called next; 0 if it should be called now;
@@ -422,7 +423,8 @@ WEIR_API int weir_server_recv(weir_server *sv, const void *datagram, size_t len,
 WEIR_API int weir_server_recv_ecn(weir_server *sv, const void *datagram, size_t len, const uint8_t *addr,
                                   size_t addr_len, uint32_t ecn, uint64_t now_us, uint64_t wall_s, uint8_t *reply,
                                   size_t reply_cap, size_t *reply_len);
-/* Next datagram from any connection, with its destination. 0 if nothing is due. */
+/* Next datagram from any connection, with its destination. 0 if nothing is due. A cap of 0
+ * is for want of room, as in weir_emit. */
 WEIR_API size_t weir_server_emit(weir_server *sv, void *out, size_t cap, uint8_t *addr, size_t *addr_len,
                                  uint32_t *client, uint64_t now_us);
 WEIR_API uint64_t weir_server_next_timeout(const weir_server *sv);

@@ -132,6 +132,13 @@ Check(a.Send(DeliveryMode.Unreliable, new byte[Mtu], 0) == Result.TooBig, "overs
 Console.WriteLine($"dotnet loopback: ordered={nextExpected}/{Ordered} unreliable={resolved}/{Unreliable} " +
                   $"sent={stats.PacketsSent} acked={stats.PacketsAcked} lost={stats.PacketsLost} " +
                   $"srtt={stats.SmoothedRttUs / 1000}ms");
+// No room to send: an empty buffer loses nothing, and the next look is a millisecond away.
+{
+    using var c = new Connection(ConfigFor(0xA0), now);
+    Check(c.Send(DeliveryMode.Unreliable, new byte[10], 0) == Result.Ok, "send without room");
+    Check(c.Emit(Span<byte>.Empty, now) == 0 && c.NextTimeoutUs == now + 1000, "an empty buffer says there is no room");
+    Check(c.Emit(buffer, now) > 0, "what found no room is still there");
+}
 // Handshake: a server and a client in one process, datagrams handed over directly.
 {
     var serverKey = new byte[32];

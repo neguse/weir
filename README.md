@@ -229,7 +229,8 @@ SHA-256, as a browser's `serverCertificateHashes` does, and `weir_rt_wt_selfsign
 development certificate; `tests/wt_browser.sh` opens a session from headless Chrome. On Linux, equal-sized datagrams to one peer in a batch leave as one
 segmented send (UDP GSO), and `weir_rt_uring_open` puts a UDP socket's receives and
 sends on an io_uring so a batch costs one system call or none. `weir_rt_server_pump` and
-`weir_rt_client_pump` move everything between a transport and the core in one call;
+`weir_rt_client_pump` move everything between a transport and the core in one call, and what
+the transport has no room for goes with the next;
 `weir_rt_wait_ms` turns the core's next timeout into a wait. `weir_pcap_open` writes a
 pcap-ng capture (datagrams inside synthetic IP + UDP headers, keys in a local block);
 `weir_pcap_open_read` reads one back and `weir_pcap_replay` feeds one endpoint's incoming

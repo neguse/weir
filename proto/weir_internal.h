@@ -11,6 +11,7 @@
 
 #define WEIR_MAX_RANGES 256
 #define WEIR_NO_TIME UINT64_MAX
+#define WEIR_ROOM_RETRY_US 1000 /* no room to send: look for some again after the shortest wait poll() knows */
 #define WEIR_NONE UINT32_MAX
 
 /* First byte of a data packet: 0b0000_1kpp. Values 8..15 are unassigned in

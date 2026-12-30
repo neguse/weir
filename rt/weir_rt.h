@@ -143,7 +143,9 @@ WEIR_API int weir_rt_wt_selfsigned(const char *cn, char *cert_pem, size_t cert_c
 
 /* ---- driving the core ----
  * One call moves everything waiting on the transport into the server and everything the
- * server has to say back out. Returns datagrams received. */
+ * server has to say back out, as far as there is room. The rest goes with the next call,
+ * which the core's next timeout then asks for within a millisecond. Returns datagrams
+ * received. */
 WEIR_API size_t weir_rt_server_pump(weir_server *sv, weir_rt *t, uint64_t now_us, uint64_t wall_s);
 WEIR_API size_t weir_rt_client_pump(weir_client *cl, weir_rt *t, const uint8_t *server_addr, size_t addr_len,
                                     uint64_t now_us);

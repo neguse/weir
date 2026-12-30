@@ -174,9 +174,10 @@ static size_t write_response(weir_client *cl, uint8_t *out, size_t cap)
 
 size_t weir_client_emit(weir_client *cl, void *out, size_t cap, uint64_t now_us)
 {
-    if (!cl || !out) return 0;
+    size_t n;
+    if (!cl) return 0;
     if (cl->state == WEIR_CLIENT_CONNECTED) {
-        size_t n = weir_emit(cl->conn, out, cap, now_us);
+        n = weir_emit(cl->conn, out, cap, now_us);
         if (weir_conn_closed(cl->conn)) cl->state = WEIR_CLIENT_CLOSED;
         return n;
     }
@@ -186,8 +187,10 @@ size_t weir_client_emit(weir_client *cl, void *out, size_t cap, uint64_t now_us)
         return 0;
     }
     if (now_us < cl->next_send) return 0;
-    cl->next_send = now_us + cl->cfg.retry_interval_us;
-    return cl->have_cookie ? write_response(cl, (uint8_t *)out, cap) : write_request(cl, (uint8_t *)out, cap);
+    if (!out) cap = 0;
+    n = cl->have_cookie ? write_response(cl, (uint8_t *)out, cap) : write_request(cl, (uint8_t *)out, cap);
+    cl->next_send = now_us + (n > 0 ? cl->cfg.retry_interval_us : WEIR_ROOM_RETRY_US);
+    return n;
 }
 
 uint64_t weir_client_next_timeout(const weir_client *cl)

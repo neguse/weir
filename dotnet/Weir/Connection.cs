@@ -181,7 +181,8 @@ namespace Weir
             Native.weir_conn_set_trace(_conn, fn, ctx);
         }
 
-        /// <summary>Builds the next datagram into buffer. Returns 0 when there is nothing to send.</summary>
+        /// <summary>Builds the next datagram into buffer. Returns 0 when there is nothing to send. An empty buffer is for
+        /// when there is no room to send: only the timers run, and NextTimeoutUs says when to look again.</summary>
         public int Emit(Span<byte> buffer, ulong nowUs)
         {
             ThrowIfDisposed();

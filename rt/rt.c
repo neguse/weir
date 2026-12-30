@@ -278,15 +278,9 @@ void weir_rt_close(weir_rt *t)
     t->ops->close(t);
     free(t->in);
     free(t->out);
-    free(t->scratch);
+    free(t->pump);
     free(t->gso_buf);
     free(t);
-}
-
-uint8_t *weir_rt_scratch(weir_rt *t)
-{
-    if (!t->scratch) t->scratch = (uint8_t *)malloc((size_t)t->mtu * (2 * WEIR_RT_BATCH + 1));
-    return t->scratch;
 }
 
 size_t weir_rt_local_addr(const weir_rt *t, uint8_t *addr, size_t cap)
