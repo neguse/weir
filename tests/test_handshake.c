@@ -463,7 +463,7 @@ static void test_a_response_from_elsewhere_connects_nobody(void)
     static const uint8_t elsewhere[4] = {9, 9, 9, 9};
     world w;
     uint8_t tok[WEIR_TOKEN_SIZE], buf[MTU], reply[MTU];
-    weir_server_event ev, none[8];
+    weir_server_event ev = {0, 0, 0, 0, 0}, none[8];
     size_t n, rn;
     int i;
     world_open(&w, 4);
