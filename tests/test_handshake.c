@@ -883,6 +883,111 @@ static void test_another_token_replaces_the_first(void)
     }
 }
 
+/* The client's next two datagrams and the answers to them: it connects, and the server has sent nothing else. */
+static void connect_at_once(world *w, int i)
+{
+    uint8_t answer[MTU];
+    int k;
+    for (k = 0; k < 2; k++) CHECK_EQ(answer_arrives(w, i, answer, ask(w, i, answer)), WEIR_OK);
+    CHECK_EQ(weir_client_state(w->cl[i]), WEIR_CLIENT_CONNECTED);
+}
+
+static void count_call(void *ctx, uint32_t kind, uint64_t now_us, uint64_t a, uint64_t b)
+{
+    (void)kind;
+    (void)now_us;
+    (void)a;
+    (void)b;
+    ++*(int *)ctx;
+}
+
+/* Another device comes with another token for the same client, again and again. Each time the application hears at once
+ * what the one before did not get, and that one hears that it is out: also when somebody else has its slot before the
+ * server has sent anything, when the server finds no room to send, and when two of the three datagrams are lost. What
+ * the application had set on the connection is not used once it has released it. */
+static void test_a_replaced_client_is_told(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE], buf[MTU], addr[WEIR_ADDR_MAX];
+    weir_server_event ev[4];
+    weir_event got[4];
+    uint32_t slot;
+    size_t n;
+    int round, k, calls = 0;
+    world_open(&w, 2);
+    issue_token(tok, 5201, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    connect_at_once(&w, 0);
+    CHECK_EQ(weir_server_poll(w.sv, ev, 4), 1);
+    slot = ev[0].client;
+    for (round = 0; round < 5; round++) {
+        int old = round & 1, next = 1 - old;
+        weir_conn_set_trace(weir_server_conn(w.sv, slot), count_call, &calls);
+        CHECK_EQ(send_text(weir_server_conn(w.sv, slot), "too late"), WEIR_OK);
+        CHECK(weir_server_emit(w.sv, buf, sizeof buf, addr, &n, NULL, w.now) > 0); /* and lost on the way */
+        issue_token(tok, 5201, w.wall_s + 30, VERSION, (uint8_t)(round + 2));
+        client_open(&w, next, tok, VERSION);
+        connect_at_once(&w, next);
+        CHECK_EQ(weir_server_poll(w.sv, ev, 4), 2);
+        CHECK_EQ(ev[0].type, WEIR_SV_DISCONNECTED);
+        CHECK_EQ(ev[0].client, slot);
+        CHECK_EQ(ev[0].reason, WEIR_DC_REPLACED);
+        CHECK_EQ(weir_poll(weir_server_conn(w.sv, slot), got, 4), 1);
+        CHECK_EQ(got[0].type, WEIR_EV_LOST);
+        weir_server_release(w.sv, slot);
+        calls = 0;
+        issue_token(tok, 5202, w.wall_s + 30, VERSION, (uint8_t)round);
+        client_open(&w, 2, tok, VERSION);
+        connect_at_once(&w, 2);
+        CHECK(weir_server_next_timeout(w.sv) <= w.now);
+        CHECK_EQ(weir_server_emit(w.sv, NULL, 0, addr, &n, NULL, w.now), 0);
+        CHECK(weir_server_next_timeout(w.sv) > w.now && weir_server_next_timeout(w.sv) < w.now + 10000);
+        for (k = 0; k < 2; k++) {
+            uint32_t whose = 99;
+            CHECK(weir_server_emit(w.sv, buf, sizeof buf, addr, &n, &whose, w.now) > 0);
+            CHECK(n == 4 && memcmp(addr, w.addr[old], 4) == 0);
+            CHECK_EQ(whose, slot);
+        }
+        CHECK_EQ(weir_client_state(w.cl[old]), WEIR_CLIENT_CONNECTED);
+        pump(&w);
+        CHECK_EQ(weir_client_state(w.cl[old]), WEIR_CLIENT_CLOSED);
+        CHECK_EQ(weir_client_state(w.cl[next]), WEIR_CLIENT_CONNECTED);
+        CHECK_EQ(weir_client_state(w.cl[2]), WEIR_CLIENT_CONNECTED);
+        CHECK(weir_server_next_timeout(w.sv) > w.now + 10000);
+        CHECK_EQ(calls, 0);
+        client_leaves(&w, 2);
+        slot = ev[1].client;
+    }
+    world_close(&w);
+}
+
+/* A server with two slots replaces three connections before it sends anything. It tells the last two. */
+static void test_only_the_last_replaced_are_told(void)
+{
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE], buf[MTU], addr[WEIR_ADDR_MAX];
+    weir_server_event ev = {0, 0, 0, 0, 0};
+    size_t len, n;
+    int i, sent[3] = {0, 0, 0};
+    world_open(&w, 2);
+    for (i = 0; i < 4; i++) {
+        issue_token(tok, 5301, w.wall_s + 30, VERSION, (uint8_t)i);
+        client_open(&w, i % 3, tok, VERSION);
+        connect_at_once(&w, i % 3);
+        CHECK_EQ(sv_events(&w, WEIR_SV_DISCONNECTED, &ev), i > 0);
+        if (i > 0) weir_server_release(w.sv, ev.client);
+    }
+    while ((len = weir_server_emit(w.sv, buf, sizeof buf, addr, &n, NULL, w.now)) > 0)
+        for (i = 0; i < 3; i++)
+            if (memcmp(addr, w.addr[i], 4) == 0 && ++sent[i] == 1) weir_client_recv(w.cl[i], buf, len, w.now);
+    for (i = 1; i < 3; i++) {
+        CHECK_EQ(sent[i], 3);
+        CHECK_EQ(weir_client_state(w.cl[i]), WEIR_CLIENT_CLOSED);
+    }
+    CHECK_EQ(weir_client_state(w.cl[0]), WEIR_CLIENT_CONNECTED);
+    world_close(&w);
+}
+
 /* A client has answered a CHALLENGE, connects again and gets a connection. When the answer arrives only then, nothing
  * comes of it. */
 static void test_a_late_answer_connects_nobody(void)
@@ -1448,6 +1553,8 @@ int main(void)
     test_a_token_is_for_one_client();
     test_thrown_out_stays_out();
     test_another_token_replaces_the_first();
+    test_a_replaced_client_is_told();
+    test_only_the_last_replaced_are_told();
     test_a_late_answer_connects_nobody();
     test_denials();
     test_a_new_address_ends_the_connection();

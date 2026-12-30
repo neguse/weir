@@ -32,6 +32,17 @@ typedef struct slot {
     uint8_t user[WEIR_USER_DATA];
 } slot;
 
+/* Tells a client that another connection has taken the place of its own. It is made when that happens and outlives the
+ * connection, which the application may release, with all that it has set on it, before this goes out. */
+typedef struct farewell {
+    uint32_t client;
+    uint8_t left; /* how many times it is still to go out */
+    uint8_t len;
+    uint8_t addr_len;
+    uint8_t addr[WEIR_ADDR_MAX];
+    uint8_t datagram[1 + 4 + 2 + 16]; /* first byte | packet number | CLOSE | tag */
+} farewell;
+
 typedef struct bucket {
     uint64_t key;
     uint64_t window;
@@ -57,6 +68,10 @@ struct weir_server {
     uint32_t ev_cap;
     uint64_t ev_head;
     uint64_t ev_tail;
+    farewell *farewells; /* max_clients of them */
+    uint64_t fw_head;
+    uint64_t fw_tail;
+    uint64_t fw_at; /* the next one waits until then */
 };
 
 void weir_server_config_default(weir_server_config *cfg)
@@ -92,6 +107,7 @@ size_t weir_server_size(const weir_server_config *cfg)
     o += ALIGN16(sizeof(slot) * cfg->max_clients);
     o += ALIGN16(sizeof(weir_server_event) * cfg->max_clients * 4);
     o += ALIGN16(sizeof(token_use) * token_cap(cfg));
+    o += ALIGN16(sizeof(farewell) * cfg->max_clients);
     o += ALIGN16(n) * cfg->max_clients;
     return o;
 }
@@ -132,6 +148,8 @@ weir_server *weir_server_init(void *mem, size_t mem_len, const weir_server_confi
     o += ALIGN16(sizeof(weir_server_event) * sv->ev_cap);
     sv->tokens = (token_use *)((uint8_t *)mem + o);
     o += ALIGN16(sizeof(token_use) * token_cap(cfg));
+    sv->farewells = (farewell *)((uint8_t *)mem + o);
+    o += ALIGN16(sizeof(farewell) * cfg->max_clients);
     sv->conn_base = (uint8_t *)mem + o;
     conn_template(cfg, &cc);
     sv->conn_size = ALIGN16(weir_conn_size(&cc));
@@ -237,6 +255,31 @@ static void finish_slot(weir_server *sv, uint32_t i, uint32_t reason, uint64_t n
     push_event(sv, WEIR_SV_DISCONNECTED, i, sl->client_id, reason);
 }
 
+/* Ends a connection in favour of another one of the same client. That client is back, or this is another device and
+ * the one before is to hear that it is out. buf is for a datagram. */
+static void replace(weir_server *sv, uint32_t i, uint8_t *buf, size_t cap, uint64_t now)
+{
+    slot *sl = &sv->slots[i];
+    farewell f;
+    size_t n;
+    memset(&f, 0, sizeof f);
+    f.client = i;
+    f.addr_len = sl->addr_len;
+    memcpy(f.addr, sl->addr, sl->addr_len);
+    weir_conn_close(sl->conn);
+    while ((n = weir_emit(sl->conn, buf, cap, now)) > 0) {
+        f.left++;
+        f.len = (uint8_t)n;
+        memcpy(f.datagram, buf, n);
+    }
+    if (f.left > 0) {
+        sv->farewells[sv->fw_head % sv->cfg.max_clients] = f;
+        if (sv->fw_head - sv->fw_tail < sv->cfg.max_clients) sv->fw_head++; /* else it is where the oldest was */
+        sv->fw_at = now;
+    }
+    finish_slot(sv, i, WEIR_DC_REPLACED, now);
+}
+
 /* A client that holds the token's key and hears what goes to its address: give it a connection and an ACCEPT, unless
  * another client has connected with the token. A token lives as long as its client stays, and whoever came across it in
  * that time, in a log for one, would take the client's place. A cookie makes one connection, and none once the token
@@ -260,14 +303,7 @@ static size_t accept_client(weir_server *sv, const uint8_t *cookie, uint64_t num
         bool here = number == use->cookie && i != WEIR_NONE && sv->slots[i].token == use;
         return here ? write_accept(sv, reply, cap, s2c, 0, i) : 0;
     }
-    if (i != WEIR_NONE) {
-        /* The client is back while its old connection is still here, after a crash for one: that one would hold a slot
-         * until it timed out. */
-        sl = &sv->slots[i];
-        sl->reason = WEIR_DC_REPLACED;
-        weir_conn_close(sl->conn);
-        finish_slot(sv, i, WEIR_DC_REPLACED, now);
-    }
+    if (i != WEIR_NONE) replace(sv, i, reply, cap, now);
     for (i = 0; i < sv->cfg.max_clients; i++)
         if (sv->slots[i].state == SL_FREE) {
             free_slot = i;
@@ -430,6 +466,18 @@ size_t weir_server_emit(weir_server *sv, void *out, size_t cap, uint8_t *addr, s
 {
     uint32_t k;
     if (!sv || !addr || !addr_len) return 0;
+    if (sv->fw_tail < sv->fw_head) {
+        farewell *f = &sv->farewells[sv->fw_tail % sv->cfg.max_clients];
+        if (out && cap >= sv->cfg.conn.mtu) {
+            if (--f->left == 0) sv->fw_tail++;
+            memcpy(out, f->datagram, f->len);
+            memcpy(addr, f->addr, f->addr_len);
+            *addr_len = f->addr_len;
+            if (client) *client = f->client;
+            return f->len;
+        }
+        sv->fw_at = now_us + WEIR_ROOM_RETRY_US;
+    }
     for (k = 0; k < sv->cfg.max_clients; k++) {
         uint32_t i = (sv->cursor + k) % sv->cfg.max_clients;
         slot *sl = &sv->slots[i];
@@ -452,6 +500,7 @@ uint64_t weir_server_next_timeout(const weir_server *sv)
     uint64_t t = WEIR_NO_TIME;
     uint32_t i;
     if (!sv) return t;
+    if (sv->fw_tail < sv->fw_head) t = sv->fw_at;
     for (i = 0; i < sv->cfg.max_clients; i++) {
         const slot *sl = &sv->slots[i];
         if (sl->state != SL_ACTIVE) continue;

@@ -4,7 +4,8 @@
  * from the address they do not come from, at times with what comes back there on to the client, and
  * the last RESPONSE once more from the one the client is at. Whatever the script, the server sends
  * to no address where the client has not got an answer to one of its datagrams, no two connections
- * have the same keys, and all of them are with the client that was the first to get one. */
+ * have the same keys, all of them are with the client that was the first to get one, and when one
+ * ends, the application has heard what became of every message that it sent on it. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +51,20 @@ static void check_connection(const weir_conn *c)
     owner = answers[i].client;
 }
 
+/* Of the messages sent on each slot's connection, those of which nothing was reported yet. */
+static int unreported[2];
+
+static void poll_slot(weir_server *sv, uint32_t i)
+{
+    weir_event ev[32];
+    size_t n, k;
+    while ((n = weir_poll(weir_server_conn(sv, i), ev, 32)) > 0)
+        for (k = 0; k < n; k++) {
+            uint32_t t = ev[k].type;
+            unreported[i] -= t == WEIR_EV_ACKED || t == WEIR_EV_LOST || t == WEIR_EV_EXPIRED;
+        }
+}
+
 static void *alloc16(size_t n) { return (void *)(((uintptr_t)malloc(n + 16) + 15u) & ~(uintptr_t)15u); }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
@@ -90,6 +105,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         uint8_t seed[32] = {2};
         sv = weir_server_init(sv_mem, sv_len, &scfg, seed, now);
         keys_n = answers_n = owner = 0;
+        unreported[0] = unreported[1] = 0;
     }
     weir_st32(random + WEIR_SALT_SIZE, who);
     cl = weir_client_init(cl_mem, cl_len, &ccfg, token, sizeof token, random, now);
@@ -139,20 +155,28 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             break;
         case 5: {
             weir_msg m;
+            uint32_t i;
             memset(&m, 0, sizeof m);
             m.mode = len & 3;
             weir_send(weir_client_conn(cl), &m, data + pos, len);
-            if (weir_server_conn(sv, 0)) weir_send(weir_server_conn(sv, 0), &m, data + pos, len);
+            for (i = 0; i < 2; i++)
+                unreported[i] += weir_send(weir_server_conn(sv, i), &m, data + pos, len) == WEIR_OK;
             break;
         }
         case 6: {
             size_t k = weir_server_poll(sv, sev, 8), i;
             for (i = 0; i < k; i++) {
-                if (sev[i].type == WEIR_SV_CONNECTED) check_connection(weir_server_conn(sv, sev[i].client));
-                else weir_server_release(sv, sev[i].client);
+                if (sev[i].type == WEIR_SV_CONNECTED) {
+                    check_connection(weir_server_conn(sv, sev[i].client));
+                } else {
+                    poll_slot(sv, sev[i].client);
+                    if (unreported[sev[i].client] != 0) abort();
+                    weir_server_release(sv, sev[i].client);
+                }
             }
             weir_poll(weir_client_conn(cl), ev, 32);
-            if (weir_server_conn(sv, 0)) weir_poll(weir_server_conn(sv, 0), ev, 32);
+            poll_slot(sv, 0);
+            poll_slot(sv, 1);
             break;
         }
         default:

@@ -431,7 +431,8 @@ enum weir_disconnect_reason {
     WEIR_DC_TIMEOUT = 1,
     WEIR_DC_CLOSED = 2,  /* the client sent CLOSE */
     WEIR_DC_LOCAL = 3,   /* weir_server_disconnect */
-    WEIR_DC_REPLACED = 4 /* the same client_id connected again */
+    WEIR_DC_REPLACED = 4 /* the same client_id connected again. Who had this connection, on another device
+                            for one, gets WEIR_EV_CLOSED */
 };
 
 typedef struct weir_server_event {
@@ -469,7 +470,8 @@ WEIR_API int weir_server_recv_ecn(weir_server *sv, const void *datagram, size_t 
                                   size_t addr_len, uint32_t ecn, uint64_t now_us, uint64_t wall_s, uint8_t *reply,
                                   size_t reply_cap, size_t *reply_len);
 /* Next datagram from any connection, with its destination. 0 if nothing is due. A cap of 0
- * is for want of room, as in weir_emit. */
+ * is for want of room, as in weir_emit. client is the number of the connection. One that was
+ * replaced is still told so after weir_server_release, when that number may be another's. */
 WEIR_API size_t weir_server_emit(weir_server *sv, void *out, size_t cap, uint8_t *addr, size_t *addr_len,
                                  uint32_t *client, uint64_t now_us);
 WEIR_API uint64_t weir_server_next_timeout(const weir_server *sv);
