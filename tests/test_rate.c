@@ -44,7 +44,7 @@ typedef struct app {
     uint64_t start_bps;  /* the rate the connection begins with */
     uint64_t demand_bps; /* 0: all it is offered */
     uint32_t frame_us;   /* 0: FRAME_US */
-    uint32_t reads;      /* of the budget in a frame */
+    uint32_t reads;      /* of the budget for each message */
     int heedless;        /* sends its demand whatever the budget says */
     uint32_t updates;    /* bytes of state update in a frame besides, whatever the budget says */
     uint32_t events;     /* the same, but reliable */
@@ -96,19 +96,30 @@ static int send_message(weir_conn *c, uint32_t mode, size_t len)
 
 static uint32_t frame_us(const app *a) { return a->frame_us ? a->frame_us : FRAME_US; }
 
+/* What the budget says to a message like that. */
+static weir_budget ask(weir_conn *c, const app *a, uint64_t now, size_t len)
+{
+    weir_msg m;
+    weir_budget b = {0, 0};
+    uint32_t i;
+    memset(&m, 0, sizeof m);
+    m.mode = a->unreliable ? WEIR_UNRELIABLE : WEIR_RELIABLE_UNORDERED;
+    for (i = 0; i < a->reads; i++) weir_budget_get(c, now, &m, len, &b);
+    return b;
+}
+
 static void app_frame(weir_conn *c, const app *a, uint64_t now, result *r)
 {
     uint64_t left = a->demand_bps ? a->demand_bps / 8 * frame_us(a) / 1000000 : UINT64_MAX;
     size_t len = a->msg_bytes ? a->msg_bytes : MSG_BYTES;
-    weir_budget b = {0, 0};
-    uint32_t i;
     if (a->updates && !send_message(c, WEIR_UNRELIABLE_SEQUENCED, a->updates)) r->refused++;
     if (a->events && !send_message(c, WEIR_RELIABLE_UNORDERED, a->events)) r->refused++;
-    for (i = 0; i < a->reads; i++) weir_budget_get(c, now, &b);
-    r->offered = b.safe_bytes;
-    if (!a->heedless && left > (uint64_t)b.safe_bytes + b.probe_bytes) left = (uint64_t)b.safe_bytes + b.probe_bytes;
+    if (a->reads) r->offered = ask(c, a, now, len).safe_bytes;
     for (; left > 0; left -= len) {
+        weir_budget b;
         if (len > left) len = (size_t)left;
+        b = ask(c, a, now, len);
+        if (!a->heedless && (uint64_t)b.safe_bytes + b.probe_bytes < len) break;
         if (!send_message(c, a->unreliable ? WEIR_UNRELIABLE : WEIR_RELIABLE_UNORDERED, len)) {
             r->refused++;
             break;

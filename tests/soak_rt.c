@@ -95,10 +95,10 @@ int main(int argc, char **argv)
                     memset(payload, 1, 200);
                     weir_send(c, &msg, payload, 200);
                 }
-                weir_budget_get(c, now, &b);
+                msg.mode = WEIR_RELIABLE_ORDERED;
+                msg.lane = 1;
+                weir_budget_get(c, now, &msg, 1000, &b);
                 while (b.safe_bytes >= 1000) {
-                    msg.mode = WEIR_RELIABLE_ORDERED;
-                    msg.lane = 1;
                     msg.tag = sent_msgs++;
                     memset(payload, 2, 1000);
                     if (weir_send(c, &msg, payload, 1000) != WEIR_OK) break;

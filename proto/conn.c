@@ -25,7 +25,6 @@
 #define WEIR_CUT_NUM 7 /* overuse: target = rate * 7/8 */
 #define WEIR_GROW_NUM 5 /* clear: target = rate * 5/4 */
 #define WEIR_BUDGET_CAP_US 50000
-#define WEIR_TALLY_US 250000 /* how fast the size of the application's messages wears off */
 #define WEIR_RATE_SAMPLES 8
 #define WEIR_TREND_SAMPLES 16
 #define WEIR_JUDGE_PACKETS 16           /* late packets in a row, over a round trip, before a queue is believed */
@@ -142,13 +141,6 @@ typedef struct queue {
     uint32_t tail;
 } queue;
 
-/* The budget counts bytes, but some limits count messages. How many come to a megabyte of what the
- * application makes of its offers says what those are worth. */
-typedef struct tally {
-    uint32_t taken;  /* on the last offer */
-    uint64_t per_mb; /* 0: not known, or none */
-} tally;
-
 typedef struct lane {
     queue q[3]; /* Q_RESEND, Q_RELIABLE and Q_UNRELIABLE, see queue_of */
     uint32_t inflight; /* chunks on the wire: a lane with a timeout of its own watches them */
@@ -157,7 +149,6 @@ typedef struct lane {
     uint64_t next_seq[4];
     uint32_t mode_head[2]; /* reliable unordered, reliable ordered */
     uint32_t mode_tail[2];
-    tally window[2]; /* of what reliable_window counts */
     uint64_t rwin_base[2];
     bool has_useq;
     uint64_t last_useq;
@@ -245,12 +236,9 @@ struct weir_conn {
     uint64_t budget_safe_rest;
     uint64_t budget_probe_rest;
     uint64_t budget_last;
-    uint64_t budget_read;    /* the last time */
-    uint64_t budget_gap;     /* the usual time between two reads */
-    uint64_t budget_offered; /* at the last read */
-    uint64_t budget_taken;   /* of it, by weir_send */
-    tally budget_msgs;
-    tally budget_chunks;
+    uint64_t budget_read; /* the last time */
+    uint64_t budget_gap;  /* the usual time between two reads */
+    uint64_t budget_long; /* the longest message offered on credit since nothing was owed */
     uint64_t sent_bytes; /* of packets that ask for an ack, as the next one */
     uint64_t acked_bytes;
 
@@ -1550,32 +1538,6 @@ static uint64_t pace_next(const weir_conn *c)
     return c->pace_last + ((uint64_t)(1 - c->pace_credit) * 1000000 + rate - 1) / rate;
 }
 
-/* Small messages count at once and wear off slowly, so where sizes vary the small ones decide. At
- * most one to a byte: a limit that has anything left is worth something, and an offer can open again. */
-static void tally_up(tally *t, uint64_t bytes, uint64_t dt)
-{
-    t->per_mb -= (t->per_mb * dt + WEIR_TALLY_US - 1) / WEIR_TALLY_US;
-    if (bytes > 0) t->per_mb = umax(t->per_mb, (umin(t->taken, bytes) << 20) / bytes);
-    t->taken = 0;
-}
-
-/* What the application made of the last offer. If it left more than half, it had only what it sends
- * anyway, or it reads the budget more often than it sends. While nothing is offered nothing wears off:
- * what waits meanwhile comes all at once. */
-static void budget_learn(weir_conn *c, uint64_t dt)
-{
-    uint64_t bytes = c->budget_taken >= c->budget_offered / 2 ? c->budget_taken : 0;
-    uint32_t i;
-    if (c->budget_offered == 0) dt = 0;
-    tally_up(&c->budget_msgs, bytes, dt);
-    tally_up(&c->budget_chunks, bytes, dt);
-    for (i = 0; i < c->cfg.lane_count; i++) {
-        tally_up(&c->lanes[i].window[0], bytes, dt);
-        tally_up(&c->lanes[i].window[1], bytes, dt);
-    }
-    c->budget_taken = 0;
-}
-
 /* Budget: credit grows with the rates and is spent by what leaves; the application
  * sees payload bytes, so the per-packet overhead comes off, and what it already queued
  * but has not left yet is not offered twice. */
@@ -1600,10 +1562,11 @@ static void budget_refill(weir_conn *c, uint64_t now)
 }
 
 /* What neither safe nor probe covers is owed, or going a little over each time would be for free.
- * No more than safe can hold: whoever does not ask for a while has a budget again soon after. */
+ * No more than safe can hold, or a message that was offered on credit: whoever does not ask for a
+ * while has a budget again soon after. */
 static void budget_spend(weir_conn *c, uint64_t now, uint64_t bytes)
 {
-    int64_t most = budget_cap(c), part;
+    int64_t most = (int64_t)umax((uint64_t)budget_cap(c), c->budget_long), part;
     budget_refill(c, now);
     c->budget_safe -= (int64_t)bytes;
     if (c->budget_safe < 0) {
@@ -1614,50 +1577,55 @@ static void budget_spend(weir_conn *c, uint64_t now, uint64_t bytes)
     if (c->budget_safe < -most) c->budget_safe = -most;
 }
 
-/* What a limit that counts messages leaves, in bytes. */
-static int64_t room_within(const tally *t, int64_t room, uint64_t cap, uint64_t used)
+/* How many messages that need so much each a limit has room for. One that needs more than the limit
+ * goes when nothing else is there. */
+static uint64_t room_for(uint64_t limit, uint64_t used, uint64_t need)
 {
-    int64_t left = (int64_t)umax(cap * 7 / 8, 1) - (int64_t)used;
-    left = left * (1 << 20) / (int64_t)umax(t->per_mb, 1);
-    return left < room ? left : room;
+    limit = umax(limit, need);
+    return limit > used ? (limit - used) / need : 0;
 }
 
-/* What weir_send can still take, short of what stays free for messages the application sends
- * whatever the budget says: a quarter of the buffer, an eighth of what counts messages. */
-static int64_t send_room(const weir_conn *c)
+/* How many messages like this one weir_send can take, short of what stays free for those the
+ * application sends whatever the budget says: a quarter of the buffer, an eighth of what counts messages. */
+static uint64_t send_room(const weir_conn *c, const weir_msg *d, uint64_t len)
 {
-    int64_t room = (int64_t)c->outgoing.cap * 3 / 4 - (int64_t)c->outgoing.used;
-    uint32_t i, k;
-    room = room_within(&c->budget_msgs, room, c->outgoing.count, c->outgoing.count - c->outgoing.spares);
-    room = room_within(&c->budget_chunks, room, c->chunk_cap, c->chunk_cap - c->chunk_free_count);
-    for (i = 0; i < c->cfg.lane_count; i++)
-        for (k = 0; k < 2; k++) {
-            const lane *l = &c->lanes[i];
-            uint64_t span = 0;
-            if (l->mode_head[k] != WEIR_NONE)
-                span = l->next_seq[WEIR_RELIABLE_UNORDERED + k] - c->msgs[l->mode_head[k]].seq;
-            room = room_within(&l->window[k], room, c->cfg.reliable_window, span);
-        }
-    return room;
+    uint32_t msgs = c->outgoing.count, chunks = c->chunk_cap, whole = chunk_limit(c, c->pmtu);
+    uint64_t n = room_for((uint64_t)c->outgoing.cap * 3 / 4, c->outgoing.used, len);
+    n = umin(n, room_for((uint64_t)msgs * 7 / 8, msgs - c->outgoing.spares, 1));
+    n = umin(n, room_for((uint64_t)chunks * 7 / 8, chunks - c->chunk_free_count, (len + whole - 1) / whole));
+    if ((d->mode == WEIR_RELIABLE_UNORDERED || d->mode == WEIR_RELIABLE_ORDERED) && d->lane < c->cfg.lane_count) {
+        const lane *l = &c->lanes[d->lane];
+        uint32_t oldest = l->mode_head[d->mode - WEIR_RELIABLE_UNORDERED];
+        uint64_t span = oldest == WEIR_NONE ? 0 : l->next_seq[d->mode] - c->msgs[oldest].seq;
+        n = umin(n, room_for((uint64_t)c->cfg.reliable_window * 7 / 8, span, 1));
+    }
+    return n;
 }
 
-void weir_budget_get(weir_conn *c, uint64_t now_us, weir_budget *out)
+void weir_budget_get(weir_conn *c, uint64_t now_us, const weir_msg *m, size_t len, weir_budget *out)
 {
-    uint64_t eff_num, eff_den, gap;
-    int64_t safe, probe, room, fits;
+    uint64_t gap;
+    int64_t eff_num, eff_den, whole, safe, probe, room, fits;
     if (!out) return;
     out->safe_bytes = out->probe_bytes = 0;
-    if (!c || conn_over(c) || c->close_pending) return;
+    if (!c || !m || conn_over(c) || c->close_pending) return;
     gap = umin(now_us > c->budget_read ? now_us - c->budget_read : 0, WEIR_BUDGET_CAP_US);
     c->budget_read = now_us;
     c->budget_gap -= umin(c->budget_gap, (gap + 7) / 8); /* by time: some read it more than once a frame */
     c->budget_gap = umax(c->budget_gap, gap);
     budget_refill(c, now_us);
-    budget_learn(c, gap);
+    if (c->budget_safe >= 0 && c->unsent_bytes == 0) c->budget_long = 0;
+    whole = (int64_t)umin(umax(len, 1), UINT32_MAX);
     eff_num = c->max_chunk; /* payload per full packet */
     eff_den = c->cfg.mtu;
-    safe = c->budget_safe * (int64_t)eff_num / (int64_t)eff_den - (int64_t)c->unsent_bytes;
-    probe = c->budget_probe * (int64_t)eff_num / (int64_t)eff_den - (int64_t)c->probe_pending;
+    safe = c->budget_safe * eff_num / eff_den - (int64_t)c->unsent_bytes;
+    probe = c->budget_probe * eff_num / eff_den - (int64_t)c->probe_pending;
+    /* A message can be longer than all that the credit holds, and would wait forever. Half of that is
+     * enough for any: the rest is owed. */
+    if (safe < whole && safe >= budget_cap(c) / 2 * eff_num / eff_den) {
+        safe = whole;
+        c->budget_long = umax(c->budget_long, (uint64_t)(whole * eff_den / eff_num));
+    }
     if (safe < 0) { /* the backlog eats into probe before anything is offered */
         probe += safe;
         safe = 0;
@@ -1667,13 +1635,13 @@ void weir_budget_get(weir_conn *c, uint64_t now_us, weir_budget *out)
      * Until the next read the application needs enough to go on with; for a look at whose
      * delay it is, half of it all has to leave. */
     room = (int64_t)inflight_cap(c, c->budget_gap) / (c->trial == TRIAL_LEAVING || c->trial == TRIAL_DELAY ? 2 : 1);
-    room = (room - (int64_t)c->inflight_bytes) * (int64_t)eff_num / (int64_t)eff_den - (int64_t)c->unsent_bytes;
-    fits = send_room(c);
+    room = (room - (int64_t)c->inflight_bytes) * eff_num / eff_den - (int64_t)c->unsent_bytes;
+    if (room > 0 && room < whole) room = whole;
+    fits = (int64_t)send_room(c, m, (uint64_t)whole) * whole;
     if (room > fits) room = fits;
     if (room < 0) room = 0;
     if (safe > room) safe = room;
     if (probe > room - safe) probe = room - safe;
-    c->budget_offered = (uint64_t)(safe + probe);
     out->safe_bytes = safe > UINT32_MAX ? UINT32_MAX : (uint32_t)safe;
     out->probe_bytes = probe > UINT32_MAX ? UINT32_MAX : (uint32_t)probe;
 }
@@ -2065,13 +2033,6 @@ static void run_timers(weir_conn *c, uint64_t now)
 
 /* ---- weir_send ---- */
 
-/* An offer ends where there is no room: what was taken of it is all it was good for. */
-static int send_refused(weir_conn *c)
-{
-    c->budget_offered = umin(c->budget_offered, c->budget_taken);
-    return WEIR_E_NOSPACE;
-}
-
 int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
 {
     uint32_t nchunks, whole, i, mi, k = 0;
@@ -2096,7 +2057,7 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
         k = d->mode == WEIR_RELIABLE_ORDERED ? 1u : 0u;
         if (l->mode_head[k] != WEIR_NONE &&
             l->next_seq[d->mode] - c->msgs[l->mode_head[k]].seq >= c->cfg.reliable_window)
-            return send_refused(c);
+            return WEIR_E_NOSPACE;
     }
     if (d->slot != 0) {
         uint32_t *sr = &c->slot_msg[(size_t)d->lane * c->cfg.max_slots + (d->slot - 1)];
@@ -2106,7 +2067,7 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
      * 1/32: a buffer that is kept full would be copied for every few bytes that leave it. */
     if (ring_room(&c->outgoing) < len32 && c->outgoing.cap - c->outgoing.used > umax(len32, c->outgoing.cap / 32))
         ring_close_up(&c->outgoing);
-    if (c->chunk_free_count < nchunks || (mi = take_room(c, &c->outgoing, len32)) == WEIR_NONE) return send_refused(c);
+    if (c->chunk_free_count < nchunks || (mi = take_room(c, &c->outgoing, len32)) == WEIR_NONE) return WEIR_E_NOSPACE;
     if (len32 > 0) memcpy(ring_at(&c->outgoing, mi), data, len32);
     m = &c->msgs[mi];
     m->tag = d->tag;
@@ -2143,12 +2104,6 @@ int weir_send(weir_conn *c, const weir_msg *d, const void *data, size_t len)
         queue_push(c, reliable ? Q_RELIABLE : Q_UNRELIABLE, ci);
     }
     c->unsent_bytes += len32;
-    if (c->budget_taken < c->budget_offered) { /* past the offer comes what goes out anyway */
-        c->budget_taken += len32;
-        c->budget_msgs.taken++;
-        c->budget_chunks.taken += nchunks;
-        if (reliable) l->window[k].taken++;
-    }
     c->st.messages_sent++;
     return WEIR_OK;
 }

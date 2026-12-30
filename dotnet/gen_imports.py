@@ -19,7 +19,7 @@ FUNCS = [
     ("void", "weir_conn_close", "void* c"),
     ("void", "weir_conn_resume", "void* c, ulong nowUs"),
     ("int", "weir_conn_rotate_keys", "void* c"),
-    ("void", "weir_budget_get", "void* c, ulong nowUs, WeirBudget* output"),
+    ("void", "weir_budget_get", "void* c, ulong nowUs, WeirMsg* m, nuint len, WeirBudget* output"),
     ("void", "weir_signals_get", "void* c, WeirSignals* output"),
     ("void", "weir_set_rate_bounds", "void* c, ulong minBps, ulong maxBps"),
     ("int", "weir_probe", "void* c, uint bytes"),

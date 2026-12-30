@@ -261,13 +261,9 @@ WEIR_API const uint8_t *weir_recv_base(const weir_conn *c);
 
 WEIR_API void weir_stats_get(const weir_conn *c, weir_stats *out);
 
-/* Bytes the application may hand to weir_send since the last call: safe is what the
- * network has carried without queueing, probe is what it may try on top. Both are
- * payload bytes, header, tag and ack overhead already taken off. Probe is zero at
- * max_rate_bps. What goes out beyond them comes off the next offers.
- * Both are zero while more awaits its ack than the safe rate accounts for,
- * and stay within what weir_send can take, in messages of the size that earlier offers were
- * used for, without using up the room for what is sent whatever the budget says. */
+/* Bytes the application may hand to weir_send now: safe is what the network has carried
+ * without queueing, probe is what it may try on top. Both are payload bytes, header, tag
+ * and ack overhead already taken off. Probe is zero at max_rate_bps. */
 typedef struct weir_budget {
     uint32_t safe_bytes;
     uint32_t probe_bytes;
@@ -294,7 +290,15 @@ typedef struct weir_signals {
     uint64_t credit_bytes;      /* reliable bytes the peer can still take */
 } weir_signals;
 
-WEIR_API void weir_budget_get(weir_conn *c, uint64_t now_us, weir_budget *out);
+/* The budget for messages like m, of len bytes each. Ask before each message and send it if the sum
+ * is at least len. One answer is good for several that are alike, as many as it covers.
+ *
+ * weir_send takes what the budget covers: it leaves a quarter of send_bytes free for what is sent
+ * whatever the budget says, and an eighth of max_messages, max_chunks and the reliable_window that m
+ * goes through. It closes while more awaits its ack than the safe rate accounts for. A message too long
+ * for all this is covered whole once nothing else is in its way. What goes out beyond the budget comes
+ * off the next ones. What weir_send would never take is covered as well, so that its error tells why. */
+WEIR_API void weir_budget_get(weir_conn *c, uint64_t now_us, const weir_msg *m, size_t len, weir_budget *out);
 WEIR_API void weir_signals_get(const weir_conn *c, weir_signals *out);
 /* Both 0 keep the configured bounds. max 0 means no ceiling. */
 WEIR_API void weir_set_rate_bounds(weir_conn *c, uint64_t min_bps, uint64_t max_bps);

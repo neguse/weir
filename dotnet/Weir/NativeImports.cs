@@ -59,7 +59,7 @@ namespace Weir
         public static extern int weir_conn_rotate_keys(void* c);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        public static extern void weir_budget_get(void* c, ulong nowUs, WeirBudget* output);
+        public static extern void weir_budget_get(void* c, ulong nowUs, WeirMsg* m, nuint len, WeirBudget* output);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         public static extern void weir_signals_get(void* c, WeirSignals* output);
@@ -363,7 +363,7 @@ namespace Weir
         public static partial int weir_conn_rotate_keys(void* c);
 
         [LibraryImport(Lib)]
-        public static partial void weir_budget_get(void* c, ulong nowUs, WeirBudget* output);
+        public static partial void weir_budget_get(void* c, ulong nowUs, WeirMsg* m, nuint len, WeirBudget* output);
 
         [LibraryImport(Lib)]
         public static partial void weir_signals_get(void* c, WeirSignals* output);

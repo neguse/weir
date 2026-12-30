@@ -133,12 +133,16 @@ namespace Weir
             }
         }
 
-        /// <summary>Payload bytes that may be sent since the last call: safe, and probe on top.</summary>
-        public WeirBudget Budget(ulong nowUs)
+        /// <summary>
+        /// Payload bytes that may be sent now in messages like msg of length bytes each: safe, and probe on top.
+        /// Ask before each message and send it if the sum covers it; Send takes it then.
+        /// </summary>
+        public WeirBudget Budget(ulong nowUs, in WeirMsg msg, int length)
         {
             ThrowIfDisposed();
+            WeirMsg m = msg;
             WeirBudget b;
-            Native.weir_budget_get(_conn, nowUs, &b);
+            Native.weir_budget_get(_conn, nowUs, &m, checked((nuint)length), &b);
             return b;
         }
 

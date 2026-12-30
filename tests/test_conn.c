@@ -31,6 +31,18 @@ static int send1(weir_conn *c, uint32_t mode, const void *data, size_t len, uint
     return weir_send(c, &m, data, len);
 }
 
+/* What the budget says to messages like that. */
+static weir_budget budget_for(weir_conn *c, uint64_t now, uint32_t lane, uint32_t mode, size_t len)
+{
+    weir_msg m;
+    weir_budget b;
+    memset(&m, 0, sizeof m);
+    m.lane = lane;
+    m.mode = mode;
+    weir_budget_get(c, now, &m, len, &b);
+    return b;
+}
+
 /* C99 has no aligned_alloc; over-allocate and keep the original pointer for free(). */
 static void *alloc16(size_t size, void **raw)
 {
@@ -705,8 +717,8 @@ static void test_unacked_holds_only_itself(void)
             if (!carries_first(&cb, pk, n)) CHECK_EQ(weir_recv(p.b, pk, n, p.now), WEIR_OK);
         if (ack_len > 0) CHECK_EQ(weir_recv(p.a, ack, ack_len, p.now), WEIR_OK);
         ack_len = weir_emit(p.b, ack, sizeof ack, p.now + p.cfg.max_ack_delay_us);
-        weir_budget_get(p.a, p.now, &b);
-        CHECK_EQ(b.safe_bytes + b.probe_bytes, 8192 * 3 / 4 - 1000 - (i > 0 ? len : 0));
+        b = budget_for(p.a, p.now, 0, WEIR_RELIABLE_ORDERED, 100);
+        CHECK_EQ(b.safe_bytes + b.probe_bytes, 6100 - 1000 - (i > 0 ? len : 0)); /* three quarters, in hundreds */
     }
     take_whole(&p, &ordered);
     CHECK_EQ(ordered, 0);
@@ -1283,7 +1295,7 @@ static void test_budget_does_not_depend_on_the_reads(void)
         pair_open_rates(&p, 64000, 64000, 0); /* 8 KB/s and a quarter to try: fifty milliseconds are 400 bytes */
         for (end = p.now + 200000; p.now < end;) {
             p.now += step_us[i];
-            weir_budget_get(p.a, p.now, &b);
+            b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 100);
         }
         CHECK(b.safe_bytes >= 1300 && b.safe_bytes <= 1400); /* 1600 of datagrams, about 85% payload */
         CHECK(b.probe_bytes >= 80 && b.probe_bytes <= 90);   /* fifty milliseconds of it are the most */
@@ -1300,10 +1312,10 @@ static void test_budget(void)
     weir_signals sg;
     uint8_t buf[MTU], payload[400];
     pair_open_rates(&p, 640000, 640000, 640000); /* 80 KB/s */
-    weir_budget_get(p.a, p.now, &b);
+    b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 400);
     CHECK_EQ(b.safe_bytes, 0);
     p.now += 10000;
-    weir_budget_get(p.a, p.now, &b); /* 800 bytes of datagrams, about 85% payload */
+    b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 400); /* 800 bytes of datagrams, about 85% payload */
     CHECK(b.safe_bytes >= 600 && b.safe_bytes <= 700);
     CHECK_EQ(b.probe_bytes, 0);
     weir_signals_get(p.a, &sg);
@@ -1312,28 +1324,28 @@ static void test_budget(void)
     CHECK_EQ(sg.rate_probe_bps, 0);
     memset(payload, 2, sizeof payload);
     CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, payload, sizeof payload, 1), WEIR_OK);
-    weir_budget_get(p.a, p.now, &b); /* queued but unsent: not offered twice */
+    b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 400); /* queued but unsent: not offered twice */
     CHECK(b.safe_bytes >= 200 && b.safe_bytes <= 300);
     weir_signals_get(p.a, &sg);
     CHECK_EQ(sg.unsent_bytes, 400);
     CHECK(weir_emit(p.a, buf, sizeof buf, p.now) > 0); /* the datagram is charged, overhead included */
-    weir_budget_get(p.a, p.now, &b);
+    b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 400);
     CHECK(b.safe_bytes >= 250 && b.safe_bytes <= 350);
     weir_signals_get(p.a, &sg);
     CHECK_EQ(sg.unsent_bytes, 0);
     p.now += 1000000; /* a quiet second accumulates only the cap, not a second's worth */
-    weir_budget_get(p.a, p.now, &b);
+    b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 400);
     CHECK(b.safe_bytes <= 80000 * 50 / 1000 + 100);
     pair_close(&p);
     pair_open_rates(&p, 640000, 64000, 0); /* no ceiling: probe is offered */
     p.now += 10000;
-    weir_budget_get(p.a, p.now, &b);
+    b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 425);
     CHECK(b.safe_bytes >= 600 && b.safe_bytes <= 700);
     CHECK(b.probe_bytes >= 150 && b.probe_bytes <= 175);
     CHECK_EQ(use_up(&p, 850, 1, WEIR_UNRELIABLE, 425), 0); /* what safe does not cover, probe does: */
     CHECK(weir_emit(p.a, buf, sizeof buf, p.now) > 0);
     p.now += 10000;
-    weir_budget_get(p.a, p.now, &b); /* neither owes the other anything */
+    b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 425); /* neither owes the other anything */
     CHECK(b.safe_bytes >= 600 && b.safe_bytes <= 700);
     CHECK(b.probe_bytes >= 150 && b.probe_bytes <= 280); /* overhead is taken off for full datagrams */
     weir_signals_get(p.a, &sg);
@@ -1361,78 +1373,14 @@ static void test_offer_lasts_until_the_next_read(void)
     for (frame = 0; frame < 10; frame++) {
         run(&p, 50000);
         drain(p.b, WEIR_EV_MESSAGE);
-        weir_budget_get(p.a, p.now, &b);
+        b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 1000);
         CHECK(b.safe_bytes >= 40000); /* fifty milliseconds of it, about 85% payload */
         use_up(&p, b.safe_bytes, 1, WEIR_UNRELIABLE, 1000);
     }
     pair_close(&p);
 }
 
-/* An application that sends as long as anything is left of the budget goes over it by a part of a
- * message each time. That comes off the next offers, so on average it stays within its ceiling. */
-static void test_what_goes_over_the_budget_is_owed(void)
-{
-    static const uint8_t payload[1000];
-    pair p;
-    weir_budget b;
-    weir_stats st;
-    uint64_t started;
-    int64_t left;
-    pair_open_rates(&p, 1000000, 1000000, 1000000);
-    for (started = p.now; p.now < started + 5000000;) {
-        weir_budget_get(p.a, p.now, &b);
-        for (left = (int64_t)b.safe_bytes + b.probe_bytes; left > 0; left -= (int64_t)sizeof payload)
-            CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, payload, sizeof payload, 0), WEIR_OK);
-        run(&p, 16000);
-        drain(p.b, WEIR_EV_MESSAGE);
-    }
-    weir_stats_get(p.a, &st);
-    CHECK(st.bytes_sent >= 600000 && st.bytes_sent <= 625000 + 3 * MTU); /* five seconds of 1 Mbit/s */
-    pair_close(&p);
-}
-
-/* What is owed has an end: whoever sent for a second without asking has a budget again soon after. */
-static void test_a_heedless_second_does_not_close_the_budget(void)
-{
-    static const uint8_t payload[1000];
-    pair p;
-    weir_budget b;
-    weir_signals sg;
-    uint32_t i;
-    pair_open_rates(&p, 1000000, 1000000, 1000000);
-    for (i = 0; i < 150; i++) CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, payload, sizeof payload, 0), WEIR_OK);
-    do { /* paced a quarter above the rate, so a quarter of a second of it is too much */
-        run(&p, 1000);
-        weir_signals_get(p.a, &sg);
-    } while (sg.unsent_bytes > 0);
-    weir_budget_get(p.a, p.now, &b);
-    CHECK_EQ(b.safe_bytes, 0);
-    p.now += 60000;
-    weir_budget_get(p.a, p.now, &b);
-    CHECK(b.safe_bytes > 0);
-    pair_close(&p);
-}
-
-/* One of the limits on the number of messages is small: on messages, on chunks, or the reliable window. */
-static void pair_open_few(pair *p, uint32_t limit, uint32_t few, uint32_t lanes)
-{
-    weir_config ca, cb;
-    cfg_for(&ca, 0xA0);
-    cfg_for(&cb, 0xA1);
-    ca.lane_count = cb.lane_count = lanes;
-    *(limit == 0 ? &ca.max_messages : limit == 1 ? &ca.max_chunks : &ca.reliable_window) = few;
-    pair_open_cfg(p, &ca, &cb);
-    p->now += 10000; /* the first offer takes time to gather */
-}
-
-static uint32_t offer(pair *p)
-{
-    weir_budget b;
-    weir_budget_get(p->a, p->now, &b);
-    return b.safe_bytes + b.probe_bytes;
-}
-
-/* All that was sent arrives and is acknowledged. */
+/* What has arrived is taken, and what is acknowledged is forgotten. */
 static void settle(pair *p, uint64_t duration_us)
 {
     weir_event ev[64];
@@ -1441,147 +1389,192 @@ static void settle(pair *p, uint64_t duration_us)
     while (weir_poll(p->b, ev, 64) > 0) {}
 }
 
-/* An offer fits what counts messages, at the size that offers have been used for, and leaves an eighth.
- * What goes out besides, here a state update, does not blur that size. */
+/* The bits a second that leave over ten seconds, when each message of len goes as soon as the budget
+ * covers least of it. */
+static uint64_t sent_by_the_budget(uint64_t max_bps, uint32_t len, uint32_t least)
+{
+    static const uint8_t payload[45000];
+    pair p;
+    weir_stats st;
+    weir_budget b;
+    uint32_t frame;
+    pair_open_rates(&p, max_bps, max_bps, max_bps);
+    for (frame = 0; frame < 625; frame++) {
+        while (b = budget_for(p.a, p.now, 0, WEIR_RELIABLE_UNORDERED, len), b.safe_bytes + b.probe_bytes >= least)
+            CHECK_EQ(send1(p.a, WEIR_RELIABLE_UNORDERED, payload, len, 0), WEIR_OK);
+        settle(&p, 16000);
+    }
+    weir_stats_get(p.a, &st);
+    pair_close(&p);
+    return st.bytes_sent * 8 / 10;
+}
+
+/* An application that sends as long as anything is left of the budget goes over it by a part of a
+ * message each time. That comes off the next offers, so on average it stays within its ceiling. */
+static void test_what_goes_over_the_budget_is_owed(void)
+{
+    uint64_t bps = sent_by_the_budget(1000000, 1000, 1);
+    CHECK(bps >= 960000 && bps <= 1000000 + 3 * MTU * 8 / 10);
+}
+
+/* One message can be more than the credit ever holds. It is offered all the same, and all of it is
+ * owed: the last one may still be a fifth ahead, as it leaves a quarter faster than the rate. */
+static void test_long_messages_are_offered_and_owed(void)
+{
+    static const uint32_t max_bps[] = {64000, 500000, 2000000}, lens[] = {3000, 15000, 45000};
+    uint32_t i, k;
+    for (i = 0; i < 3; i++)
+        for (k = 0; k < 3; k++) {
+            uint64_t bps = sent_by_the_budget(max_bps[i], lens[k], lens[k]);
+            CHECK(bps >= max_bps[i] / 10 * 9);
+            CHECK(bps <= max_bps[i] + (lens[k] / 4 + 3 * MTU) * 8 / 10);
+        }
+}
+
+/* What is owed has an end: whoever sent for a second without asking has a budget again soon after. That
+ * a long message was owed in full before makes no difference. */
+static void test_a_heedless_second_does_not_close_the_budget(void)
+{
+    static const uint8_t payload[45000];
+    pair p;
+    weir_signals sg;
+    uint32_t i;
+    pair_open_rates(&p, 1000000, 1000000, 1000000);
+    p.now += 50000;
+    CHECK(budget_for(p.a, p.now, 0, WEIR_RELIABLE_UNORDERED, sizeof payload).safe_bytes >= sizeof payload);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_UNORDERED, payload, sizeof payload, 0), WEIR_OK);
+    settle(&p, 1000000);
+    CHECK(budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 1000).safe_bytes > 0);
+    for (i = 0; i < 150; i++) CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, payload, 1000, 0), WEIR_OK);
+    do { /* paced a quarter above the rate, so a quarter of a second of it is too much */
+        run(&p, 1000);
+        weir_signals_get(p.a, &sg);
+    } while (sg.unsent_bytes > 0);
+    CHECK_EQ(budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 1000).safe_bytes, 0);
+    p.now += 60000;
+    CHECK(budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 1000).safe_bytes > 0);
+    pair_close(&p);
+}
+
+/* One of the limits is small: on messages, on chunks, the reliable window, or the buffer. */
+static void pair_open_few(pair *p, uint32_t limit, uint32_t few, uint32_t lanes)
+{
+    weir_config ca, cb;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.lane_count = cb.lane_count = lanes;
+    *(limit == 0   ? &ca.max_messages
+      : limit == 1 ? &ca.max_chunks
+      : limit == 2 ? &ca.reliable_window
+                   : &ca.send_bytes) = few;
+    pair_open_cfg(p, &ca, &cb);
+    p->now += 10000; /* the first offer takes time to gather */
+}
+
+static uint32_t offer(pair *p, uint32_t lane, uint32_t mode, uint32_t len)
+{
+    weir_budget b = budget_for(p->a, p->now, lane, mode, len);
+    return b.safe_bytes + b.probe_bytes;
+}
+
+/* An offer is good for as many messages as it covers, whichever limit counts them, and leaves an eighth. */
 static void test_offer_fits_by_number(void)
 {
-    uint32_t limit, round, len, bytes;
+    uint32_t limit, len, bytes;
     for (limit = 0; limit < 3; limit++) {
         for (len = 100; len <= 3000; len += 2900) {
             pair p;
             pair_open_few(&p, limit, 32, 1);
-            use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, len);
-            for (round = 0; round < 10; round++) {
-                settle(&p, 100000);
-                CHECK_EQ(use_up(&p, 1000, 1, WEIR_UNRELIABLE, 1000), 0);
-                bytes = offer(&p);
-                CHECK(bytes >= 20 * len / (limit == 1 && len == 3000 ? 3 : 1)); /* in three chunks */
-                CHECK(use_up(&p, bytes, 1, WEIR_RELIABLE_UNORDERED, len) < len);
-                CHECK_EQ(use_up(&p, 400, 1, WEIR_RELIABLE_UNORDERED, 100), 0);
-            }
+            bytes = offer(&p, 0, WEIR_RELIABLE_UNORDERED, len);
+            CHECK_EQ(bytes, (limit == 1 && len == 3000 ? 9u : 28u) * len); /* in three chunks each */
+            CHECK_EQ(use_up(&p, bytes, 1, WEIR_RELIABLE_UNORDERED, len), 0);
+            CHECK_EQ(offer(&p, 0, WEIR_RELIABLE_UNORDERED, len), 0);
+            CHECK_EQ(use_up(&p, 400, 1, WEIR_RELIABLE_UNORDERED, 100), 0);
             pair_close(&p);
         }
     }
 }
 
-/* Where sizes vary the small ones decide: after large messages an offer still fits small ones. */
-static void test_offer_fits_where_sizes_vary(void)
-{
-    pair p;
-    uint32_t round, len;
-    pair_open_few(&p, 0, 32, 1);
-    use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, 100);
-    for (round = 0; round < 20; round++) {
-        settle(&p, 10000);
-        len = round % 2 ? 100 : 1000;
-        CHECK(use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, len) < len);
-    }
-    pair_close(&p);
-}
-
-/* A window limits only what goes through it: half of the data on two lanes, none that is unreliable. */
+/* A window that is full closes the budget for its own lane and mode only. */
 static void test_window_limits_its_own(void)
 {
     pair p;
-    uint32_t bytes;
     pair_open_few(&p, 2, 32, 2);
-    use_up(&p, offer(&p), 2, WEIR_RELIABLE_UNORDERED, 100);
-    settle(&p, 100000);
-    bytes = offer(&p);
-    CHECK(bytes >= 5600);
-    CHECK(use_up(&p, bytes, 2, WEIR_RELIABLE_UNORDERED, 100) < 100);
-    pair_close(&p);
-    pair_open_few(&p, 2, 8, 1);
-    use_up(&p, offer(&p), 1, WEIR_UNRELIABLE, 1000);
-    settle(&p, 100000);
-    CHECK(offer(&p) >= 100000);
+    use_up(&p, offer(&p, 0, WEIR_RELIABLE_ORDERED, 100), 1, WEIR_RELIABLE_ORDERED, 100);
+    CHECK_EQ(offer(&p, 0, WEIR_RELIABLE_ORDERED, 100), 0);
+    CHECK_EQ(offer(&p, 0, WEIR_RELIABLE_UNORDERED, 100), 2800);
+    CHECK_EQ(offer(&p, 1, WEIR_RELIABLE_ORDERED, 100), 2800);
+    CHECK(offer(&p, 0, WEIR_UNRELIABLE, 100) >= 10000);
     pair_close(&p);
 }
 
+/* A message that needs more than the budget may fill goes when nothing else is there. */
 static void test_limit_of_one_is_offered(void)
 {
-    uint32_t limit, round, bytes;
-    for (limit = 0; limit < 3; limit++) {
+    uint32_t limit, round;
+    for (limit = 0; limit < 4; limit++) {
         pair p;
-        pair_open_few(&p, limit, 1, 1);
+        pair_open_few(&p, limit, limit == 3 ? 1000 : 1, 1);
         for (round = 0; round < 3; round++) {
-            bytes = offer(&p);
-            CHECK(bytes >= 1000);
-            CHECK(use_up(&p, bytes, 1, WEIR_RELIABLE_UNORDERED, 1000) < bytes);
+            CHECK_EQ(offer(&p, 0, WEIR_RELIABLE_UNORDERED, 1000), 1000);
+            CHECK_EQ(use_up(&p, 1000, 1, WEIR_RELIABLE_UNORDERED, 1000), 0);
+            CHECK_EQ(offer(&p, 0, WEIR_RELIABLE_UNORDERED, 1000), 0);
             settle(&p, 100000);
         }
         pair_close(&p);
     }
 }
 
-/* Small state updates that leave most of an offer do not make the next one smaller. */
-static void test_updates_alone_teach_nothing(void)
+/* Whatever went before and whatever was lost: what the budget covers, weir_send takes. */
+static void test_what_is_offered_is_taken(void)
 {
-    pair p;
-    uint32_t i, bytes;
-    pair_open_few(&p, 0, 32, 1);
-    use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, 1000);
-    settle(&p, 100000);
-    bytes = offer(&p);
-    CHECK(bytes >= 28000);
-    for (i = 0; i < 10; i++) {
-        CHECK_EQ(use_up(&p, 100, 1, WEIR_UNRELIABLE, 20), 0);
-        settle(&p, 100000);
-        CHECK(offer(&p) >= bytes);
-    }
-    pair_close(&p);
-}
-
-/* After tiny messages, or empty ones, the offer grows back until a larger one fits, though nothing uses
- * it meanwhile. */
-static void test_tiny_messages_wear_off(void)
-{
-    uint32_t len, i;
-    for (len = 0; len <= 20; len += 20) {
+    static const uint8_t payload[3000];
+    static const uint32_t few[] = {32, 32, 32, 16384};
+    uint32_t limit, i, sent;
+    for (limit = 0; limit < 4; limit++) {
         pair p;
-        pair_open_few(&p, 0, 32, 1);
-        i = offer(&p);
-        CHECK_EQ(use_up(&p, 1, 1, WEIR_RELIABLE_UNORDERED, 1), 0);
-        use_up(&p, i, 1, WEIR_RELIABLE_UNORDERED, len);
-        settle(&p, 100000);
-        CHECK(offer(&p) < 1000);
-        for (i = 0; i < 100 && offer(&p) < 1000; i++) p.now += 16000;
-        CHECK(i < 100);
+        uint64_t rng = 1;
+        pair_open_few(&p, limit, few[limit], 2);
+        for (i = sent = 0; i < 20000; i++) {
+            uint32_t r = (uint32_t)((rng = rng * 6364136223846793005u + 1442695040888963407u) >> 33);
+            uint32_t mode = r % 4, lane = r / 4 % 2, tiny = r / 8 % 2;
+            uint32_t len = r / 16 % (tiny ? 30 : mode >= WEIR_RELIABLE_UNORDERED ? 3000 : 1000) + 1;
+            if (offer(&p, lane, mode, len) >= len) {
+                CHECK_EQ(sendx(p.a, lane, mode, payload, len, 0, 0, 0), WEIR_OK);
+                sent++;
+            }
+            if (r / 65536 % 64 == 0) {
+                uint8_t buf[MTU];
+                weir_event ev[64];
+                size_t n;
+                p.now += 5000;
+                while ((n = weir_emit(p.a, buf, sizeof buf, p.now)) > 0)
+                    if ((rng = rng * 6364136223846793005u + 1442695040888963407u) >> 62) weir_recv(p.b, buf, n, p.now);
+                while ((n = weir_emit(p.b, buf, sizeof buf, p.now)) > 0) weir_recv(p.a, buf, n, p.now);
+                while (weir_poll(p.a, ev, 64) > 0) {}
+                while (weir_poll(p.b, ev, 64) > 0) {}
+            }
+        }
+        CHECK(sent >= 2000 && sent < 18000); /* often enough, and often enough not */
         pair_close(&p);
     }
 }
 
-/* Some read the budget every frame and send every few: the offers between do not blur the size. */
-static void test_offer_fits_after_idle_frames(void)
+/* What weir_send never takes is covered too, so that it is the one to say what is wrong. */
+static void test_the_budget_leaves_errors_to_send(void)
 {
+    static const uint8_t payload[200000];
     pair p;
-    uint32_t round, i;
-    pair_open_few(&p, 0, 32, 1);
-    use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, 100);
-    for (round = 0; round < 10; round++) {
-        settle(&p, 100000);
-        for (i = 0; i < 2; i++) {
-            offer(&p);
-            p.now += 16000;
-        }
-        CHECK(use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, 100) < 100);
-    }
-    pair_close(&p);
-}
-
-/* What waits for long is acknowledged all at once, and the offer that opens then still fits. */
-static void test_offer_fits_after_a_stall(void)
-{
-    pair p;
-    uint32_t i;
-    pair_open_few(&p, 0, 32, 1);
-    use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, 100);
-    for (i = 0; i < 100; i++) {
-        p.now += 10000;
-        CHECK_EQ(offer(&p), 0);
-    }
-    settle(&p, 100000);
-    CHECK(use_up(&p, offer(&p), 1, WEIR_RELIABLE_UNORDERED, 100) < 100);
+    pair_open(&p);
+    p.now += 50000;
+    CHECK(offer(&p, UINT32_MAX, WEIR_RELIABLE_ORDERED, 100) >= 100);
+    CHECK_EQ(sendx(p.a, UINT32_MAX, WEIR_RELIABLE_ORDERED, payload, 100, 0, 0, 0), WEIR_E_INVALID);
+    CHECK(offer(&p, 0, WEIR_RELIABLE_ORDERED + 1, 100) >= 100);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED + 1, payload, 100, 0), WEIR_E_INVALID);
+    CHECK(offer(&p, 0, WEIR_UNRELIABLE, 2000) >= 2000);
+    CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, payload, 2000, 0), WEIR_E_TOOBIG);
+    CHECK(offer(&p, 0, WEIR_RELIABLE_ORDERED, sizeof payload) >= sizeof payload);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, payload, sizeof payload, 0), WEIR_E_TOOBIG);
     pair_close(&p);
 }
 
@@ -2940,15 +2933,13 @@ int main(void)
     test_budget();
     test_offer_lasts_until_the_next_read();
     test_what_goes_over_the_budget_is_owed();
+    test_long_messages_are_offered_and_owed();
     test_a_heedless_second_does_not_close_the_budget();
     test_offer_fits_by_number();
-    test_offer_fits_where_sizes_vary();
     test_window_limits_its_own();
     test_limit_of_one_is_offered();
-    test_updates_alone_teach_nothing();
-    test_tiny_messages_wear_off();
-    test_offer_fits_after_idle_frames();
-    test_offer_fits_after_a_stall();
+    test_what_is_offered_is_taken();
+    test_the_budget_leaves_errors_to_send();
     test_probe_padding();
     test_stats_split();
     test_trace();

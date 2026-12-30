@@ -106,25 +106,36 @@ is reported `WEIR_EV_LOST`, so what to send again after reconnecting is exact.
 
 ## Send budget and rate control
 
-`weir_budget_get` returns how many payload bytes the application may hand over now:
-`safe_bytes` is what the network has carried without queueing, `probe_bytes` what it may
-try on top (a quarter of safe, zero at `max_rate_bps`). Overhead is already taken off and
-what is queued but unsent is not offered twice. What goes out beyond the offer comes off
-the next ones, up to fifty milliseconds of the safe rate. The offer closes while more is
-in flight than the safe rate accounts for, so it stops soon after the acks do. The transport
-drops nothing: data beyond the budget queues and leaves in `pacing_quantum_us` bursts, at up
-to a quarter more than safe and probe allow, so that an offer is used up before the next.
-Only an application that keeps to the budget stays within `max_rate_bps` on average. Acks,
-probes and CLOSE are never held.
+`weir_budget_get` takes the message that the application would send next, and returns how many
+payload bytes may go now in messages like it: `safe_bytes` is what the network has carried
+without queueing, `probe_bytes` what it may try on top (a quarter of safe, zero at
+`max_rate_bps`). Ask before each message and send it if the sum covers it; one answer is good
+for several that are alike:
 
-The offer also stays within what `weir_send` can take. A message holds its bytes of the
-send buffer until it is acknowledged, or lost if nothing resends it. The budget fills three
-quarters of `send_bytes`, and seven eighths of what counts messages: `max_messages`,
-`max_chunks` and each `reliable_window`. The rest is for what the application sends
-whatever the budget says, such as state updates. The next messages are taken to be as long
-as those that earlier offers were used for, or where sizes vary, as the short ones. An
-application that goes over to much shorter ones at once, or sends a great many of them after
-a pause, can still be refused, the first time.
+```c
+weir_msg m = {.mode = WEIR_RELIABLE_ORDERED, .lane = 1};
+weir_budget b;
+weir_budget_get(c, now, &m, len, &b);
+if (b.safe_bytes + b.probe_bytes >= len) weir_send(c, &m, data, len);
+```
+
+Overhead is already taken off and what is queued but unsent is not offered twice. What goes
+out beyond the offer comes off the next ones, up to fifty milliseconds of the safe rate. The
+offer closes while more is in flight than the safe rate accounts for, so it stops soon after
+the acks do. The transport drops nothing: data beyond the budget queues and leaves in
+`pacing_quantum_us` bursts, at up to a quarter more than safe and probe allow, so that an
+offer is used up before the next. Only an application that keeps to the budget stays within
+`max_rate_bps` on average. Acks, probes and CLOSE are never held.
+
+`weir_send` takes what the budget covers. A message holds its bytes of the send buffer until
+it is acknowledged, or lost if nothing resends it. The budget fills three quarters of
+`send_bytes`, and seven eighths of what counts messages: `max_messages`, `max_chunks` and the
+`reliable_window` of its lane and mode. The rest is for what the application sends whatever
+the budget says, such as state updates.
+
+A message of any length gets its turn. One that is longer than what the rate lets through in
+fifty milliseconds is offered whole once half of that has gathered, and all of it comes off the
+next offers. One that needs more than the shares above is offered when nothing else is there.
 
 Bulk data over a path that loses packets needs room for the few round trips a resend can
 take: `send_bytes` for the bytes sent meanwhile, and `reliable_window` for the messages,
@@ -170,8 +181,8 @@ retransmissions, headers and tags, acks, pings and padding.
 transport, one instance per receiver. The application registers opaque ids with a
 priority (its own scoring: relevance, importance, area of interest) and a cost estimate;
 each tick `weir_sync_pick` accumulates every priority and returns the most overdue ids
-that fit a byte budget, which is what `weir_budget_get` just said. Picked ids start again
-from zero, so nothing starves. The module knows nothing about what an id is.
+that fit a byte budget: what `weir_budget_get` says to the messages they will go in. Picked
+ids start again from zero, so nothing starves. The module knows nothing about what an id is.
 
 ## Runtime
 
