@@ -260,6 +260,34 @@ static void test_udp_survives_a_peer_that_left(void)
     weir_rt_close(b);
 }
 
+/* What the link does not carry whole is refused and not cut into pieces, or mtu probes would prove nothing. The v4
+ * address is for documentation: nobody is there. */
+static void test_udp_never_fragments(void)
+{
+    static const uint8_t big[65507] = {0}; /* the most that UDP over v4 takes */
+    static const char *const pairs[][2] = {
+        {"0.0.0.0:0", "192.0.2.1:9"},
+#ifndef __FreeBSD__ /* which has no way to ask for it */
+        {"[::]:0", "192.0.2.1:9"},
+#endif
+#ifndef _WIN32 /* whose loopback has no limit */
+        {"[::]:0", "[::1]:9"},
+#endif
+    };
+    size_t i;
+    int r;
+    for (i = 0; i < sizeof pairs / sizeof pairs[0]; i++) {
+        weir_rt *t = udp_on(pairs[i][0], 0);
+        uint8_t to[WEIR_ADDR_MAX];
+        size_t len = weir_rt_addr_parse(pairs[i][1], to, sizeof to);
+        CHECK(t != NULL);
+        r = weir_rt_send(t, big, sizeof big, to, len, WEIR_ECN_NONE);
+        if (r == 0) fprintf(stderr, "%u bytes left %s for %s\n", (unsigned)sizeof big, pairs[i][0], pairs[i][1]);
+        CHECK_EQ(r, -1);
+        weir_rt_close(t);
+    }
+}
+
 /* One that the system refuses, for its length as with an mtu probe or for its address, takes no other with it. */
 static void test_udp_batch_loses_only_the_refused(void)
 {
@@ -1143,6 +1171,7 @@ int main(void)
     test_udp_survives_a_long_datagram();
     test_udp_empty_datagram_hides_nothing();
     test_udp_survives_a_peer_that_left();
+    test_udp_never_fragments();
     test_udp_batch_loses_only_the_refused();
     test_udp_handshake();
     test_client_pump_goes_past_the_refused();

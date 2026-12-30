@@ -8,6 +8,41 @@
 #include <netinet/udp.h>
 #endif
 
+/* Oversized datagrams must vanish, not fragment, or mtu probes would prove nothing. On a dual-stack socket the v4
+ * option is for the v4 peers. Apple refuses it there, and the v6 one covers them; FreeBSD refuses it too, and has
+ * nothing for them. */
+static void never_fragment(weir_sock fd, bool v6)
+{
+#ifdef __linux__
+    int v4_on = IP_PMTUDISC_DO, v6_on = IPV6_PMTUDISC_DO;
+    setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &v4_on, sizeof v4_on);
+    if (v6) setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &v6_on, sizeof v6_on);
+#else
+    int on = 1;
+#if defined(IP_DONTFRAGMENT) /* Windows */
+    setsockopt(fd, IPPROTO_IP, IP_DONTFRAGMENT, (const char *)&on, sizeof on);
+#elif defined(IP_DONTFRAG)
+    setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &on, sizeof on);
+#endif
+#ifdef IPV6_DONTFRAG
+    if (v6) setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, (const char *)&on, sizeof on);
+#endif
+    (void)on, (void)fd, (void)v6;
+#endif
+}
+
+weir_sock weir_rt_udp_socket(bool v6)
+{
+    int zero = 0;
+    weir_sock fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd == WEIR_BAD_SOCK) return fd;
+    if (v6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&zero, sizeof zero);
+    never_fragment(fd, v6);
+    if (weir_rt_set_nonblocking(fd)) return fd;
+    weir_sock_close(fd);
+    return WEIR_BAD_SOCK;
+}
+
 static int tos_of(const weir_rt *t, uint32_t ecn)
 {
     return (int)(((uint32_t)t->dscp << 2) | (t->ecn ? (ecn & 3u) : 0u));
@@ -280,7 +315,6 @@ weir_rt *weir_rt_udp_open(const weir_rt_udp_config *cfg)
     struct sockaddr_storage ss;
     size_t sl;
     bool v6;
-    int one = 1, zero = 0;
     if (!cfg || weir_rt_platform_init() != 0) return NULL;
     v6 = cfg->bind_len == WEIR_RT_ADDR_V6 && cfg->bind_addr[0] == 6;
     if (!v6 && !(cfg->bind_len == WEIR_RT_ADDR_V4 && cfg->bind_addr[0] == 4)) return NULL;
@@ -292,9 +326,8 @@ weir_rt *weir_rt_udp_open(const weir_rt_udp_config *cfg)
     t->ecn = cfg->ecn != 0;
     t->gso = cfg->gso != 0;
     t->dscp = (uint8_t)(cfg->dscp & 63u);
-    t->fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    t->fd = weir_rt_udp_socket(v6);
     if (t->fd == WEIR_BAD_SOCK) goto fail;
-    if (v6) setsockopt(t->fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&zero, sizeof zero);
     if (cfg->recv_buffer) {
         int v = (int)cfg->recv_buffer;
         setsockopt(t->fd, SOL_SOCKET, SO_RCVBUF, (const char *)&v, sizeof v);
@@ -308,35 +341,20 @@ weir_rt *weir_rt_udp_open(const weir_rt_udp_config *cfg)
         if (v6) setsockopt(t->fd, IPPROTO_IPV6, IPV6_TCLASS, (const char *)&tos, sizeof tos);
         setsockopt(t->fd, IPPROTO_IP, IP_TOS, (const char *)&tos, sizeof tos); /* v4 peers of a dual-stack socket */
     }
-    /* Oversized datagrams must vanish, not fragment, or mtu probes would prove nothing. */
-#if defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DO)
-    {
-        int df = IP_PMTUDISC_DO;
-        setsockopt(t->fd, IPPROTO_IP, IP_MTU_DISCOVER, &df, sizeof df);
-#if defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_DO)
-        if (v6) {
-            int df6 = IPV6_PMTUDISC_DO;
-            setsockopt(t->fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &df6, sizeof df6);
-        }
-#endif
-    }
-#elif defined(IP_DONTFRAG)
-    setsockopt(t->fd, IPPROTO_IP, IP_DONTFRAG, (const char *)&one, sizeof one);
-#endif
 #ifndef _WIN32
     if (t->ecn) { /* read marks back; absent on platforms without the option */
+        int one = 1;
 #ifdef IP_RECVTOS
         setsockopt(t->fd, IPPROTO_IP, IP_RECVTOS, &one, sizeof one);
 #endif
 #ifdef IPV6_RECVTCLASS
         if (v6) setsockopt(t->fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &one, sizeof one);
 #endif
+        (void)one;
     }
 #endif
-    (void)one;
     sl = weir_rt_to_sockaddr(cfg->bind_addr, cfg->bind_len, v6, &ss);
     if (sl == 0 || bind(t->fd, (struct sockaddr *)&ss, (weir_socklen)sl) != 0) goto fail;
-    if (!weir_rt_set_nonblocking(t->fd)) goto fail;
     return t;
 fail:
     t->error = weir_sock_errno();

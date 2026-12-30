@@ -258,7 +258,7 @@ again, riding on traffic, never waking an idle connection. After a second timeou
 the probes are no larger than `mtu`, so a connection with nothing but large datagrams on
 the way learns of their loss too. Datagrams up to `max_mtu` are
 accepted; the runtime sets don't-fragment so that oversized probes vanish instead of being
-split.
+split. FreeBSD has no way to ask that for the v4 peers of a dual-stack socket.
 
 ## Key rotation and send aggregation
 

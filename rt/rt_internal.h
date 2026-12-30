@@ -5,6 +5,9 @@
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE /* clock_gettime, getrandom, MSG_NOSIGNAL with -std=c99 */
 #endif
+#ifdef __APPLE__
+#define __APPLE_USE_RFC_3542 /* IPV6_DONTFRAG */
+#endif
 
 #include <stdbool.h>
 #include <stdlib.h>
@@ -89,7 +92,9 @@ void *weir_rt_open_private(const char *path);
 
 bool weir_rt_set_nonblocking(weir_sock fd);
 bool weir_rt_would_block(int err);
-/* One datagram off a UDP socket: its length, 0 when nothing waits, -1 on an error of the socket (weir_sock_errno). */
+/* A UDP socket, not bound yet: dual stack for v6, non-blocking, and it never fragments. */
+weir_sock weir_rt_udp_socket(bool v6);
+/* One datagram off it: its length, 0 when nothing waits, -1 on an error of the socket (weir_sock_errno). */
 int weir_rt_udp_take(weir_sock fd, void *buf, size_t cap, struct sockaddr_storage *from, weir_socklen *from_len,
                      uint32_t *ecn);
 #ifndef _WIN32

@@ -738,8 +738,8 @@ weir_rt *weir_rt_wt_connect(const uint8_t *addr, size_t addr_len, const char *ho
     if (!ep) return NULL;
     strcpy(ep->host, host);
     strcpy(ep->wpath, path);
-    ep->t.fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (ep->t.fd == WEIR_BAD_SOCK || !weir_rt_set_nonblocking(ep->t.fd)) goto fail;
+    ep->t.fd = weir_rt_udp_socket(v6);
+    if (ep->t.fd == WEIR_BAD_SOCK) goto fail;
     memcpy(&ep->remote, &ss, sl);
     ep->remote_len = (socklen_t)sl;
     if (connect(ep->t.fd, (struct sockaddr *)&ss, (weir_socklen)sl) != 0) goto fail; /* fixes the local address */
@@ -787,18 +787,15 @@ weir_rt_wt_listener *weir_rt_wt_listen(const uint8_t *addr, size_t addr_len, con
     wt_listener *l;
     struct sockaddr_storage ss;
     size_t sl;
-    int zero = 0;
     if (!addr || !cert_pem || !key_pem || weir_rt_platform_init() != 0) return NULL;
     l = (wt_listener *)calloc(1, sizeof *l);
     if (!l) return NULL;
     l->v6 = addr_len == WEIR_RT_ADDR_V6;
     l->mtu = mtu == 0 || mtu > WT_MTU_MAX ? WT_MTU_MAX : mtu;
-    l->fd = socket(l->v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    l->fd = weir_rt_udp_socket(l->v6);
     if (l->fd == WEIR_BAD_SOCK) goto fail;
-    if (l->v6) setsockopt(l->fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&zero, sizeof zero);
     sl = weir_rt_to_sockaddr(addr, addr_len, l->v6, &ss);
     if (sl == 0 || bind(l->fd, (struct sockaddr *)&ss, (weir_socklen)sl) != 0) goto fail;
-    if (!weir_rt_set_nonblocking(l->fd)) goto fail;
     l->local_len = sizeof l->local;
     if (getsockname(l->fd, (struct sockaddr *)&l->local, &l->local_len) != 0) goto fail;
     if (weir_rt_random(l->static_secret, sizeof l->static_secret) != 0) goto fail;
