@@ -155,8 +155,15 @@ static inline void weir_st64(uint8_t *p, uint64_t v)
 #define WEIR_TOK_C2S 12
 #define WEIR_TOK_S2C 44
 #define WEIR_TOK_CORE 76
-/* Cookie: client_id, c2s, s2c, user data, addr_len, addr, issued_us, token_mac, token_expire_s */
-#define WEIR_COOKIE_PLAIN (8 + 32 + 32 + WEIR_USER_DATA + 1 + WEIR_ADDR_MAX + 8 + 8 + 8)
+/* Cookie: client_id u64 | c2s 32 | s2c 32 | user data 64 | addr_len u8 | addr 32 | issued_us u64 | token's tag u64 */
+#define WEIR_CK_C2S 8
+#define WEIR_CK_S2C 40
+#define WEIR_CK_USER 72
+#define WEIR_CK_ADDR_LEN 136
+#define WEIR_CK_ADDR 137
+#define WEIR_CK_ISSUED 169
+#define WEIR_CK_TOKEN 177
+#define WEIR_COOKIE_PLAIN 185
 #define WEIR_ACCEPT_BODY (1 + 4 + 1 + WEIR_CID_MAX + 2 + WEIR_TOKEN_SIZE + 4) /* ... and the server's credit */
 #define WEIR_CREDIT_BODY 4 /* the client's credit, in the response */
 #define WEIR_COOKIE_SIZE (8 + WEIR_COOKIE_PLAIN + 16)

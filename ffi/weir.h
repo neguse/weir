@@ -345,9 +345,10 @@ enum weir_ecn { WEIR_ECN_NONE = 0, WEIR_ECN_ECT1 = 1, WEIR_ECN_ECT0 = 2, WEIR_EC
 /* ---- connect tokens ----
  * The token issuer (a backend the server trusts) and the server share server_key. A token
  * carries fresh keys for one connection; the private part only the server can read. The
- * client hands the whole token to weir_client_init. expire_s is Unix time. random is 88
- * bytes: two keys and a nonce, drawn by the issuer. Returns WEIR_TOKEN_SIZE, or 0 if out is
- * too small. */
+ * client hands the whole token to weir_client_init. A server takes it once, until expire_s,
+ * which is Unix time. It does not know what another server took, or itself before a restart,
+ * so let a token expire soon. random is 88 bytes: two keys and a nonce, drawn by the issuer.
+ * Returns WEIR_TOKEN_SIZE, or 0 if out is too small. */
 WEIR_API size_t weir_token_write(uint8_t *out, size_t cap, const uint8_t *server_key, uint32_t version,
                                  uint64_t expire_s, uint64_t client_id, const uint8_t *user_data,
                                  const uint8_t *random);
