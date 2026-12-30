@@ -12,6 +12,7 @@
 #define TICK_US 1000
 #define FRAME_US 16000
 #define DELAY_US 10000
+#define MOVE_US 400000 /* from one radio network to another */
 #define LINK_BPS 10000000u
 #define RUN_US 12000000u
 #define MSG_BYTES 1000
@@ -32,6 +33,7 @@ typedef struct path {
     uint32_t outage_every;   /* the same in us, but all that is sent meanwhile is lost */
     uint32_t outage_us;
     uint32_t outage_spares;  /* permille of that, which gets through after all */
+    uint32_t later_delay_us; /* one way from the middle third on, which begins with an outage; 0: as before */
     uint64_t middle_bps;     /* the bandwidth in the middle third, and in the last; 0: as before */
     uint64_t last_bps;
     uint32_t other_window; /* packets someone else keeps in flight, from the middle third on */
@@ -192,6 +194,10 @@ static result run(const char *name, const path *p, const app *a)
         if (p->outage_every)
             line.cfg.loss_permille =
                 now % p->outage_every + p->outage_us >= p->outage_every ? 1000 - p->outage_spares : 0;
+        if (p->later_delay_us && now > run_us / 3) {
+            line.cfg.loss_permille = now > run_us / 3 + MOVE_US ? 0 : 1000;
+            line.cfg.delay_us = back.cfg.delay_us = p->later_delay_us;
+        }
         /* someone else: a fixed window, one more packet for each that is through or lost */
         for (; other_n > 0 && other_due[other_head] <= now; other_n--)
             other_head = (other_head + 1) % SIM_LINK_CAPACITY;
@@ -425,6 +431,19 @@ static void test_the_budget_returns_when_the_path_does(void)
     CHECK(r.safe_max_bps >= LINK_BPS / 2);
 }
 
+/* All that is sent in a frame may be acknowledged before the next one. The delay is judged all the same. */
+static void test_a_delay_that_stays_costs_no_budget(void)
+{
+    static const path moved = {.queue_ms = 200, .later_delay_us = 4 * DELAY_US};
+    static const path narrower = {.queue_ms = 200, .middle_bps = LINK_BPS / 5, .last_bps = LINK_BPS / 5};
+    app slow = bulk;
+    result r = run("out of reach, then farther, bulk", &moved, &bulk);
+    CHECK(r.got_bps >= LINK_BPS * 3 / 4);
+    slow.frame_us = 50000;
+    r = run("five times narrower, 20 fps, bulk", &narrower, &slow);
+    CHECK(r.got_bps >= LINK_BPS / 5 * 3 / 4);
+}
+
 /* run() looks at that on every path. On these, what waits for a late resend uses up one thing
  * after the other: bytes, the reliable window, messages, chunks. */
 static void test_nothing_within_the_budget_is_refused(void)
@@ -507,6 +526,7 @@ int main(void)
     test_a_shallow_queue_bounds_the_budget();
     test_a_path_that_stops_losing_is_not_taken_for_lossy();
     test_the_budget_returns_when_the_path_does();
+    test_a_delay_that_stays_costs_no_budget();
     test_nothing_within_the_budget_is_refused();
     test_a_few_tiny_messages_do_not_close_the_budget();
     test_reading_the_budget_changes_nothing_sent();

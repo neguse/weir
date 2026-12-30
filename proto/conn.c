@@ -1401,8 +1401,8 @@ static void delay_sample(weir_conn *c, uint64_t pn, uint64_t rtt, uint64_t now)
         c->trial = TRIAL_DELAY;
         c->late_n = 0;
     }
-    if (c->late_n == 0 || c->inflight_ae == 0) {
-        c->late_n = c->inflight_ae > 0; /* with nothing out there is nothing left to judge by */
+    if (c->late_n == 0) {
+        c->late_n = 1;
         c->late_pn = c->next_pn;
         c->late_since = now;
         c->late_sent = c->sent_bytes;
