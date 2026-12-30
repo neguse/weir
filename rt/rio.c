@@ -1,8 +1,9 @@
 /* Windows registered I/O for a UDP transport: buffers registered once, receives kept
  * posted on a request queue, completions dequeued in batches without a system call per
- * datagram. Compiled on every platform; opens only on Windows 8 or later with the RIO
- * extension present, and returns NULL elsewhere so the plain path stays in use. Built
- * and checked for compilation with mingw-w64; wine has no RIO, so it has not run. */
+ * datagram. It opens nowhere so far, and the plain path stays in use. Windows 8 and later
+ * have the extension, but no request queue for a socket that was made without
+ * WSA_FLAG_REGISTERED_IO, and with it the socket refuses sendto, recvfrom, WSAPoll and
+ * non-blocking mode: this needs a socket of its own, not that of a weir_rt. */
 #include "rt_internal.h"
 
 #if defined(_WIN32) && (_WIN32_WINNT >= 0x0602)

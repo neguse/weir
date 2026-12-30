@@ -85,9 +85,9 @@ WEIR_API size_t weir_rt_uring_send_batch(weir_rt_uring *u, const uint8_t *bufs, 
                                          const uint8_t *addrs, const size_t *addr_lens, size_t count);
 
 /* ---- registered I/O (Windows 8+) ----
- * The Windows counterpart of the ring above: NULL where the RIO extension is absent
- * (older Windows, wine, every other platform). Written against the documented API and
- * built with mingw-w64; it has not run here, so treat it as a shape to validate. */
+ * The Windows counterpart of the ring above, and so far only its shape: it opens nowhere, and
+ * NULL is always the answer. Windows gives registered I/O to sockets that were made for it, and
+ * those refuse the ordinary calls that a weir_rt makes. */
 typedef struct weir_rt_rio weir_rt_rio;
 WEIR_API weir_rt_rio *weir_rt_rio_open(weir_rt *udp, uint32_t entries);
 WEIR_API void weir_rt_rio_close(weir_rt_rio *r);

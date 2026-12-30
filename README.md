@@ -238,8 +238,8 @@ datagrams into a fresh connection at their recorded times, so the receive side o
 session, decryption included, runs again. `weir_rec_open` records a whole session at the
 API instead, sends included, and `weir_replay` runs it again on a fresh connection and
 compares every datagram and event that comes out, byte for byte. `weir_rt_rio_open` is
-the Windows registered I/O counterpart of the ring; it is built with mingw-w64 but has
-not run here (wine has no RIO).
+to be the Windows registered I/O counterpart of the ring, and does not open yet: Windows gives
+registered I/O only to a socket that was made for it, and a transport's is not.
 Linux and FreeBSD are tested (FreeBSD in a VM); the Windows path compiles against the same
 sources and runs under wine.
 
