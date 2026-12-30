@@ -267,9 +267,7 @@ static void test_udp_never_fragments(void)
     static const uint8_t big[65507] = {0}; /* the most that UDP over v4 takes */
     static const char *const pairs[][2] = {
         {"0.0.0.0:0", "192.0.2.1:9"},
-#ifndef __FreeBSD__ /* which has no way to ask for it */
         {"[::]:0", "192.0.2.1:9"},
-#endif
 #ifndef _WIN32 /* whose loopback has no limit */
         {"[::]:0", "[::1]:9"},
 #endif

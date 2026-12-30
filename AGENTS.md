@@ -51,10 +51,9 @@ cmake -S . -B build-mingw -G Ninja -DCMAKE_TOOLCHAIN_FILE=<mingw toolchain> -DCM
 ```
 
 - 完了条件は 3 つのビルドで ctest 全通過（release は dotnet のループバックと Unity 相当コンパイルを含む）。`weir_recv` に届く経路を触ったら `fuzz_recv`、ハンドシェイクを触ったら `fuzz_server`、WebSocket や pcap-ng の読み戻しを触ったらそれぞれの fuzz も 60 s 通す
-- push と PR のたびに、CI（`.github/workflows/ci.yml`）が Linux（x64 と ARM）の 3 つのビルド、macOS の sanitizer 版と release、Windows の MSVC の release、fuzz の 4 本を各 60 s、Chrome headless、`NativeImports.cs` が生成したままかを見る。test_rt が skipped と出したら落ちる。CI が見ないのは、FreeBSD、mingw-w64 + wine、Unity のプレイヤー、test_loss の統計の比較
+- push と PR のたびに、CI（`.github/workflows/ci.yml`）が Linux（x64 と ARM）の 3 つのビルド、macOS の sanitizer 版と release、Windows の MSVC の release、fuzz の 4 本を各 60 s、Chrome headless、`NativeImports.cs` が生成したままかを見る。test_rt が skipped と出したら落ちる。CI が見ないのは、mingw-w64 + wine、Unity のプレイヤー、test_loss の統計の比較
 - `rt/` を触ったら mingw-w64 でクロスビルドし wine でテストを回す（toolchain ファイルは `CMAKE_SYSTEM_NAME Windows` と `x86_64-w64-mingw32-gcc` の 2 行）
 - WebTransport のテストは、`libngtcp2 libngtcp2_crypto_ossl libnghttp3 libssl` が pkg-config で見えるか、`WEIR_WT_LIBS` を渡した環境でだけ実体で走る（なければ test_rt が skipped と出す）。`rt/webtransport.c` か `rt/wt_tls*` を触ったら実体で走る環境で通し、`cmake --build build-release --target wt_echo && tests/wt_browser.sh build-release` で Chrome headless からも開けることを見る
-- `rt/udp.c` を触ったら FreeBSD でも test_rt を回す（qemu の公式 VM イメージで十分。IPv4 の ECN の cmsg 型が Linux と違う）
 - `dotnet/` を触ったら `tests/unity_player.sh` で Unity の Linux プレイヤー（Mono、`il2cpp` を付ければ IL2CPP）を組んで実行する。Unity は `UNITY` 環境変数か `~/Unity/Hub/Editor/*/Editor/Unity` から探す
 - C# は .NET（LibraryImport）と Unity（DllImport、Marshal）の両方でコンパイルできる形を保つ。C# 9 と netstandard 2.1 に収まらない構文（file-scoped namespace、暗黙 using、NativeMemory）は使わない
 - `freestanding` テストの出力に memcpy / memmove / memset / memcmp 以外が出たら失敗

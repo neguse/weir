@@ -241,8 +241,7 @@ API instead, sends included, and `weir_replay` runs it again on a fresh connecti
 compares every datagram and event that comes out, byte for byte. `weir_rt_rio_open` is
 to be the Windows registered I/O counterpart of the ring, and does not open yet: Windows gives
 registered I/O only to a socket that was made for it, and a transport's is not.
-Every push is tested on Linux (x86-64 and ARM), macOS (ARM) and Windows; FreeBSD has been, in
-a VM.
+Every push is tested on Linux (x86-64 and ARM), macOS (ARM) and Windows.
 
 ## Path MTU
 
@@ -259,7 +258,7 @@ again, riding on traffic, never waking an idle connection. After a second timeou
 the probes are no larger than `mtu`, so a connection with nothing but large datagrams on
 the way learns of their loss too. Datagrams up to `max_mtu` are
 accepted; the runtime sets don't-fragment so that oversized probes vanish instead of being
-split. FreeBSD has no way to ask that for the v4 peers of a dual-stack socket.
+split.
 
 ## Key rotation and send aggregation
 

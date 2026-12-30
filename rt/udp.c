@@ -9,8 +9,7 @@
 #endif
 
 /* Oversized datagrams must vanish, not fragment, or mtu probes would prove nothing. On a dual-stack socket the v4
- * option is for the v4 peers. Apple refuses it there, and the v6 one covers them; FreeBSD refuses it too, and has
- * nothing for them. */
+ * option is for the v4 peers. Apple refuses it there, and the v6 one covers them. */
 static void never_fragment(weir_sock fd, bool v6)
 {
 #ifdef __linux__
@@ -78,8 +77,8 @@ static int udp_send(weir_rt *t, const void *data, size_t len, const uint8_t *add
 }
 
 #ifndef _WIN32
-/* The received TOS arrives as IP_TOS (int) on Linux and as IP_RECVTOS (one byte) on the
- * BSDs and Apple; IPv6 is IPV6_TCLASS everywhere. */
+/* The received TOS arrives as IP_TOS (int) on Linux and as IP_RECVTOS (one byte) on Apple;
+ * IPv6 is IPV6_TCLASS everywhere. */
 uint32_t weir_rt_ecn_of(struct msghdr *msg)
 {
     struct cmsghdr *c;
