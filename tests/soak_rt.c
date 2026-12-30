@@ -76,8 +76,10 @@ int main(int argc, char **argv)
             size_t k, m;
             weir_rt_server_pump(sv, t, now, weir_rt_wall_s());
             m = weir_server_poll(sv, ev, 8);
-            for (k = 0; k < m; k++)
+            for (k = 0; k < m; k++) {
                 printf("server: client %u %s\n", ev[k].client, ev[k].type == WEIR_SV_CONNECTED ? "connected" : "gone");
+                if (ev[k].type == WEIR_SV_DISCONNECTED) weir_server_release(sv, ev[k].client);
+            }
             for (client = 0; client < cfg.max_clients; client++) {
                 weir_conn *c = weir_server_conn(sv, client);
                 weir_event evs[64];
@@ -129,6 +131,7 @@ int main(int argc, char **argv)
     } else {
         weir_client_config cfg;
         weir_client *cl;
+        void *mem;
         size_t n;
         uint64_t got_state = 0, got_bulk = 0, bulk_bytes = 0, state_gap_max = 0, last_state = 0;
         if (peer_len == 0) {
@@ -142,8 +145,9 @@ int main(int argc, char **argv)
         cfg.conn.lane_priority[1] = 1;
         weir_token_write(token, sizeof token, server_key, 0, weir_rt_wall_s() + 60, 1, user, random);
         n = weir_client_size(&cfg);
+        mem = alloc16(n, &raw);
         weir_rt_random(random, sizeof random);
-        cl = weir_client_init(alloc16(n, &raw), n, &cfg, token, sizeof token, random, now);
+        cl = weir_client_init(mem, n, &cfg, token, sizeof token, random, now);
         while (now < start + (uint64_t)seconds * 1000000) {
             weir_event evs[64];
             size_t k, m;
@@ -160,6 +164,16 @@ int main(int argc, char **argv)
                     bulk_bytes += evs[k].length;
                 }
             }
+            if (weir_client_state(cl) == WEIR_CLIENT_DENIED) {
+                fprintf(stderr, "denied, reason %u\n", weir_client_deny_reason(cl));
+                return 1;
+            }
+            if (weir_client_state(cl) > WEIR_CLIENT_CONNECTED) { /* over, for a new address or else: come back */
+                printf("client: state=%u after %llu ms, connecting again\n", weir_client_state(cl),
+                       (unsigned long long)(now - start) / 1000);
+                weir_rt_random(random, sizeof random);
+                cl = weir_client_init(mem, n, &cfg, token, sizeof token, random, now);
+            }
             nap_ms(1);
             now = weir_rt_now_us();
         }
@@ -169,13 +183,13 @@ int main(int argc, char **argv)
             weir_stats_get(weir_client_conn(cl), &st);
             weir_signals_get(weir_client_conn(cl), &sg);
             printf("client: state=%u state_msgs=%llu max_gap=%llums bulk_msgs=%llu bulk=%llu bytes (%llu kbps) "
-                   "received=%llu dropped=%llu refused=%llu srtt=%llums mtu=%u keepalive=%ums\n",
+                   "received=%llu dropped=%llu refused=%llu srtt=%llums mtu=%u\n",
                    weir_client_state(cl), (unsigned long long)got_state, (unsigned long long)state_gap_max / 1000,
                    (unsigned long long)got_bulk, (unsigned long long)bulk_bytes,
                    (unsigned long long)(bulk_bytes * 8 / (uint64_t)(seconds > 1 ? seconds - 1 : 1) / 1000),
                    (unsigned long long)st.packets_received, (unsigned long long)st.packets_dropped,
                    (unsigned long long)st.packets_refused, (unsigned long long)st.smoothed_rtt_us / 1000,
-                   st.mtu_in_use, st.keepalive_interval_us / 1000);
+                   st.mtu_in_use);
         }
         weir_client_close(cl);
         weir_rt_client_pump(cl, t, peer, peer_len, now);

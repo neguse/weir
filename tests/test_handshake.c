@@ -1,4 +1,4 @@
-/* Handshake, tokens, keys, coming back, rebind and close between weir_client and weir_server
+/* Handshake, tokens, keys, coming back, changes of address and close between weir_client and weir_server
  * over a direct link whose datagrams can be dropped one at a time. */
 #include <stdlib.h>
 #include <string.h>
@@ -60,7 +60,6 @@ static void client_open_holding(world *w, int i, const uint8_t *tok, uint32_t ve
     cfg.conn.mtu = MTU;
     cfg.conn.peer_timeout_us = 3000000;
     cfg.conn.keepalive_us = 200000;
-    cfg.conn.keepalive_max_us = 2000000;
     cfg.conn.recv_bytes = recv_bytes;
     cfg.conn.lane_count = 2;
     cfg.version = version;
@@ -920,131 +919,87 @@ static int client_is_at(const world *w, uint32_t client, const uint8_t *addr)
     return a != NULL && alen == 4 && memcmp(a, addr, 4) == 0;
 }
 
-/* The client's next datagram, as the server gets it from addr. Returns the length of what the server answers. */
-static size_t to_server(world *w, const uint8_t *addr, uint8_t *reply)
+/* The server goes on sending to the address where the client connected. When what the client sends comes from another
+ * one, it arrives, and the client soon hears that the connection is over, whether it has a lot to say or only its
+ * keepalives. It comes back from there with the token that it has. */
+static void test_a_new_address_ends_the_connection(void)
 {
-    uint8_t buf[MTU];
-    size_t rn, n;
-    while ((n = weir_client_emit(w->cl[0], buf, sizeof buf, w->now)) == 0) {
-        CHECK(weir_client_next_timeout(w->cl[0]) < w->now + 10000000);
-        w->now = weir_client_next_timeout(w->cl[0]);
+    int busy;
+    for (busy = 0; busy < 2; busy++) {
+        world w;
+        uint8_t tok[WEIR_TOKEN_SIZE], before[4];
+        weir_server_event ev[4];
+        weir_event last;
+        uint32_t client = world_open_connected(&w, 5001);
+        uint64_t start = w.now;
+        int unread = 0;
+        memcpy(before, w.addr[0], 4);
+        w.addr[0][3] = 99;
+        while (weir_client_state(w.cl[0]) == WEIR_CLIENT_CONNECTED && w.now < start + 1000000) {
+            CHECK_EQ(unread, 0);
+            if (busy) CHECK_EQ(send_text(weir_client_conn(w.cl[0]), "moved"), WEIR_OK);
+            CHECK_EQ(send_text(weir_server_conn(w.sv, client), "news"), WEIR_OK);
+            run(&w, 10000);
+            CHECK(client_is_at(&w, client, before));
+            unread = busy && !got_text(weir_server_conn(w.sv, client), "moved");
+        }
+        CHECK(w.now <= start + (busy ? 100000 : 300000)); /* the keepalive is due after 200 ms */
+        CHECK_EQ(weir_client_state(w.cl[0]), WEIR_CLIENT_CLOSED);
+        CHECK_EQ(weir_client_next_timeout(w.cl[0]), WEIR_NO_TIME);
+        last.type = 0;
+        while (weir_poll(weir_client_conn(w.cl[0]), &last, 1) == 1) CHECK(last.type != WEIR_EV_MESSAGE);
+        CHECK_EQ(last.type, WEIR_EV_MOVED);
+        client_close_mem(&w, 0);
+        issue_token(tok, 5001, 1700000030, VERSION, 1);
+        client_open(&w, 0, tok, VERSION);
+        w.addr[0][3] = 99;
+        CHECK(connect_within(&w, 0, 1000000));
+        CHECK_EQ(weir_server_poll(w.sv, ev, 4), 2);
+        CHECK_EQ(ev[0].type, WEIR_SV_DISCONNECTED);
+        CHECK_EQ(ev[0].client, client);
+        CHECK_EQ(ev[0].reason, WEIR_DC_REPLACED);
+        CHECK_EQ(ev[1].type, WEIR_SV_CONNECTED);
+        CHECK(client_is_at(&w, ev[1].client, w.addr[0]));
+        world_close(&w);
     }
-    CHECK_EQ(weir_server_recv(w->sv, buf, n, addr, 4, w->now, w->wall_s, reply, MTU, &rn), WEIR_OK);
-    CHECK(rn < 32);
-    return rn;
 }
 
-/* When its NAT gives the client another address, or an earlier one again, the server follows and tells it. */
-static void test_rebind(void)
-{
-    static const uint8_t nat[3] = {0x77, 0x10, 0x77};
-    world w;
-    weir_stats st;
-    uint32_t client = world_open_connected(&w, 5001);
-    int i;
-    for (i = 0; i < 3; i++) {
-        memset(w.addr[0], nat[i], 4);
-        CHECK_EQ(send_text(weir_client_conn(w.cl[0]), "moved"), WEIR_OK);
-        run(&w, 100000);
-        CHECK(client_is_at(&w, client, w.addr[0]));
-        CHECK(got_text(weir_server_conn(w.sv, client), "moved"));
-        CHECK_EQ(send_text(weir_server_conn(w.sv, client), "reply"), WEIR_OK);
-        run(&w, 100000);
-        CHECK(got_text(weir_client_conn(w.cl[0]), "reply"));
-        weir_stats_get(weir_client_conn(w.cl[0]), &st);
-        CHECK_EQ(st.rebinds, i + 1); /* so that it shortens its keepalives */
-    }
-    CHECK(st.keepalive_interval_us < 2000000);
-    world_close(&w);
-}
-
-/* Whoever sees a client's datagrams can send them on from an address of their choice. The address gets a short question
- * for each, and for the client nothing changes. */
-static void test_a_copied_datagram_moves_nobody(void)
+/* Whoever sees a client's datagrams can send them on from elsewhere, and what the server answers there on to the
+ * client. The client hears from the server all the same, and nothing ends. */
+static void test_a_copied_datagram_ends_nothing(void)
 {
     static const uint8_t elsewhere[4] = {9, 9, 9, 9};
-    world w;
-    uint8_t reply[MTU];
-    weir_stats st;
-    uint32_t client = world_open_connected(&w, 5002);
-    int i, got = 0;
-    for (i = 0; i < 100; i++) {
-        CHECK_EQ(send_text(weir_client_conn(w.cl[0]), "up"), WEIR_OK);
-        CHECK_EQ(send_text(weir_server_conn(w.sv, client), "down"), WEIR_OK);
-        CHECK(to_server(&w, elsewhere, reply) > 0); /* the copy arrives, the datagram itself does not */
-        run(&w, 10000);
-        got += got_text(weir_client_conn(w.cl[0]), "down");
+    int busy;
+    for (busy = 0; busy < 2; busy++) {
+        world w;
+        uint8_t buf[MTU], reply[MTU], to[WEIR_ADDR_MAX];
+        uint32_t client = world_open_connected(&w, 5002), who;
+        size_t n, rn;
+        int i, told = 0, got = 0;
+        for (i = 0; i < 500; i++) {
+            w.now += 10000;
+            if (busy) {
+                CHECK_EQ(send_text(weir_client_conn(w.cl[0]), "up"), WEIR_OK);
+                CHECK_EQ(send_text(weir_server_conn(w.sv, client), "down"), WEIR_OK);
+            }
+            while ((n = weir_client_emit(w.cl[0], buf, sizeof buf, w.now)) > 0) {
+                CHECK_EQ(weir_server_recv(w.sv, buf, n, elsewhere, 4, w.now, w.wall_s, reply, MTU, &rn), WEIR_OK);
+                CHECK(rn > 0 && rn < 32);
+                CHECK_EQ(weir_client_recv(w.cl[0], reply, rn, w.now), WEIR_OK);
+                told++;
+            }
+            while ((n = weir_server_emit(w.sv, buf, sizeof buf, to, &rn, &who, w.now)) > 0) {
+                CHECK(rn == 4 && memcmp(to, w.addr[0], 4) == 0);
+                CHECK_EQ(weir_client_recv(w.cl[0], buf, n, w.now), WEIR_OK);
+            }
+            got += got_text(weir_client_conn(w.cl[0]), "down");
+            got_text(weir_server_conn(w.sv, client), "up");
+        }
+        CHECK(told >= 20);
+        CHECK_EQ(weir_client_state(w.cl[0]), WEIR_CLIENT_CONNECTED);
+        CHECK_EQ(got, busy ? 500 : 0);
+        world_close(&w);
     }
-    CHECK_EQ(got, 100);
-    CHECK(client_is_at(&w, client, w.addr[0]));
-    weir_stats_get(weir_client_conn(w.cl[0]), &st);
-    CHECK_EQ(st.rebinds, 0);
-    world_close(&w);
-}
-
-/* A client that only listens tells of its new address with a keepalive. The first question is lost, and the first
- * answer: the next keepalive brings another question, and the answer goes again long before one more is due. */
-static void test_rebind_survives_loss(void)
-{
-    world w;
-    uint8_t buf[MTU], reply[MTU];
-    weir_stats st;
-    uint32_t client = world_open_connected(&w, 5003);
-    uint64_t answered;
-    size_t rn = 0;
-    int i;
-    memset(w.addr[0], 0x77, 4);
-    for (i = 0; i < 2; i++) {
-        rn = to_server(&w, w.addr[0], reply);
-        CHECK(rn > 0);
-    }
-    CHECK_EQ(answer_arrives(&w, 0, reply, rn), WEIR_OK);
-    CHECK(weir_client_emit(w.cl[0], buf, sizeof buf, w.now) > 0);
-    CHECK(!client_is_at(&w, client, w.addr[0]));
-    answered = w.now;
-    while (!client_is_at(&w, client, w.addr[0]) && w.now < answered + 1000000) run(&w, 10000);
-    weir_stats_get(weir_client_conn(w.cl[0]), &st);
-    CHECK(w.now < answered + st.keepalive_interval_us / 2);
-    CHECK_EQ(st.rebinds, 1);
-    world_close(&w);
-}
-
-/* An answer counts while the question is fresh: who has left an address cannot point the server at it later. */
-static void test_an_old_answer_moves_nobody(void)
-{
-    static const uint8_t elsewhere[4] = {9, 9, 9, 9};
-    world w;
-    uint8_t question[MTU], reply[MTU];
-    uint32_t client = world_open_connected(&w, 5004);
-    size_t n;
-    CHECK_EQ(send_text(weir_client_conn(w.cl[0]), "out"), WEIR_OK);
-    n = to_server(&w, elsewhere, question);
-    CHECK(n > 0);
-    run(&w, 20000000); /* back home */
-    CHECK_EQ(weir_client_recv(w.cl[0], question, n, w.now), WEIR_OK);
-    n = to_server(&w, elsewhere, reply);
-    CHECK(n > 0);
-    CHECK(client_is_at(&w, client, w.addr[0]));
-    /* the question that came back is a new one */
-    CHECK_EQ(weir_client_recv(w.cl[0], reply, n, w.now), WEIR_OK);
-    CHECK_EQ(to_server(&w, elsewhere, reply), 0);
-    CHECK(client_is_at(&w, client, elsewhere));
-    world_close(&w);
-}
-
-/* What went to the old address goes to the new one after a first timeout, however long the timeouts have become. */
-static void test_what_was_under_way_follows(void)
-{
-    world w;
-    uint32_t client = world_open_connected(&w, 5005);
-    uint64_t start = w.now;
-    memset(w.addr[0], 0x77, 4);
-    CHECK_EQ(send_text(weir_server_conn(w.sv, client), "news"), WEIR_OK);
-    while (!client_is_at(&w, client, w.addr[0]) && w.now < start + 1000000) run(&w, 10000);
-    CHECK(w.now > start + 100000); /* the client had nothing to say before its keepalive */
-    run(&w, 30000);
-    CHECK(got_text(weir_client_conn(w.cl[0]), "news"));
-    world_close(&w);
 }
 
 /* CLOSE from either side ends the connection for both; silence ends it by timeout. */
@@ -1403,11 +1358,8 @@ int main(void)
     test_another_token_replaces_the_first();
     test_an_older_challenge_connects_nobody();
     test_denials();
-    test_rebind();
-    test_a_copied_datagram_moves_nobody();
-    test_rebind_survives_loss();
-    test_an_old_answer_moves_nobody();
-    test_what_was_under_way_follows();
+    test_a_new_address_ends_the_connection();
+    test_a_copied_datagram_ends_nothing();
     test_close_and_timeout();
     test_server_ecn();
     test_handshake_credit();

@@ -39,7 +39,6 @@ namespace Weir
         public uint PtoBackoffMax;
         public uint PeerTimeoutUs;
         public uint KeepaliveUs;
-        public uint KeepaliveMaxUs;
         public uint KeyUpdatePackets;
         public uint SendAggregateUs;
         public ulong InitialRateBps;
@@ -138,8 +137,6 @@ namespace Weir
         public ulong LatestRttUs;
         public uint PtoCount;
         public uint QueuedBytes;
-        public uint KeepaliveIntervalUs;
-        public uint Rebinds;
         public uint MtuInUse;
         public uint MtuProbes;
         public uint KeyUpdates;
@@ -210,6 +207,7 @@ namespace Weir
         Timeout = 4,
         Expired = 5,
         Closed = 6,
+        Moved = 7,
     }
 
     public enum ClientState : uint

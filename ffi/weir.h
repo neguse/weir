@@ -59,8 +59,13 @@ enum weir_event_type {
                             reported once, after which weir_emit sends nothing */
     WEIR_EV_EXPIRED = 5, /* an unreliable message was never sent: its deadline passed or a newer
                             message took its slot */
-    WEIR_EV_CLOSED = 6   /* the peer closed the connection; reported once, after which weir_emit
+    WEIR_EV_CLOSED = 6,  /* the peer closed the connection; reported once, after which weir_emit
                             sends nothing */
+    WEIR_EV_MOVED = 7    /* at the client: its address has changed, because it is on another network
+                            or its NAT forgot it, and the server goes on sending to the old one. It
+                            learns this from the answer to what it sends, if only a keepalive.
+                            Reported once, after which weir_emit sends nothing. The token that made
+                            the connection makes another one */
 };
 
 /* All structs are blittable: fixed-width fields, no pointers. */
@@ -142,10 +147,8 @@ typedef struct weir_config {
                                     while data is outstanding, or while idle with keepalives on (then the
                                     bound is at least three keepalive intervals); 0 disables */
     uint32_t keepalive_us;       /* a PING goes out after this long without sending anything; 0 disables.
-                                    Keeps NAT bindings alive and lets an idle peer's death be noticed */
-    uint32_t keepalive_max_us;   /* when above keepalive_us the interval is learned: it grows by a quarter
-                                    per answered keepalive up to this, and shrinks when the server reports
-                                    that the source address changed (the NAT binding had expired) */
+                                    Lets an idle peer's death be noticed, and keeps a NAT from forgetting
+                                    a client that says little, which would end the connection */
     uint32_t key_update_packets; /* rotate the keys after this many packets sent with one pair; 0 leaves
                                     rotation to weir_conn_rotate_keys */
     uint32_t send_aggregate_us;  /* hold fresh data this long, counted from the first weir_emit that sees
@@ -181,7 +184,7 @@ typedef struct weir_stats {
     uint64_t retransmit_bytes_sent; /* message bytes sent again */
     uint64_t header_bytes_sent;     /* packet headers, frame headers and AEAD tags */
     uint64_t ack_bytes_sent;
-    uint64_t ping_bytes_sent;    /* probes, keepalives, and confirmations of a new address */
+    uint64_t ping_bytes_sent;    /* probes and keepalives */
     uint64_t padding_bytes_sent; /* weir_probe */
     uint64_t bytes_received;
     uint64_t messages_sent;
@@ -191,12 +194,10 @@ typedef struct weir_stats {
     uint64_t min_rtt_us;
     uint64_t latest_rtt_us;
     uint32_t pto_count;
-    uint32_t queued_bytes;          /* message bytes not yet acknowledged */
-    uint32_t keepalive_interval_us; /* the interval in use, after learning */
-    uint32_t rebinds;               /* times the peer saw us at a new address, and asked us to confirm it */
-    uint32_t mtu_in_use;            /* largest datagram the path carried, from mtu up to max_mtu */
-    uint32_t mtu_probes;            /* probe datagrams sent */
-    uint32_t key_updates;           /* key rotations, started here or followed from the peer */
+    uint32_t queued_bytes; /* message bytes not yet acknowledged */
+    uint32_t mtu_in_use;   /* largest datagram the path carried, from mtu up to max_mtu */
+    uint32_t mtu_probes;   /* probe datagrams sent */
+    uint32_t key_updates;  /* key rotations, started here or followed from the peer */
 } weir_stats;
 
 typedef struct weir_conn weir_conn;
@@ -228,8 +229,8 @@ WEIR_API void weir_conn_set_crypto(weir_conn *c, const weir_crypto *crypto);
 
 /* Tells the peer the connection is over: the next three datagrams carry CLOSE, then the
  * connection sends nothing and weir_send returns WEIR_E_CLOSED. When a connection ends,
- * by this, by the peer's CLOSE or by timeout, every message not yet acknowledged is
- * reported WEIR_EV_LOST, so what to send again after reconnecting is exact. */
+ * in this way or in any other, every message not yet acknowledged is reported WEIR_EV_LOST,
+ * so what to send again after reconnecting is exact. */
 WEIR_API void weir_conn_close(weir_conn *c);
 
 /* After the process slept (background, suspend): timers restart from now so the gap is not
@@ -375,7 +376,8 @@ enum weir_client_state {
     WEIR_CLIENT_DENIED = 2,  /* see weir_client_deny_reason */
     WEIR_CLIENT_FAILED = 3,  /* no answer within handshake_timeout_us, or our address changed just as
                                 the connection began */
-    WEIR_CLIENT_CLOSED = 4   /* the connection timed out or was closed by either side */
+    WEIR_CLIENT_CLOSED = 4   /* the connection was closed by either side, or has ended by
+                                WEIR_EV_TIMEOUT or WEIR_EV_MOVED */
 };
 
 enum weir_deny_reason {
@@ -449,9 +451,8 @@ WEIR_API size_t weir_server_size(const weir_server_config *cfg);
 WEIR_API weir_server *weir_server_init(void *mem, size_t mem_len, const weir_server_config *cfg, const uint8_t *seed,
                                        uint64_t now_us);
 /* Feeds one datagram from addr. When *reply_len comes back nonzero, reply (at least
- * conn.mtu bytes) holds an answer to send to addr: a step of the handshake or, when a client's
- * datagrams start to come from there, a question whether the client is there. Once it has
- * answered, what weir_server_emit has for the client goes to addr. */
+ * conn.mtu bytes) holds an answer to send to addr: a step of the handshake or, for a client
+ * whose connection is at another address, word of that (WEIR_EV_MOVED). */
 WEIR_API int weir_server_recv(weir_server *sv, const void *datagram, size_t len, const uint8_t *addr, size_t addr_len,
                               uint64_t now_us, uint64_t wall_s, uint8_t *reply, size_t reply_cap, size_t *reply_len);
 /* Same, with the datagram's ECN codepoint (enum weir_ecn) for the client's rate control. */

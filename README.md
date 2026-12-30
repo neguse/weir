@@ -10,8 +10,9 @@ datagrams and time in, and pulls datagrams and events out.
 - It tells the application which of its messages arrived and which were lost.
 - It tells the application how many bytes may go now. An application that keeps to that
   sends less when the network takes less, instead of making its messages wait in a queue.
-- A server holds its clients in fixed memory. A client comes with a token from a backend,
-  and stays connected when its address changes.
+- A server holds its clients in fixed memory. A client comes with a token from a backend.
+  When its connection ends, because its address has changed or for any other reason, it comes
+  back with the same token.
 - What a connection carries is encrypted and authenticated.
 - Datagrams go over UDP. Where UDP does not pass, the same core runs over TCP, WebSocket or
   WebTransport.

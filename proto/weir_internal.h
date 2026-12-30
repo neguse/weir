@@ -36,9 +36,8 @@
 #define WEIR_FR_PING 0x01u
 #define WEIR_FR_ACK 0x02u    /* ranges, delay and ECN counts as in QUIC; the first one in a packet counts */
 #define WEIR_FR_CLOSE 0x03u
-#define WEIR_FR_PATH_CHALLENGE 0x04u /* to an address new for the client: bytes to send back. Not acknowledged */
-#define WEIR_FR_FLOW 0x05u           /* body: varint, the total reliable bytes the sender may have sent */
-#define WEIR_FR_PATH_RESPONSE 0x06u  /* those bytes: the client hears what goes to that address */
+#define WEIR_FR_MOVED 0x04u /* from the server, to where a datagram came from that is not the client's address */
+#define WEIR_FR_FLOW 0x05u  /* body: varint, the total reliable bytes the sender may have sent */
 /* 0x10..0x17: low bits below. Body: the lane, the sequence number unless the mode is unreliable, the length of
  * the whole message and the offset of this part if it is a fragment, all varints, then the bytes. */
 #define WEIR_FR_MSG 0x10u
@@ -46,8 +45,6 @@
 #define WEIR_FR_MSG_RELIABLE 0x01u
 #define WEIR_FR_MSG_ORDERED 0x02u /* sequenced when unreliable */
 #define WEIR_FR_MSG_FRAGMENT 0x04u
-
-#define WEIR_PATH_PROOF 8
 
 typedef struct weir_range {
     uint64_t lo;
@@ -187,11 +184,8 @@ int weir_token_open(const uint8_t *core, const uint8_t *server_key, uint8_t *pla
 void weir_conn_set_keys(weir_conn *c, const uint8_t *send_key, const uint8_t *recv_key);
 void weir_conn_set_remote_cid(weir_conn *c, const uint8_t *cid, uint8_t len);
 bool weir_conn_closed(const weir_conn *c);
-/* The server's side of a change of address: a datagram of its own that asks for proof back, whether that was the last
- * answer, and that from now on what the connection emits goes elsewhere. */
-size_t weir_conn_path_challenge(weir_conn *c, uint8_t *out, const uint8_t *proof, uint64_t now);
-bool weir_conn_path_answered(const weir_conn *c, const uint8_t *proof);
-void weir_conn_path_moved(weir_conn *c);
+/* A datagram for an address that is not the client's, but that something from the client has come from. */
+size_t weir_conn_tell_moved(weir_conn *c, uint8_t *out, uint64_t now);
 /* Byte credit in the handshake: what the peer buffers, told before anything is sent, and what we advertise first. */
 void weir_conn_set_peer_credit(weir_conn *c, uint32_t bytes);
 uint32_t weir_conn_own_credit(const weir_conn *c);

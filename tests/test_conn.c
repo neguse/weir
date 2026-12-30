@@ -170,13 +170,13 @@ static int count_events(weir_conn *c, uint32_t type, weir_event *out, size_t cap
     return count;
 }
 
-/* B asks A for proof that it is where its last datagram came from. */
-static void ask_where(pair *p, const uint8_t *proof, int arrives)
+/* B tells A that its last datagram came from a new address. */
+static void tell_moved(pair *p, int arrives)
 {
-    uint8_t q[MTU];
-    size_t n = weir_conn_path_challenge(p->b, q, proof, p->now);
-    CHECK(n > 0 && n < 40);
-    if (arrives) CHECK_EQ(weir_recv(p->a, q, n, p->now), WEIR_OK);
+    uint8_t d[MTU];
+    size_t n = weir_conn_tell_moved(p->b, d, p->now);
+    CHECK(n > 0 && n < 32);
+    if (arrives) CHECK_EQ(weir_recv(p->a, d, n, p->now), WEIR_OK);
 }
 
 static void test_reliable_roundtrip(void)
@@ -692,8 +692,7 @@ static void test_tracking_limits(void)
  * of the message in that one is told all the same. */
 static void test_a_ping_forgets_no_message(void)
 {
-    enum { KEEPALIVE, ROTATION, ANSWER, CASES };
-    static const uint8_t proof[WEIR_PATH_PROOF] = {1};
+    enum { KEEPALIVE, ROTATION, CASES };
     int what, i;
     for (what = 0; what < CASES; what++) {
         pair p;
@@ -712,8 +711,7 @@ static void test_a_ping_forgets_no_message(void)
             emit_one(p.a, buf, p.now); /* lost */
         }
         if (what == KEEPALIVE) p.now += 10000;
-        else if (what == ROTATION) CHECK_EQ(weir_conn_rotate_keys(p.a), WEIR_OK);
-        else ask_where(&p, proof, 1);
+        else CHECK_EQ(weir_conn_rotate_keys(p.a), WEIR_OK);
         emit_one(p.a, buf, p.now);
         run(&p, 1000000);
         CHECK_EQ(drain(p.a, WEIR_EV_LOST), 4);
@@ -1907,13 +1905,12 @@ static void test_ecn(void)
     pair_close(&p);
 }
 
-static void pair_open_keepalive(pair *p, uint32_t ka, uint32_t ka_max, uint32_t timeout)
+static void pair_open_keepalive(pair *p, uint32_t ka, uint32_t timeout)
 {
     weir_config ca, cb;
     cfg_for(&ca, 0xA0);
     cfg_for(&cb, 0xA1);
     ca.keepalive_us = cb.keepalive_us = ka;
-    ca.keepalive_max_us = cb.keepalive_max_us = ka_max;
     ca.peer_timeout_us = cb.peer_timeout_us = timeout;
     pair_open_cfg(p, &ca, &cb);
 }
@@ -1923,7 +1920,7 @@ static void test_keepalive(void)
 {
     pair p;
     weir_stats sa, sb;
-    pair_open_keepalive(&p, 100000, 0, 1000000);
+    pair_open_keepalive(&p, 100000, 1000000);
     CHECK_EQ(weir_next_timeout(p.a), p.now + 100000);
     run(&p, 1005000);
     weir_stats_get(p.a, &sa);
@@ -1933,107 +1930,98 @@ static void test_keepalive(void)
     CHECK(sa.packets_acked >= 9);
     CHECK(sb.packets_sent >= 9); /* acks; B's own keepalives are not needed, it sent recently */
     CHECK_EQ(sb.ping_bytes_sent, 0);
-    CHECK_EQ(sa.keepalive_interval_us, 100000);
     CHECK_EQ(count_events(p.a, WEIR_EV_TIMEOUT, NULL, 0), 0);
     pair_close(&p);
 }
 
-/* With a maximum above the interval, every answered keepalive stretches it by a quarter,
- * and a question where we are now pulls it back and stops the growth. */
-static void test_keepalive_learning(void)
+/* Told that it has moved, A asks B at once whether it still reaches it, though it has nothing to say. One answer can
+ * get lost. When none comes at all, A takes the word for true, far ahead of peer_timeout_us, whether it goes on sending
+ * or not. No message that has to get through is needed for that. */
+static void test_a_move_takes_word_and_silence(void)
 {
-    static const uint8_t proof[WEIR_PATH_PROOF] = {1};
-    pair p;
-    weir_stats sa;
-    pair_open_keepalive(&p, 100000, 1000000, 10000000);
-    run(&p, 3000000);
-    weir_stats_get(p.a, &sa);
-    CHECK(sa.keepalive_interval_us > 300000);
-    CHECK(sa.keepalive_interval_us <= 1000000);
-    CHECK(sa.packets_sent < 20); /* 30 at the base interval */
-    ask_where(&p, proof, 1);
-    ask_where(&p, proof, 1); /* still the same change */
-    run(&p, 2000000);
-    weir_stats_get(p.a, &sa);
-    CHECK_EQ(sa.rebinds, 1);
-    CHECK(sa.keepalive_interval_us < 1000000);
-    {
-        uint32_t after = sa.keepalive_interval_us;
-        run(&p, 3000000);
-        weir_stats_get(p.a, &sa);
-        CHECK_EQ(sa.keepalive_interval_us, after); /* locked */
+    static const int lost_answers[] = {0, 1, 1000};
+    int k, busy;
+    for (k = 0; k < 3; k++)
+        for (busy = 0; busy < 2; busy++) {
+            pair p;
+            weir_event ev[64];
+            uint8_t buf[MTU];
+            uint64_t end;
+            size_t n, i;
+            int left = lost_answers[k], ends = 0, lost = 0;
+            pair_open(&p);
+            CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "u", 1, 0), WEIR_OK);
+            run(&p, 100000);
+            tell_moved(&p, 1);
+            CHECK_EQ(weir_next_timeout(p.a), 0);
+            for (end = p.now + 200000; p.now < end; p.now += 1000) {
+                if (busy) send1(p.a, WEIR_UNRELIABLE, "u", 1, 1);
+                while ((n = weir_emit(p.a, buf, sizeof buf, p.now)) > 0)
+                    CHECK_EQ(weir_recv(p.b, buf, n, p.now), WEIR_OK);
+                while ((n = weir_emit(p.b, buf, sizeof buf, p.now)) > 0)
+                    if (left-- <= 0) CHECK_EQ(weir_recv(p.a, buf, n, p.now), WEIR_OK);
+                drain(p.b, WEIR_EV_MESSAGE);
+                n = weir_poll(p.a, ev, 64);
+                for (i = 0; i < n; i++) {
+                    ends += ev[i].type == WEIR_EV_MOVED;
+                    lost += ev[i].type == WEIR_EV_LOST;
+                    CHECK(ev[i].type != WEIR_EV_TIMEOUT);
+                }
+            }
+            CHECK_EQ(ends, k == 2);
+            CHECK_EQ(lost > 0, k == 2 && busy);
+            CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "u", 1, 0), k == 2 ? WEIR_E_CLOSED : WEIR_OK);
+            pair_close(&p);
+        }
+}
+
+/* Whatever else comes from B refutes the word, even what A has no room for, and it does so for good: when B falls
+ * silent later, that is a silence like any other. */
+static void test_an_answer_refutes_word_of_a_move(void)
+{
+    enum { FULL = 100, WORD = 150, SILENCE = 300, END = 800 }; /* in ms; A does not read after FULL if it is full */
+    int full, i, r;
+    for (full = 0; full < 2; full++) {
+        pair p;
+        weir_config ca, cb;
+        uint8_t buf[MTU], m[100] = {0};
+        size_t n;
+        cfg_for(&ca, 0xA0);
+        cfg_for(&cb, 0xA1);
+        ca.recv_bytes = 2048;
+        pair_open_cfg(&p, &ca, &cb);
+        for (i = 0; i < END; i++) {
+            p.now += 1000;
+            if (i == WORD) tell_moved(&p, 1);
+            CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "u", 1, 0), WEIR_OK);
+            CHECK_EQ(send1(p.b, WEIR_UNRELIABLE, m, sizeof m, 0), WEIR_OK);
+            while ((n = weir_emit(p.a, buf, sizeof buf, p.now)) > 0) CHECK_EQ(weir_recv(p.b, buf, n, p.now), WEIR_OK);
+            while ((n = weir_emit(p.b, buf, sizeof buf, p.now)) > 0) {
+                if (i >= SILENCE) continue;
+                r = weir_recv(p.a, buf, n, p.now);
+                if (i >= WORD) CHECK_EQ(r, full ? WEIR_E_NOSPACE : WEIR_OK);
+            }
+            drain(p.b, WEIR_EV_MESSAGE);
+            if (!full || i < FULL) CHECK_EQ(drain(p.a, WEIR_EV_MOVED), 0);
+        }
+        CHECK_EQ(drain(p.a, WEIR_EV_MOVED), 0);
+        pair_close(&p);
     }
-    pair_close(&p);
 }
 
-/* The next datagram has the answer, even when every tracked packet is in flight and there is data to fill it. */
-static void test_a_question_is_answered_next(void)
+/* Word of a move may go where nobody listens: that is no loss, and it waits for no ack. */
+static void test_word_of_a_move_is_not_tracked(void)
 {
-    static const uint8_t proof[WEIR_PATH_PROOF] = {1, 2, 3, 4, 5, 6, 7, 8};
-    pair p;
-    weir_config ca, cb;
-    uint8_t pk[MTU];
-    int i;
-    cfg_for(&ca, 0xA0);
-    cfg_for(&cb, 0xA1);
-    ca.max_sent_packets = 4;
-    pair_open_cfg(&p, &ca, &cb);
-    for (i = 0; i < 1000; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "abc", 3, 0), WEIR_OK);
-    for (i = 0; i < 4; i++) emit_one(p.a, pk, p.now); /* lost */
-    CHECK_EQ(weir_emit(p.a, pk, sizeof pk, p.now), 0);
-    ask_where(&p, proof, 1);
-    CHECK_EQ(weir_next_timeout(p.a), 0);
-    CHECK_EQ(weir_recv(p.b, pk, emit_one(p.a, pk, p.now), p.now), WEIR_OK);
-    CHECK(weir_conn_path_answered(p.b, proof));
-    pair_close(&p);
-}
-
-/* The answer goes again until it is acknowledged, from one with nothing else to say too, and then no more. */
-static void test_an_answer_gets_through(void)
-{
-    static const uint8_t proof[WEIR_PATH_PROOF] = {1};
-    pair p;
-    uint8_t pk[MTU];
-    weir_stats before, after;
-    uint64_t start;
-    int i;
-    pair_open(&p);
-    run(&p, 100000);
-    ask_where(&p, proof, 1);
-    start = p.now;
-    for (i = 0; i < 5; i++) {
-        if (weir_next_timeout(p.a) > p.now) p.now = weir_next_timeout(p.a);
-        CHECK(p.now < start + 2000000);
-        emit_one(p.a, pk, p.now); /* lost */
-    }
-    CHECK(!weir_conn_path_answered(p.b, proof));
-    run(&p, 1000000);
-    CHECK(weir_conn_path_answered(p.b, proof));
-    CHECK_EQ(weir_next_timeout(p.a), WEIR_NO_TIME);
-    weir_stats_get(p.a, &before);
-    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "x", 1, 0), WEIR_OK);
-    emit_one(p.a, pk, p.now); /* lost, and probed for */
-    run(&p, 1000000);
-    weir_stats_get(p.a, &after);
-    CHECK(after.pto_count > before.pto_count);
-    CHECK_EQ(after.ping_bytes_sent, before.ping_bytes_sent);
-    pair_close(&p);
-}
-
-/* A question may go where nobody listens: that is no loss, and it waits for no ack. */
-static void test_a_question_is_not_tracked(void)
-{
-    static const uint8_t proof[WEIR_PATH_PROOF] = {1};
     pair p;
     weir_stats st;
     int i;
     pair_open(&p);
     for (i = 0; i < 20; i++) {
-        ask_where(&p, proof, 0);
+        tell_moved(&p, 0);
         CHECK_EQ(send1(p.b, WEIR_UNRELIABLE, "u", 1, 0), WEIR_OK);
         run(&p, 5000);
     }
-    ask_where(&p, proof, 0);
+    tell_moved(&p, 0);
     CHECK_EQ(weir_next_timeout(p.b), WEIR_NO_TIME);
     weir_stats_get(p.b, &st);
     CHECK_EQ(st.packets_lost, 0);
@@ -2046,7 +2034,7 @@ static void test_idle_timeout(void)
     pair p;
     uint8_t buf[MTU];
     uint64_t end;
-    pair_open_keepalive(&p, 100000, 0, 200000);
+    pair_open_keepalive(&p, 100000, 200000);
     end = p.now + 320000;
     while (p.now < end) {
         p.now += 1000;
@@ -2057,7 +2045,7 @@ static void test_idle_timeout(void)
     CHECK_EQ(weir_next_timeout(p.a), WEIR_NO_TIME);
     pair_close(&p);
     /* without keepalives an idle connection never times out */
-    pair_open_keepalive(&p, 0, 0, 200000);
+    pair_open_keepalive(&p, 0, 200000);
     run(&p, 1000000);
     CHECK_EQ(count_events(p.a, WEIR_EV_TIMEOUT, NULL, 0), 0);
     CHECK_EQ(weir_next_timeout(p.a), WEIR_NO_TIME);
@@ -2071,7 +2059,7 @@ static void test_sleep_resume(void)
     pair p;
     uint8_t buf[MTU];
     weir_stats sa;
-    pair_open_keepalive(&p, 100000, 0, 1000000);
+    pair_open_keepalive(&p, 100000, 1000000);
     CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "z", 1, 1), WEIR_OK);
     run(&p, 50000);
     CHECK_EQ(drain(p.a, WEIR_EV_ACKED), 1);
@@ -2097,6 +2085,26 @@ static void test_sleep_resume(void)
         CHECK_EQ(ev[0].type, WEIR_EV_ACKED);
         CHECK_EQ(ev[0].tag, 3);
     }
+    pair_close(&p);
+}
+
+/* When A falls asleep after it was told that it has moved, B's answers are still to be read when it wakes up. */
+static void test_sleep_after_word_of_a_move(void)
+{
+    pair p;
+    uint8_t buf[MTU];
+    int i;
+    pair_open(&p);
+    run(&p, 100000);
+    tell_moved(&p, 1);
+    for (i = 0; i < 2; i++) {
+        CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "u", 1, 0), WEIR_OK);
+        emit_one(p.a, buf, p.now);
+    }
+    p.now += 30000000;
+    run(&p, 100000);
+    CHECK_EQ(count_events(p.a, WEIR_EV_MOVED, NULL, 0), 0);
+    CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "u", 1, 0), WEIR_OK);
     pair_close(&p);
 }
 
@@ -3257,12 +3265,12 @@ int main(void)
     test_late_ack_of_a_first_part();
     test_late_ack_of_a_part_taken_for_lost();
     test_keepalive();
-    test_keepalive_learning();
-    test_a_question_is_answered_next();
-    test_an_answer_gets_through();
-    test_a_question_is_not_tracked();
+    test_a_move_takes_word_and_silence();
+    test_an_answer_refutes_word_of_a_move();
+    test_word_of_a_move_is_not_tracked();
     test_idle_timeout();
     test_sleep_resume();
+    test_sleep_after_word_of_a_move();
     test_pacing();
     test_pacing_does_not_depend_on_the_calls();
     test_budget_does_not_depend_on_the_reads();

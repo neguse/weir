@@ -1,9 +1,9 @@
 /* libFuzzer harness for the server: it and a client are fed a script of datagrams, some genuine
  * (moved between them), most arbitrary. The client changes between two addresses and starts over
- * with its token, and someone sends its datagrams on from the address it is not at, and its last
- * RESPONSE once more from the one it is at. Whatever the script, the server sends to no address
- * where the client has not got an answer to one of its datagrams, and no two connections have the
- * same keys. */
+ * with its token. Someone sends its datagrams on from the address it is not at, at times with what
+ * comes back there on to the client, and its last RESPONSE once more from the one it is at. Whatever
+ * the script, the server sends to no address where the client has not got an answer to one of its
+ * datagrams, and no two connections have the same keys. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,7 +42,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     static const uint8_t caddr[2][4] = {{1, 2, 3, 4}, {5, 6, 7, 8}};
     uint8_t response[WEIR_RESPONSE_SIZE];
     size_t response_len = 0;
-    int at = 0, from, heard[2] = {0, 0};
+    int at = 0, from, back, heard[2] = {0, 0};
     uint32_t client;
     weir_server_event sev[8];
     weir_event ev[32];
@@ -91,17 +91,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             break;
         case 3: /* genuine exchange, of which the server gets a copy from elsewhere if len is odd */
             from = len & 1 ? !at : at;
+            back = from == at || (len & 2);
             while ((n = weir_client_emit(cl, out, sizeof out, now)) > 0) {
                 if (out[0] == WEIR_HS_RESPONSE) memcpy(response, out, response_len = n);
                 weir_server_recv(sv, out, n, caddr[from], 4, now, wall, reply, sizeof reply, &rn);
-                if (rn == 0 || from != at) continue;
+                if (rn == 0 || !back) continue;
                 weir_client_recv(cl, reply, rn, now);
-                heard[at] = 1;
+                heard[from] = 1;
             }
             while ((n = weir_server_emit(sv, out, sizeof out, addr, &alen, &client, now)) > 0) {
                 int to = memcmp(addr, caddr[1], 4) == 0;
                 if (!heard[to]) abort();
-                if (to == at) weir_client_recv(cl, out, n, now);
+                if (to == at || (to == from && back)) weir_client_recv(cl, out, n, now);
             }
             break;
         case 4:
