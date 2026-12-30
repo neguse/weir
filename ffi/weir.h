@@ -1,5 +1,6 @@
-/* Weir public API. This header is the whole API: proto/ implements it,
- * dotnet/ binds it. C99, no libc beyond memcpy/memcmp/memset. */
+/* The public API of the core: proto/ implements it. The sockets in rt/weir_rt.h and the
+ * replication helper in sync/weir_sync.h are optional and come on top; dotnet/ binds all
+ * three. C99, no libc beyond memcpy/memmove/memcmp/memset. */
 #ifndef WEIR_H
 #define WEIR_H
 

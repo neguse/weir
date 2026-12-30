@@ -72,7 +72,8 @@ namespace Weir
 
     /// <summary>
     /// A transport: datagrams in and out over UDP, a TCP stream, a WebSocket or a
-    /// WebTransport session. Sends and receives never block. Not thread-safe.
+    /// WebTransport session. .NET has sockets as well, but without the batches, the ECN marks
+    /// and the segmented sends of these. Sends and receives never block. Not thread-safe.
     /// </summary>
     public sealed unsafe class Transport : IDisposable
     {

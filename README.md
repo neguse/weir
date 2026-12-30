@@ -5,7 +5,7 @@ The core never touches sockets, clocks, threads or an allocator: the caller feed
 datagrams and time in, pulls datagrams and events out.
 
 ```
-ffi/weir.h   public header; the whole API
+ffi/weir.h   public header of the core
 proto/       C99 freestanding core: wire format, AEAD, ack ranges, RACK/PTO loss detection,
              lanes, fragmentation, four delivery modes, tagged ack/loss notification,
              connect tokens, client and server handshake
@@ -18,8 +18,8 @@ dotnet/      C# wrapper (LibraryImport, DllImport for Unity) for the core and th
              and its loopback tests
 ```
 
-Design choices with their rationale and what would overturn them are in `docs/stance.md`
-(Japanese); conventions for contributors and coding agents are in `AGENTS.md`.
+What weir leaves out, and why, is in `docs/non-goals.md`; conventions for contributors and
+coding agents are in `AGENTS.md`. Both are in Japanese.
 
 The API and the wire format still change without notice, so build both ends from the same
 commit. The cryptography and the handshake are written here, and nobody outside has reviewed
@@ -39,7 +39,7 @@ editor (Mono, or IL2CPP with `il2cpp`) and runs it headless; both passed with Un
 
 `tests/soak.sh` runs a server and a client over real sockets in a network namespace with
 netem profiles (WiFi, LTE, a congested link, heavy loss); it needs root and is not a
-test. The numbers it gave are in `docs/log/`.
+test.
 
 ## Build and test
 
@@ -317,8 +317,7 @@ input lane can detect a dead peer faster than the connection's `peer_timeout_us`
 
 ## Not here
 
-Every constant is a placeholder until measured on WiFi and cellular links. The reasons are in
-`docs/stance.md`.
+Every constant is a placeholder until measured on WiFi and cellular links.
 
 ## License
 

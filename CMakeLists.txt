@@ -82,7 +82,7 @@ endif()
 # WebTransport stands on QUIC (ngtcp2), HTTP/3 (nghttp3) and a TLS library, all from outside. Whoever
 # builds may say which: WEIR_WT_LIBS is what to link, targets or libraries whose headers the compiler
 # finds, and WEIR_WT_TLS the file that puts the TLS among them behind rt/wt_tls.h. Unsaid, it is what
-# pkg-config finds, with OpenSSL.
+# pkg-config finds, with OpenSSL, which most systems have.
 if(NOT WEIR_WT_TLS)
   set(WEIR_WT_TLS ${CMAKE_CURRENT_SOURCE_DIR}/rt/wt_tls_openssl.c)
 endif()
@@ -103,7 +103,8 @@ if(WEIR_WEBTRANSPORT AND WEIR_WT_LIBS)
     target_include_directories(${lib} PRIVATE rt)
     target_link_libraries(${lib} PRIVATE ${WEIR_WT_LIBS})
   endforeach()
-  # Linked statically, their names stay inside: an application may have a TLS library of its own.
+  # Linked statically, their names stay inside: an application with a TLS library of its own would get the
+  # functions of this one.
   if(UNIX AND NOT APPLE)
     target_link_options(weir PRIVATE LINKER:--exclude-libs,ALL)
   endif()

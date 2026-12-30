@@ -239,6 +239,8 @@ static size_t accept_client(weir_server *sv, uint64_t client_id, const uint8_t *
         if (sl->addr_len == addr_len && memcmp(sl->addr, addr, addr_len) == 0 &&
             now < sl->accepted_at + sv->cfg.handshake_timeout_us)
             return write_accept(sv, reply, cap, sl->s2c, 0, i); /* our ACCEPT was lost */
+        /* The client is back while its old connection is still here, after a crash for one: that one would hold a slot
+         * until it timed out. Nobody else has a token with this id. */
         sl->reason = WEIR_DC_REPLACED;
         weir_conn_close(sl->conn);
         finish_slot(sv, i, WEIR_DC_REPLACED);

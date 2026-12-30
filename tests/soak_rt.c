@@ -1,6 +1,6 @@
 /* Soak over real sockets: a server and a client exchange traffic through whatever the
  * network between them does (run it inside a namespace with netem to emulate WiFi or
- * cellular). Prints what the stance's placeholders need: delivery, rtt, rate, losses,
+ * cellular). Prints what tuning the constants needs: delivery, rtt, rate, losses,
  * spurious losses, probe timeouts, the mtu in use. Not a ctest: it takes seconds and
  * needs the network set up; see tests/soak.sh. */
 #include <stdio.h>

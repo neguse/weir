@@ -4,16 +4,18 @@
 #include "weir_internal.h"
 
 #define ALIGN16(x) (((x) + (size_t)15) & ~(size_t)15)
-#define WEIR_ACK_RESERVE 128     /* ACK bytes kept in every data packet */
+#define WEIR_ACK_RESERVE 128     /* ACK bytes kept in every data packet: under heavy loss a shorter ACK leaves out
+                                    packets that arrived, and the peer sends them again */
 #define WEIR_MSG_OVERHEAD_MAX 21 /* largest MSG frame header: type, len, lane, seq, total, offset */
 #define WEIR_RANGES_MAX 16       /* received byte ranges a message can be waiting on at once */
 #define WEIR_PTO_PROBES 2        /* ack-eliciting packets sent per probe timeout */
 #define WEIR_MIN_MTU 256
 #define WEIR_TAG 16         /* AEAD tag at the end of every datagram */
 #define WEIR_REFUSED_PNS 32 /* packet numbers refused for lack of space, so their duplicates are dropped */
-/* Reordering adaptation after RFC 8985 (RACK): the time threshold grows by min_rtt/4 per
- * spurious loss, the packet threshold follows the largest reordering seen, and both relax
- * after this many loss rounds without new evidence. Not yet measured on WiFi or cellular. */
+/* Reordering adaptation after RFC 8985 (RACK): the time threshold grows by min_rtt/4 in each
+ * round trip that shows a spurious loss, the packet threshold follows the largest reordering
+ * seen, and both relax after this many loss rounds without new evidence. Not yet measured on
+ * WiFi or cellular. */
 #define WEIR_REO_MULT_MAX 16
 #define WEIR_REO_PERSIST 16
 #define WEIR_REO_PKTS_MAX 64
@@ -795,6 +797,7 @@ static void ka_rebound(weir_conn *c)
     c->ka_interval = umax(c->cfg.keepalive_us, c->ka_interval * 3 / 4);
 }
 
+/* Whatever goes out keeps the NAT binding, an ack too, so a PING is only for silence. */
 static uint64_t ka_timer(const weir_conn *c)
 {
     return c->cfg.keepalive_us ? c->last_send_time + c->ka_interval : WEIR_NO_TIME;
@@ -936,7 +939,7 @@ bool weir_conn_closed(const weir_conn *c) { return conn_over(c); }
 void weir_conn_close(weir_conn *c)
 {
     if (!c || conn_over(c) || c->close_pending) return;
-    c->close_pending = 3;
+    c->close_pending = 3; /* and no wait for an ack: a peer that misses all of them times out */
     c->loss_timer = c->pto_timer = WEIR_NO_TIME;
     c->probes_pending = 0;
 }

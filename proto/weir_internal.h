@@ -9,14 +9,16 @@
 
 #include "../ffi/weir.h"
 
-#define WEIR_MAX_RANGES 256
+#define WEIR_MAX_RANGES 256 /* ranges in which what arrived is remembered: under heavy loss fewer would forget
+                               packets that did arrive, and the peer would send them again */
 #define WEIR_NO_TIME UINT64_MAX
 #define WEIR_ROOM_RETRY_US 1000 /* no room to send: look for some again after the shortest wait poll() knows */
 #define WEIR_NONE UINT32_MAX
 
 /* First byte of a data packet: 0b0000_1kpp. Values 8..15 are unassigned in
  * RFC 7983 / RFC 9443 demultiplexing, so Weir can share a port with STUN, DTLS,
- * RTP and QUIC. k = key phase (reserved, must be 0), pp = packet number length - 1.
+ * RTP and QUIC. k = key phase, which tells the two keys of a rotation apart, pp = packet
+ * number length - 1.
  * 0b0000_01tt (4..7) is reserved for handshake packets that carry a version. */
 #define WEIR_FIRST_SHORT 0x08u
 #define WEIR_FIRST_SHORT_MASK 0xF8u

@@ -44,7 +44,7 @@ WEIR_API int weir_rt_error(const weir_rt *t); /* last platform error code */
 typedef struct weir_rt_udp_config {
     uint8_t bind_addr[WEIR_ADDR_MAX]; /* family 6 gives a dual-stack socket when the platform allows */
     uint8_t bind_len;
-    uint8_t dscp;    /* 0..63, set on every datagram; WAN may strip it */
+    uint8_t dscp;    /* 0..63, set on every datagram. A WAN strips it, a LAN and WiFi go by it */
     uint8_t ecn;     /* 1: mark datagrams ECT(0) and read marks on receive */
     uint8_t gso;     /* 1: on Linux, equal-sized datagrams to one peer in a batch go as one segmented
                         send (UDP_SEGMENT); turned off by itself where the kernel refuses */
