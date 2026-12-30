@@ -221,7 +221,7 @@ static void test_connect(void)
     CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
     CHECK_EQ(ev.client_id, 1001);
     CHECK_EQ(weir_server_client_id(w.sv, ev.client), 1001);
-    CHECK_EQ(weir_server_user_data(w.sv, ev.client)[3], (uint8_t)(1001 + 3));
+    CHECK_EQ(weir_server_user_data(w.sv, ev.client)[3], (1001 + 3) & 255);
     sc = weir_server_conn(w.sv, ev.client);
     CHECK(sc != NULL);
     CHECK_EQ(send_text(weir_client_conn(w.cl[0]), "hello"), WEIR_OK);
@@ -548,7 +548,7 @@ static void test_client_credit(void)
 /* Unordered ones on lane 0, ordered ones on lane 1. */
 static int send_long(weir_conn *c, uint32_t mode, size_t len, uint64_t tag)
 {
-    static const uint8_t bytes[15000];
+    static const uint8_t bytes[15000] = {0};
     weir_msg m;
     memset(&m, 0, sizeof m);
     m.mode = mode;

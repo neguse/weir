@@ -413,7 +413,7 @@ probe_bytes を埋めるのは「落ちても困らない低優先データ」�
 - [ ] ハンドシェイクの再送間隔 250 ms とタイムアウト 10 s、クッキー寿命、再開トークン寿命 300 s の実機値
 - [ ] 輻輳制御の初期レート 512 kbps、下限 64 kbps、時定数 100 ms / 500 ms、遅れの余裕 5 ms、試し下げの標本数と比、quantum 1 ms の実機値（netem の soak は docs/log/2026-10-17-soak-netem.md、実機はまだ）
 - [ ] keepalive の既定（無効）と学習の上限、PMTUD の再探索間隔 60 s、ブラックホール判定 6 連続の実機値
-- [x] Windows: mingw-w64 でクロスビルドし wine で test_wire / crypto / sync / conn / handshake / rt を実行（ECN の読み取りは Windows では未対応）。MSVC は手元にないので未実行
+- [x] Windows: MSVC で組んで実機で ctest を全部実行し、mingw-w64 でクロスビルドして wine で test_wire / crypto / sync / conn / handshake / rt を実行（ECN の読み取りは Windows では未対応）
 - [x] Unity: 6000.3.1f1 の Linux プレイヤー（Mono と IL2CPP）で UDP の接続・WebTransport・sync が動く（tests/unity_player.sh、同じ記録）
 - [x] BSD: FreeBSD 15.1（qemu）で ASan と Release の ctest 全通過（docs/log/2026-10-17-freebsd-unity.md）。IPv4 の ECN は IP_RECVTOS 型の cmsg で届くので udp.c で両方を読む
 - [x] WebTransport をブラウザ相手に開く: Chrome 138 headless でセッションとデータグラムの往復（tests/wt_browser.sh、docs/log/2026-10-17-freebsd-unity.md）

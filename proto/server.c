@@ -202,7 +202,7 @@ static size_t write_accept(weir_server *sv, uint8_t *out, size_t cap, const uint
         slot *sl = &sv->slots[client];
         body[5] = WEIR_CID_MAX;
         slot_cid(sl, client, body + 6);
-        body[14] = (uint8_t)WEIR_TOKEN_SIZE;
+        body[14] = (uint8_t)(WEIR_TOKEN_SIZE & 255);
         body[15] = (uint8_t)(WEIR_TOKEN_SIZE >> 8);
         memcpy(body + 16, sl->resume, WEIR_TOKEN_SIZE);
         weir_st32(body + 16 + WEIR_TOKEN_SIZE, weir_conn_own_credit(sl->conn));

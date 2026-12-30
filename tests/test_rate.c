@@ -89,7 +89,7 @@ static weir_conn *open_side(uint8_t who, const app *a, void **raw)
 
 static int send_message(weir_conn *c, uint32_t mode, size_t len)
 {
-    static const uint8_t payload[MSG_BYTES];
+    static const uint8_t payload[MSG_BYTES] = {0};
     weir_msg m;
     memset(&m, 0, sizeof m);
     m.mode = mode;

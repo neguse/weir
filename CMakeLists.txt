@@ -15,6 +15,7 @@ option(WEIR_WEBTRANSPORT "WebTransport, where the libraries it stands on are fou
 
 if(MSVC)
   set(WEIR_WARNINGS /W4 /WX)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS) # C99 has fopen and strcpy, and not what replaces them there
 else()
   set(WEIR_WARNINGS -Wall -Wextra -Wconversion -Wsign-conversion -Wvla -Wshadow -Wstrict-prototypes -pedantic -Werror)
 endif()
@@ -43,7 +44,9 @@ set_target_properties(weir_proto PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(weir_proto PUBLIC ffi)
 
 add_library(weir_static STATIC $<TARGET_OBJECTS:weir_proto>)
-set_target_properties(weir_static PROPERTIES OUTPUT_NAME weir)
+if(NOT MSVC) # which calls the shared library's import library weir.lib too
+  set_target_properties(weir_static PROPERTIES OUTPUT_NAME weir)
+endif()
 target_include_directories(weir_static PUBLIC ffi)
 
 # The runtime (sockets, clocks, randomness) is not freestanding: a separate static

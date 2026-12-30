@@ -56,6 +56,9 @@ is skipped otherwise).
 The `freestanding` test fails if `proto/` needs any symbol beyond memcpy, memmove,
 memset and memcmp.
 
+MSVC builds all of it as well. There the static core is `weir_static.lib`, because `weir.lib` is
+what programs link to use the DLL.
+
 WebTransport stands on ngtcp2 (QUIC), nghttp3 (HTTP/3) and a TLS library of your choice.
 Unless told otherwise, the build takes OpenSSL 3.5 or later, where pkg-config finds
 `libngtcp2`, `libngtcp2_crypto_ossl`, `libnghttp3` and `libssl`. To choose yourself, say what
@@ -310,8 +313,8 @@ input lane can detect a dead peer faster than the connection's `peer_timeout_us`
 
 ## Not here
 
-MSVC builds have not been run here (mingw-w64 under wine has); every constant is a
-placeholder until measured on WiFi and cellular links. The reasons are in `docs/stance.md`.
+Every constant is a placeholder until measured on WiFi and cellular links. The reasons are in
+`docs/stance.md`.
 
 ## License
 

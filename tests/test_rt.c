@@ -78,7 +78,7 @@ static void test_udp(void)
 {
     weir_rt *a = udp_on("127.0.0.1:0", 1), *b = udp_on("[::1]:0", 1);
     uint8_t aa[WEIR_ADDR_MAX], ba[WEIR_ADDR_MAX], from[WEIR_ADDR_MAX], buf[MTU];
-    size_t alen, blen, flen;
+    size_t alen, blen, flen = 0;
     uint32_t ecn;
     int i, r;
     CHECK(a && b);
@@ -323,7 +323,7 @@ static void test_tcp(void)
 {
     endpoints e;
     uint8_t laddr[WEIR_ADDR_MAX], saddr[WEIR_ADDR_MAX], buf[MTU], from[WEIR_ADDR_MAX];
-    size_t llen, slen, flen;
+    size_t llen, slen, flen = 0;
     weir_rt_listener *l;
     weir_rt *crt, *srt = NULL;
     uint32_t ecn;
@@ -381,7 +381,7 @@ static void test_ws(void)
 {
     endpoints e;
     uint8_t laddr[WEIR_ADDR_MAX], saddr[WEIR_ADDR_MAX], buf[MTU], from[WEIR_ADDR_MAX];
-    size_t llen, slen, flen;
+    size_t llen, slen, flen = 0;
     weir_rt_listener *l;
     weir_rt *crt, *srt = NULL;
     uint32_t ecn;
@@ -435,7 +435,7 @@ static void test_wt(void)
     endpoints e;
     uint8_t laddr[WEIR_ADDR_MAX], saddr[WEIR_ADDR_MAX], buf[MTU], big[MTU], from[WEIR_ADDR_MAX], hash[32];
     static char cert[4096], key[4096];
-    size_t llen, slen, flen;
+    size_t llen, slen, flen = 0;
     weir_rt_wt_listener *l;
     weir_rt *crt, *srt = NULL;
     uint32_t ecn, mtu;

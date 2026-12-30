@@ -559,7 +559,7 @@ static void test_spurious_loss(void)
  * Returns the length of the last one dropped, which is left in lost. */
 static size_t burst(pair *p, size_t count, size_t arrive, uint8_t *lost)
 {
-    static const uint8_t payload[1000];
+    static const uint8_t payload[1000] = {0};
     uint8_t buf[MTU];
     size_t n, i, len = 0;
     p->now += 1000;
@@ -958,7 +958,7 @@ static void test_the_rest_comes_before_the_oldest(void)
 /* A message torn into as many ranges as are tracked cannot take its first piece, which touches none. */
 static void test_torn_message_becomes_whole(void)
 {
-    static const uint8_t m[40000];
+    static const uint8_t m[40000] = {0};
     pair p;
     uint8_t pk[MTU];
     uint32_t i;
@@ -1316,7 +1316,7 @@ static void test_pacing(void)
  * refused. Returns what is left. */
 static uint32_t use_up(pair *p, uint32_t bytes, uint32_t lanes, uint32_t mode, uint32_t len)
 {
-    static const uint8_t data[3000];
+    static const uint8_t data[3000] = {0};
     uint32_t i;
     for (i = 0; bytes >= len && sendx(p->a, i % lanes, mode, data, len, 0, 0, 0) == WEIR_OK; i++) bytes -= len;
     return bytes;
@@ -1325,7 +1325,7 @@ static uint32_t use_up(pair *p, uint32_t bytes, uint32_t lanes, uint32_t mode, u
 /* What leaves in a second at 1 Mbit/s: called every step_us, or for 0 exactly when it asks to be. */
 static uint64_t sent_in_a_second(uint64_t step_us, uint32_t *turns)
 {
-    static const uint8_t payload[1000];
+    static const uint8_t payload[1000] = {0};
     pair p;
     uint8_t buf[MTU];
     uint64_t end, next, bytes = 0;
@@ -1519,7 +1519,7 @@ static void settle(pair *p, uint64_t duration_us)
  * covers least of it. */
 static uint64_t sent_by_the_budget(uint64_t max_bps, uint32_t len, uint32_t least)
 {
-    static const uint8_t payload[45000];
+    static const uint8_t payload[45000] = {0};
     pair p;
     weir_stats st;
     weir_budget b;
@@ -1561,7 +1561,7 @@ static void test_long_messages_are_offered_and_owed(void)
  * a long message was owed in full before makes no difference. */
 static void test_a_heedless_second_does_not_close_the_budget(void)
 {
-    static const uint8_t payload[45000];
+    static const uint8_t payload[45000] = {0};
     pair p;
     weir_budget b = {0, 0};
     weir_signals sg;
@@ -1658,7 +1658,7 @@ static void test_limit_of_one_is_offered(void)
 /* Whatever went before and whatever was lost: what the budget covers, weir_send takes. */
 static void test_what_is_offered_is_taken(void)
 {
-    static const uint8_t payload[3000];
+    static const uint8_t payload[3000] = {0};
     static const uint32_t few[] = {32, 32, 32, 16384};
     uint32_t limit, i, sent;
     for (limit = 0; limit < 4; limit++) {
@@ -1693,7 +1693,7 @@ static void test_what_is_offered_is_taken(void)
 /* What weir_send never takes is covered too, so that it is the one to say what is wrong. */
 static void test_the_budget_leaves_errors_to_send(void)
 {
-    static const uint8_t payload[200000];
+    static const uint8_t payload[200000] = {0};
     pair p;
     pair_open(&p);
     p.now += 50000;
@@ -1711,7 +1711,7 @@ static void test_the_budget_leaves_errors_to_send(void)
 /* What could never fit is refused for good: for the lack of room, the application would try again forever. */
 static void test_what_never_fits_is_too_big(void)
 {
-    static const uint8_t payload[3000];
+    static const uint8_t payload[3000] = {0};
     static const struct { uint32_t limit, few, fits; } cases[] = {{3, 2500, 2500}, {1, 2, 2000}}; /* bytes, chunks */
     size_t i;
     for (i = 0; i < sizeof cases / sizeof *cases; i++) {
@@ -2141,7 +2141,7 @@ static void lose_first_probes(pair *p)
 /* The path shrinks and all that is on the way is too large for it: no ack tells of a loss until a probe fits. */
 static void test_path_shrinks_under_large_datagrams(void)
 {
-    static const uint8_t m[1280];
+    static const uint8_t m[1280] = {0};
     pair p;
     weir_stats st;
     int i;
@@ -2160,7 +2160,7 @@ static void test_path_shrinks_under_large_datagrams(void)
 /* Those probes carry the message: it arrives with them, before any ack is back. */
 static void test_small_probes_carry_the_message(void)
 {
-    static const uint8_t m[1280];
+    static const uint8_t m[1280] = {0};
     pair p;
     uint8_t pk[1500];
     size_t n;
@@ -2178,7 +2178,7 @@ static void test_small_probes_carry_the_message(void)
 /* An unreliable message too large for a probe that has to fit goes after it, whole. */
 static void test_small_probe_leaves_unreliable_whole(void)
 {
-    static const uint8_t m[1280];
+    static const uint8_t m[1280] = {0};
     pair p;
     weir_event ev[4];
     uint8_t pk[1500];
@@ -2231,7 +2231,7 @@ static void test_path_shrinks_with_all_chunks_in_use(void)
 /* However a chunk is cut, each byte is unsent until it first goes, and only that trip is not overhead. */
 static void test_cut_chunks_count_each_byte_once(void)
 {
-    static const uint8_t m[1280];
+    static const uint8_t m[1280] = {0};
     static const uint32_t max_chunks[2] = {2, 2048}; /* the rest waits for the first part, or goes on its own */
     pair p;
     weir_stats st;
@@ -2261,7 +2261,7 @@ static void test_cut_chunks_count_each_byte_once(void)
 /* A chunk that another was split into is not free for a message. */
 static void test_split_takes_a_chunk(void)
 {
-    static const uint8_t m[1280];
+    static const uint8_t m[1280] = {0};
     pair p;
     uint8_t pk[1500];
     pair_open_grown(&p, 2);
@@ -2285,7 +2285,7 @@ static void deliver_with_ack(pair *p, const uint8_t *pk, size_t len)
 /* With one chunk for both parts of a message, a late ack for the first says nothing about the second. */
 static void test_late_ack_of_a_first_part(void)
 {
-    static const uint8_t m[1280];
+    static const uint8_t m[1280] = {0};
     pair p;
     uint8_t pk[2][1500], lost[1500];
     size_t n[2];
@@ -2308,7 +2308,7 @@ static void test_late_ack_of_a_first_part(void)
  * in a datagram with room for all of it. */
 static void test_late_ack_of_a_part_taken_for_lost(void)
 {
-    static const uint8_t m[1280];
+    static const uint8_t m[1280] = {0};
     pair p;
     uint8_t part[1500], pk[1500];
     weir_stats st;
@@ -2547,7 +2547,7 @@ static void pair_open_lanes_credit(pair *p, uint32_t lanes, const uint8_t *prio,
 
 static void send_many(pair *p, uint32_t lane, uint32_t mode, size_t len, int count)
 {
-    static const uint8_t m[12000];
+    static const uint8_t m[12000] = {0};
     while (count-- > 0) CHECK_EQ(sendx(p->a, lane, mode, m, len, 0, 0, 0), WEIR_OK);
 }
 
