@@ -1,0 +1,113 @@
+name: ci
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+
+# test_rt says "skipped" where a part was not built or does not open; here all of it has to run.
+jobs:
+  linux:
+    name: ${{ matrix.os }}, ${{ matrix.build.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-26.04-arm]
+        build:
+          - { name: gcc with sanitizers, args: -DCMAKE_C_COMPILER=gcc -DWEIR_SANITIZE=ON }
+          - { name: clang with sanitizers, args: -DCMAKE_C_COMPILER=clang -DWEIR_SANITIZE=ON }
+          - { name: release, args: -DCMAKE_BUILD_TYPE=Release -DWEIR_DOTNET=ON }
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y libngtcp2-dev libngtcp2-crypto-ossl-dev libnghttp3-dev libssl-dev ninja-build
+      - run: cmake -S . -B build -G Ninja ${{ matrix.build.args }}
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure -j 4
+      - run: "! ctest --test-dir build -V -R test_rt | grep skipped"
+      - if: matrix.build.name == 'release'
+        run: python3 dotnet/gen_imports.py | diff - dotnet/Weir/NativeImports.cs
+      - if: matrix.build.name == 'release' && runner.arch == 'X64' # the ARM image has no Chrome
+        run: cmake --build build --target wt_echo && tests/wt_browser.sh build
+
+  macos:
+    name: macos-latest, ${{ matrix.build.name }}
+    runs-on: macos-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        build:
+          - { name: clang with sanitizers, args: -DWEIR_SANITIZE=ON }
+          - { name: release, args: -DCMAKE_BUILD_TYPE=Release -DWEIR_DOTNET=ON }
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install libngtcp2 libnghttp3
+      - run: cmake -S . -B build -G Ninja ${{ matrix.build.args }}
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure -j 4
+      - run: "! ctest --test-dir build -V -R test_rt | grep skipped"
+
+  windows:
+    name: windows-latest, MSVC release
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      WT: C:/vcpkg/installed/x64-windows-release
+    steps:
+      - uses: actions/checkout@v7
+      - id: image
+        run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/AppData/Local/vcpkg/archives
+          key: vcpkg-${{ steps.image.outputs.version }}
+      - run: vcpkg install "ngtcp2[openssl]" nghttp3 pkgconf --triplet x64-windows-release
+      - if: steps.cache.outputs.cache-hit != 'true' # here and not at the end, where a failed test would lose it
+        uses: actions/cache/save@v6
+        with:
+          path: ~/AppData/Local/vcpkg/archives
+          key: vcpkg-${{ steps.image.outputs.version }}
+      - run: echo "$WT/bin" >> "$GITHUB_PATH"
+      - run: cmake -S . -B build -DWEIR_DOTNET=ON -DCMAKE_PREFIX_PATH=$WT -DPKG_CONFIG_EXECUTABLE=$WT/tools/pkgconf/pkgconf.exe
+      - run: cmake --build build --config Release
+      - run: ctest --test-dir build -C Release --output-on-failure -j 4
+      - run: "! ctest --test-dir build -C Release -V -R test_rt | grep skipped"
+
+  fuzz:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: fuzz_recv, max_len: 4096 }
+          - { target: fuzz_server, max_len: 4096 }
+          - { target: fuzz_ws, max_len: 4096 }
+          - { target: fuzz_pcap, max_len: 8192 }
+    steps:
+      - uses: actions/checkout@v7
+      - run: cmake -S . -B build -DCMAKE_C_COMPILER=clang -DWEIR_FUZZ=ON
+      - run: cmake --build build -j 4 --target ${{ matrix.target }}
+      - uses: actions/cache@v6 # each run goes on from what the ones before it found
+        with:
+          path: corpus
+          key: ${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: ${{ matrix.target }}-
+      - run: mkdir -p corpus && build/${{ matrix.target }} -max_total_time=60 -max_len=${{ matrix.max_len }} corpus
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            crash-*
+            leak-*
+            oom-*
+            timeout-*

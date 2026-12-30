@@ -61,9 +61,10 @@ what programs link to use the DLL.
 
 WebTransport stands on ngtcp2 (QUIC), nghttp3 (HTTP/3) and a TLS library of your choice.
 Unless told otherwise, the build takes OpenSSL 3.5 or later, where pkg-config finds
-`libngtcp2`, `libngtcp2_crypto_ossl`, `libnghttp3` and `libssl`. To choose yourself, say what
-to link in `WEIR_WT_LIBS`: CMake targets, or libraries whose headers the compiler finds, with
-ngtcp2's helper for that TLS library among them.
+`libngtcp2`, `libngtcp2_crypto_ossl`, `libnghttp3` and `libssl`: Homebrew's `libngtcp2` and
+`libnghttp3` bring them, and so do vcpkg's `ngtcp2[openssl]` and `nghttp3`. To choose yourself,
+say what to link in `WEIR_WT_LIBS`: CMake targets, or libraries whose headers the compiler
+finds, with ngtcp2's helper for that TLS library among them.
 
 ```
 set(WEIR_WT_LIBS ngtcp2 ngtcp2_crypto_boringssl nghttp3 ssl crypto)
@@ -240,8 +241,8 @@ API instead, sends included, and `weir_replay` runs it again on a fresh connecti
 compares every datagram and event that comes out, byte for byte. `weir_rt_rio_open` is
 to be the Windows registered I/O counterpart of the ring, and does not open yet: Windows gives
 registered I/O only to a socket that was made for it, and a transport's is not.
-Linux and FreeBSD are tested (FreeBSD in a VM); the Windows path compiles against the same
-sources and runs under wine.
+Every push is tested on Linux (x86-64 and ARM), macOS (ARM) and Windows; FreeBSD has been, in
+a VM.
 
 ## Path MTU
 
