@@ -21,6 +21,10 @@ dotnet/      C# wrapper (LibraryImport, DllImport for Unity) for the core and th
 Design choices with their rationale and what would overturn them are in `docs/stance.md`
 (Japanese); conventions for contributors and coding agents are in `AGENTS.md`.
 
+The API and the wire format still change without notice, so build both ends from the same
+commit. The cryptography and the handshake are written here, and nobody outside has reviewed
+them.
+
 ## Unity
 
 The C# sources in `dotnet/Weir` compile in Unity 2021.2 or later without changes: under
@@ -308,3 +312,8 @@ input lane can detect a dead peer faster than the connection's `peer_timeout_us`
 
 MSVC builds have not been run here (mingw-w64 under wine has); every constant is a
 placeholder until measured on WiFi and cellular links. The reasons are in `docs/stance.md`.
+
+## License
+
+MIT, see `LICENSE`. What WebTransport links has licenses of its own: ngtcp2 and nghttp3 are
+MIT, and the TLS library is the one the build chose.
