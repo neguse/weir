@@ -28,7 +28,7 @@ extern "C" {
 #define WEIR_LANES_MAX 16
 #define WEIR_ADDR_MAX 32  /* opaque transport address: bytes the runtime understands */
 #define WEIR_USER_DATA 64 /* bytes the token issuer hands to the server with each client */
-#define WEIR_TOKEN_SIZE 265
+#define WEIR_TOKEN_SIZE 264
 
 enum weir_mode {
     WEIR_UNRELIABLE = 0,
@@ -389,8 +389,8 @@ WEIR_API uint32_t weir_client_state(const weir_client *cl);
 WEIR_API uint32_t weir_client_deny_reason(const weir_client *cl);
 WEIR_API uint32_t weir_client_server_version(const weir_client *cl);
 WEIR_API weir_conn *weir_client_conn(weir_client *cl);
-/* The resume token the server issued: a connect token good for reconnecting in one round
- * trip without the issuer. 0 bytes until connected. */
+/* The resume token the server issued: a connect token for coming back without asking the issuer for
+ * another, good for resume_lifetime_s from when the server accepted. 0 bytes until connected. */
 WEIR_API size_t weir_client_resume_token(const weir_client *cl, uint8_t *out, size_t cap);
 WEIR_API void weir_client_close(weir_client *cl);
 

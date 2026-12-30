@@ -232,7 +232,6 @@ static void test_connect(void)
     {
         uint8_t resume[WEIR_TOKEN_SIZE];
         CHECK_EQ(weir_client_resume_token(w.cl[0], resume, sizeof resume), WEIR_TOKEN_SIZE);
-        CHECK_EQ(resume[WEIR_TOK_KIND], 1);
     }
     world_close(&w);
 }
@@ -254,27 +253,62 @@ static void test_send_before_connected(void)
     world_close(&w);
 }
 
-/* Each handshake datagram lost once: retries carry the handshake through. */
+/* Each handshake datagram lost twice, with the issuer's token and with the one to resume with: retries carry the
+ * handshake through. */
 static void test_lossy_handshake(void)
 {
     static const uint32_t types[4] = {WEIR_HS_REQUEST, WEIR_HS_CHALLENGE, WEIR_HS_RESPONSE, WEIR_HS_ACCEPT};
-    int t;
+    int t, i;
     for (t = 0; t < 4; t++) {
         world w;
         uint8_t tok[WEIR_TOKEN_SIZE];
         weir_server_event ev = {0, 0, 0, 0, 0};
         world_open(&w, 4);
         issue_token(tok, 2000 + (uint64_t)t, w.wall_s + 30, VERSION, (uint8_t)t);
-        client_open(&w, 0, tok, VERSION);
-        w.drop_type = types[t];
-        w.drop_left = 2;
-        CHECK(connect_within(&w, 0, 3000000));
-        CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1); /* a resent RESPONSE does not connect twice */
-        CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "after"), WEIR_OK);
-        run(&w, 100000);
-        CHECK(got_text(weir_client_conn(w.cl[0]), "after"));
+        for (i = 0; i < 2; i++) {
+            client_open(&w, i, tok, VERSION);
+            w.drop_type = types[t];
+            w.drop_left = 2;
+            CHECK(connect_within(&w, i, 3000000));
+            CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1); /* a resent RESPONSE does not connect twice */
+            CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "after"), WEIR_OK);
+            run(&w, 100000);
+            CHECK(got_text(weir_client_conn(w.cl[i]), "after"));
+            CHECK_EQ(weir_client_resume_token(w.cl[i], tok, sizeof tok), WEIR_TOKEN_SIZE);
+            client_close_mem(&w, i);
+        }
         world_close(&w);
     }
+}
+
+/* Whatever the token, a request gets a challenge and nothing else. A connection that is there goes on, and nobody
+ * connects from an address that has not answered. */
+static void test_a_request_alone_connects_nobody(void)
+{
+    static const uint8_t elsewhere[4] = {9, 9, 9, 9};
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE], buf[MTU], reply[MTU];
+    weir_server_event ev = {0, 0, 0, 0, 0}, none[8];
+    size_t n, rn;
+    int i;
+    world_open(&w, 4);
+    issue_token(tok, 4101, w.wall_s + 30, VERSION, 1);
+    for (i = 0; i < 2; i++) { /* with the issuer's token, then with the one to resume with */
+        client_open(&w, i, tok, VERSION);
+        n = weir_client_emit(w.cl[i], buf, sizeof buf, w.now);
+        CHECK_EQ(weir_server_recv(w.sv, buf, n, elsewhere, 4, w.now, w.wall_s, reply, sizeof reply, &rn), WEIR_OK);
+        CHECK(rn > 0 && rn < n && reply[0] == WEIR_HS_CHALLENGE);
+        CHECK_EQ(weir_server_poll(w.sv, none, 8), 0);
+        if (i > 0) break;
+        CHECK(connect_within(&w, 0, 1000000));
+        CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+        CHECK_EQ(weir_client_resume_token(w.cl[0], tok, sizeof tok), WEIR_TOKEN_SIZE);
+    }
+    client_close_mem(&w, 1);
+    CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "still here"), WEIR_OK);
+    run(&w, 100000);
+    CHECK(got_text(weir_client_conn(w.cl[0]), "still here"));
+    world_close(&w);
 }
 
 static void test_denials(void)
@@ -343,7 +377,7 @@ static void test_denials(void)
     world_close(&w);
 }
 
-/* Reconnecting with the resume token takes one round trip and replaces the old connection. */
+/* The resume token connects like the issuer's, once, and the new connection replaces the old one. */
 static void test_resume_and_replace(void)
 {
     world w;
@@ -358,7 +392,7 @@ static void test_resume_and_replace(void)
     client_close_mem(&w, 0); /* the process died; the server still holds the connection */
     client_open(&w, 1, resume, VERSION);
     CHECK(connect_within(&w, 1, 1000000));
-    CHECK_EQ(w.hs_s2c[1], 1); /* accept only */
+    CHECK_EQ(w.hs_s2c[1], 2); /* challenge, accept */
     {
         weir_server_event evs[8];
         size_t n = weir_server_poll(w.sv, evs, 8);
@@ -375,8 +409,7 @@ static void test_resume_and_replace(void)
         run(&w, 100000);
         CHECK(got_text(weir_client_conn(w.cl[1]), "back"));
     }
-    /* the resume token is single use too */
-    client_open(&w, 2, resume, VERSION);
+    client_open(&w, 2, resume, VERSION); /* used */
     CHECK(!connect_within(&w, 2, 1000000));
     CHECK_EQ(weir_client_deny_reason(w.cl[2]), WEIR_DENY_TOKEN);
     world_close(&w);
@@ -755,6 +788,7 @@ int main(void)
     test_connect();
     test_send_before_connected();
     test_lossy_handshake();
+    test_a_request_alone_connects_nobody();
     test_denials();
     test_resume_and_replace();
     test_rebind();

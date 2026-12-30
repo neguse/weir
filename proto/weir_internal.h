@@ -109,7 +109,10 @@ static inline uint32_t weir_ld32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
-static inline uint64_t weir_ld64(const uint8_t *p) { return (uint64_t)weir_ld32(p) | ((uint64_t)weir_ld32(p + 4) << 32); }
+static inline uint64_t weir_ld64(const uint8_t *p)
+{
+    return (uint64_t)weir_ld32(p) | ((uint64_t)weir_ld32(p + 4) << 32);
+}
 static inline void weir_st32(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)v;
@@ -135,31 +138,24 @@ static inline void weir_st64(uint8_t *p, uint64_t v)
 #define WEIR_NONCE_RESPONSE 2u
 #define WEIR_NONCE_ACCEPT 3u
 #define WEIR_NONCE_COOKIE 4u
-#define WEIR_NONCE_REQUEST 5u
 #define WEIR_REQUEST_SIZE 1024  /* requests are padded so a reply never amplifies */
 #define WEIR_RESPONSE_SIZE 512
 #define WEIR_TOKEN_PRIVATE 140 /* version, client_id, two keys, user data */
 #define WEIR_TOKEN_SEALED (WEIR_TOKEN_PRIVATE + 16)
-#define WEIR_TOKEN_CORE (1 + 8 + 24 + WEIR_TOKEN_SEALED) /* kind, expiry, nonce, sealed part: what a request carries */
-/* Token layout: version u32 | kind u8 | expire_s u64 | client_id u64 | c2s 32 | s2c 32 | nonce 24 | sealed */
-#define WEIR_TOK_KIND 4
-#define WEIR_TOK_EXPIRE 5
-#define WEIR_TOK_CLIENT 13
-#define WEIR_TOK_C2S 21
-#define WEIR_TOK_S2C 53
-#define WEIR_TOK_NONCE 85
-#define WEIR_TOK_SEALED 109
+/* What a request carries of a token, and the token's last part: expire_s u64 | nonce 24 | sealed */
+#define WEIR_TOKEN_CORE (8 + 24 + WEIR_TOKEN_SEALED)
+/* Token layout: version u32 | client_id u64 | c2s 32 | s2c 32 | core */
+#define WEIR_TOK_CLIENT 4
+#define WEIR_TOK_C2S 12
+#define WEIR_TOK_S2C 44
+#define WEIR_TOK_CORE 76
 /* Cookie: client_id, c2s, s2c, user data, addr_len, addr, issued_us, token_mac, token_expire_s */
 #define WEIR_COOKIE_PLAIN (8 + 32 + 32 + WEIR_USER_DATA + 1 + WEIR_ADDR_MAX + 8 + 8 + 8)
 #define WEIR_ACCEPT_BODY (1 + 4 + 1 + WEIR_CID_MAX + 2 + WEIR_TOKEN_SIZE + 4) /* ... and the server's credit */
-#define WEIR_CREDIT_BODY 4 /* the client's credit: in the response, and in the request, as resuming takes no response */
-#define WEIR_REQUEST_CREDIT (5 + WEIR_TOKEN_CORE) /* where in a request */
+#define WEIR_CREDIT_BODY 4 /* the client's credit, in the response */
 #define WEIR_COOKIE_SIZE (8 + WEIR_COOKIE_PLAIN + 16)
 
 void weir_hs_nonce(uint8_t *nonce, uint32_t kind, uint64_t seq);
-void weir_token_seal(uint8_t *out, const uint8_t *server_key, const uint8_t *plain);
-void weir_token_build(uint8_t *out, const uint8_t *server_key, uint32_t version, uint8_t kind, uint64_t expire_s,
-                      uint64_t client_id, const uint8_t *user_data, const uint8_t *random);
 int weir_token_open(const uint8_t *core, const uint8_t *server_key, uint8_t *plain);
 
 /* conn hooks for the handshake layer */

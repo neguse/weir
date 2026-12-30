@@ -129,21 +129,12 @@ int weir_client_recv(weir_client *cl, const void *datagram, size_t len, uint64_t
         /* the version in the header is authenticated with the packet; a server on another
          * version says so in a sealed ACCEPT, so it is not filtered here */
         if (len < WEIR_HS_HEADER) return WEIR_E_DROPPED;
-        if (d[0] == WEIR_HS_CHALLENGE) return cl->state == WEIR_CLIENT_CONNECTING ? handle_challenge(cl, d, len) : WEIR_E_DROPPED;
+        if (d[0] == WEIR_HS_CHALLENGE)
+            return cl->state == WEIR_CLIENT_CONNECTING ? handle_challenge(cl, d, len) : WEIR_E_DROPPED;
         if (d[0] == WEIR_HS_ACCEPT) return handle_accept(cl, d, len, now_us);
         return WEIR_E_DROPPED;
     }
     return weir_recv(cl->conn, datagram, len, now_us);
-}
-
-/* Our receive credit behind the first pos bytes; the tag proves the client holds the token's key. */
-static void seal_credit(weir_client *cl, uint8_t *out, size_t pos, uint32_t kind, uint64_t seq)
-{
-    uint8_t nonce[12], body[WEIR_CREDIT_BODY];
-    weir_hs_nonce(nonce, kind, seq);
-    weir_st32(body, weir_conn_own_credit(cl->conn));
-    weir_crypto_default()->seal(NULL, cl->token + WEIR_TOK_C2S, nonce, out, pos, body, sizeof body, out + pos,
-                                out + pos + sizeof body);
 }
 
 static size_t write_request(weir_client *cl, uint8_t *out, size_t cap)
@@ -152,23 +143,25 @@ static size_t write_request(weir_client *cl, uint8_t *out, size_t cap)
     memset(out, 0, WEIR_REQUEST_SIZE);
     out[0] = WEIR_HS_REQUEST;
     weir_st32(out + 1, cl->cfg.version);
-    out[5] = cl->token[WEIR_TOK_KIND];
-    memcpy(out + 6, cl->token + WEIR_TOK_EXPIRE, 8);
-    memcpy(out + 14, cl->token + WEIR_TOK_NONCE, 24);
-    memcpy(out + 38, cl->token + WEIR_TOK_SEALED, WEIR_TOKEN_SEALED);
-    seal_credit(cl, out, WEIR_REQUEST_CREDIT, WEIR_NONCE_REQUEST, 0); /* the same every time it is sent */
+    memcpy(out + 5, cl->token + WEIR_TOK_CORE, WEIR_TOKEN_CORE);
     return WEIR_REQUEST_SIZE;
 }
 
+/* The cookie, and behind it our receive credit. The tag proves that we hold the token's key. */
 static size_t write_response(weir_client *cl, uint8_t *out, size_t cap)
 {
+    uint8_t nonce[12], credit[WEIR_CREDIT_BODY];
+    size_t pos = WEIR_HS_HEADER + WEIR_COOKIE_SIZE;
     if (cap < WEIR_RESPONSE_SIZE) return 0;
     memset(out, 0, WEIR_RESPONSE_SIZE);
     out[0] = WEIR_HS_RESPONSE;
     weir_st32(out + 1, cl->cfg.version);
     weir_st64(out + 5, cl->resp_seq);
     memcpy(out + WEIR_HS_HEADER, cl->cookie, WEIR_COOKIE_SIZE);
-    seal_credit(cl, out, WEIR_HS_HEADER + WEIR_COOKIE_SIZE, WEIR_NONCE_RESPONSE, cl->resp_seq++);
+    weir_st32(credit, weir_conn_own_credit(cl->conn));
+    weir_hs_nonce(nonce, WEIR_NONCE_RESPONSE, cl->resp_seq++);
+    weir_crypto_default()->seal(NULL, cl->token + WEIR_TOK_C2S, nonce, out, pos, credit, sizeof credit, out + pos,
+                                out + pos + sizeof credit);
     return WEIR_RESPONSE_SIZE;
 }
 
