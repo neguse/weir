@@ -716,6 +716,18 @@ static void test_junk(void)
     world_close(&w);
 }
 
+/* An error leaves no answer: whoever calls looks at the length of the answer alone. */
+static void test_an_error_leaves_no_answer(void)
+{
+    world w;
+    uint8_t buf[MTU] = {0}, reply[MTU];
+    size_t rn = 77;
+    world_open(&w, 1);
+    CHECK_EQ(weir_server_recv(w.sv, buf, 1, w.addr[0], 4, w.now, w.wall_s, reply, MTU - 1, &rn), WEIR_E_INVALID);
+    CHECK_EQ(rn, 0);
+    world_close(&w);
+}
+
 /* More requests than requests_per_second from one address are not answered. */
 static void test_rate_limit(void)
 {
@@ -754,6 +766,7 @@ int main(void)
     test_too_long_before_connected();
     test_request_without_room();
     test_junk();
+    test_an_error_leaves_no_answer();
     test_rate_limit();
     return check_done("test_handshake");
 }

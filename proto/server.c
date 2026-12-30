@@ -375,10 +375,10 @@ int weir_server_recv_ecn(weir_server *sv, const void *datagram, size_t len, cons
     uint32_t index;
     slot *sl;
     int r;
+    if (reply_len) *reply_len = 0;
     if (!sv || !datagram || !addr || addr_len == 0 || addr_len > WEIR_ADDR_MAX || !reply || !reply_len ||
         reply_cap < sv->cfg.conn.mtu)
         return WEIR_E_INVALID;
-    *reply_len = 0;
     if (len == 0) return WEIR_E_DROPPED;
     if ((d[0] & WEIR_FIRST_LONG_MASK) == WEIR_FIRST_LONG) {
         if (len < WEIR_HS_HEADER) return WEIR_E_DROPPED;
