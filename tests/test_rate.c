@@ -405,6 +405,8 @@ static void test_jitter_does_not_hide_a_queue_of_our_own(void)
 static void test_a_shallow_queue_bounds_the_budget(void)
 {
     static const path p = {.queue_ms = 5}, shallower = {.queue_ms = 3}, lossy = {.queue_ms = 3, .loss_permille = 300};
+    static const path wider = {.queue_ms = 20, .middle_bps = LINK_BPS * 2, .last_bps = LINK_BPS * 2};
+    app slow = bulk;
     result r = run("shallow queue, bulk", &p, &bulk);
     CHECK(r.safe_max_bps <= LINK_BPS * 3 / 2);
     CHECK(r.got_bps >= LINK_BPS / 2);
@@ -414,6 +416,10 @@ static void test_a_shallow_queue_bounds_the_budget(void)
     r = run("shallow queue behind random loss, bulk", &lossy, &bulk);
     CHECK(r.safe_max_bps <= LINK_BPS * 2);
     CHECK(r.got_bps >= LINK_BPS / 2);
+    slow.frame_us = 50000; /* what it sends at once is several times the queue */
+    r = run("shallow queue, twice the width, 20 fps", &wider, &slow);
+    CHECK(r.safe_max_bps <= LINK_BPS * 2 * 3 / 2);
+    CHECK(r.got_bps >= LINK_BPS * 2 / 2);
 }
 
 static void test_a_path_that_stops_losing_is_not_taken_for_lossy(void)

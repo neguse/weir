@@ -555,6 +555,82 @@ static void test_spurious_loss(void)
     pair_close(&p);
 }
 
+/* Sends datagrams at once, of which the first arrive: a queue that is too short drops the last.
+ * Returns the length of the last one dropped, which is left in lost. */
+static size_t burst(pair *p, size_t count, size_t arrive, uint8_t *lost)
+{
+    static const uint8_t payload[1000];
+    uint8_t buf[MTU];
+    size_t n, i, len = 0;
+    p->now += 1000;
+    for (i = 0; i < count; i++) CHECK_EQ(send1(p->a, WEIR_UNRELIABLE, payload, sizeof payload, 0), WEIR_OK);
+    for (i = 0; (n = weir_emit(p->a, buf, sizeof buf, p->now)) > 0; i++) {
+        if (i < arrive) CHECK_EQ(weir_recv(p->b, buf, n, p->now), WEIR_OK);
+        else memcpy(lost, buf, len = n);
+    }
+    CHECK_EQ(i, count);
+    while ((n = weir_emit(p->b, buf, sizeof buf, p->now)) > 0) CHECK_EQ(weir_recv(p->a, buf, n, p->now), WEIR_OK);
+    drain(p->a, WEIR_EV_ACKED);
+    drain(p->b, WEIR_EV_MESSAGE);
+    return len;
+}
+
+static uint32_t loss_told(const pair *p)
+{
+    weir_signals sg;
+    weir_signals_get(p->a, &sg);
+    return sg.loss_permille;
+}
+
+/* The first packets of a burst alone would tell of an empty queue. */
+static void test_loss_is_told_of_the_whole_burst(void)
+{
+    pair p;
+    uint8_t lost[MTU];
+    int i;
+    pair_open(&p);
+    for (i = 0; i < 4; i++) burst(&p, 128, 96, lost);
+    CHECK_EQ(loss_told(&p), 250);
+    pair_close(&p);
+}
+
+/* A packet that comes when its loss has been told already is none of those counted since. */
+static void test_a_late_packet_is_no_gain(void)
+{
+    pair p;
+    uint8_t late[MTU], lost[MTU];
+    size_t n;
+    int i;
+    pair_open(&p);
+    n = burst(&p, 200, 199, late);
+    burst(&p, 100, 100, lost);
+    CHECK_EQ(loss_told(&p), 5);
+    CHECK_EQ(weir_recv(p.b, late, n, p.now), WEIR_OK);
+    for (i = 0; i < 4; i++) {
+        burst(&p, 100, 100, lost);
+        CHECK_EQ(loss_told(&p), 0);
+    }
+    pair_close(&p);
+}
+
+static void test_a_sleep_is_no_loss(void)
+{
+    pair p;
+    uint8_t lost[MTU];
+    int i;
+    pair_open(&p);
+    burst(&p, 100, 100, lost);
+    burst(&p, 100, 50, lost); /* half of it while falling asleep */
+    p.now += 30000000;
+    weir_conn_resume(p.a, p.now);
+    weir_conn_resume(p.b, p.now);
+    for (i = 0; i < 4; i++) {
+        burst(&p, 100, 100, lost);
+        CHECK_EQ(loss_told(&p), 0);
+    }
+    pair_close(&p);
+}
+
 static void test_tracking_limits(void)
 {
     pair p;
@@ -1940,6 +2016,29 @@ static void test_pmtud(void)
     CHECK_EQ(weir_conn_size(&ca), 0);
 }
 
+static void test_a_probe_too_large_is_no_loss(void)
+{
+    pair p;
+    weir_config ca, cb;
+    weir_stats st;
+    int i;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.max_mtu = cb.max_mtu = 1500;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 100; i++) {
+        CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "u", 1, 0), WEIR_OK);
+        run_mtu(&p, 10000, MTU);
+        drain(p.a, WEIR_EV_ACKED);
+        drain(p.b, WEIR_EV_MESSAGE);
+    }
+    weir_stats_get(p.a, &st);
+    CHECK(st.packets_lost >= 1);
+    CHECK_EQ(st.packets_lost, st.mtu_probes);
+    CHECK_EQ(loss_told(&p), 0);
+    pair_close(&p);
+}
+
 /* A pair whose datagrams have grown to 1500 bytes. */
 static void pair_open_grown(pair *p, uint32_t max_chunks)
 {
@@ -2915,6 +3014,7 @@ int main(void)
     test_aggregation_waits_anew();
     test_aggregation_runs_while_paced();
     test_pmtud();
+    test_a_probe_too_large_is_no_loss();
     test_path_shrinks_under_large_datagrams();
     test_small_probes_carry_the_message();
     test_small_probe_leaves_unreliable_whole();
@@ -2960,6 +3060,9 @@ int main(void)
     test_backpressure();
     test_fragmentation();
     test_spurious_loss();
+    test_loss_is_told_of_the_whole_burst();
+    test_a_late_packet_is_no_gain();
+    test_a_sleep_is_no_loss();
     test_tracking_limits();
     test_reliable_window();
     test_unacked_holds_only_itself();

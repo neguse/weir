@@ -280,7 +280,7 @@ typedef struct weir_signals {
     uint64_t rate_est_bps;      /* rate at which bytes left the path in the last round, lost ones too */
     uint64_t rate_safe_bps;
     uint64_t rate_probe_bps;
-    uint32_t loss_permille;     /* packets lost of the last 64 counted; one that was only late is not */
+    uint32_t loss_permille;     /* packets lost of all sent in a round trip, 64 at least; one only late is not */
     uint32_t ecn_ce_permille;   /* packets the peer received marked CE in the last round */
     uint32_t queued_bytes;      /* message bytes not yet acknowledged */
     uint32_t unsent_bytes;      /* message bytes not yet on the wire */

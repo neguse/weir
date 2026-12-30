@@ -30,7 +30,7 @@
 #define WEIR_JUDGE_PACKETS 16           /* late packets in a row, over a round trip, before a queue is believed */
 #define WEIR_USUAL_PACKETS 32           /* rtt samples in a block, over two round trips */
 #define WEIR_USUAL_BLOCKS 8             /* steps in which the usual rtt is forgotten */
-#define WEIR_LOSS_PACKETS 64            /* losses are judged over this many packets: an eighth of fewer is chance */
+#define WEIR_LOSS_PACKETS 64            /* losses are judged over no fewer: an eighth of less than that is chance */
 #define WEIR_INFLIGHT_MIN_PACKETS 4     /* the budget never holds back a sender with less than this out */
 #define WEIR_MIN_RTT_WINDOW_US 10000000 /* the lowest and the usual rtt are forgotten after this long */
 #define WEIR_REBIND_REPEATS 3           /* packets that carry REBIND after an address change */
@@ -113,8 +113,21 @@ typedef struct sent {
     uint32_t bytes;
     uint8_t state;
     uint8_t probe; /* an mtu probe: its fate sets the search range */
-    uint8_t nth;   /* its bit in loss_mask */
+    uint32_t nth;  /* in its tally, from 1; 0: in none */
 } sent;
+
+/* Packets sent one after the other, and how many of them were lost. */
+typedef struct tally {
+    uint64_t pn;    /* no packet before this one is among them */
+    uint64_t since; /* when the first left, when the last did, and the bytes of all but the first */
+    uint64_t until;
+    uint64_t bytes;
+    uint32_t count;
+    uint32_t lost;
+    uint32_t last;    /* the nth of the last one lost */
+    uint32_t run;     /* how many were lost in a row up to that one, */
+    uint32_t longest; /* and at most */
+} tally;
 
 typedef struct tsample {
     uint64_t t;
@@ -260,12 +273,8 @@ struct weir_conn {
     uint64_t late_acked;
     uint32_t late_inflight;
     uint64_t late_rtt;      /* the lowest rtt among packets sent since */
-    uint64_t loss_pn;       /* the packets losses are counted in: from here */
-    uint64_t loss_end;      /* to here, or WEIR_NO_TIME while more are to come */
-    uint32_t loss_sent;
-    uint64_t loss_mask;     /* which of them were lost, a bit each */
-    uint64_t loss_since;    /* when the first of them could leave, and acked_bytes then */
-    uint64_t loss_acked;
+    tally loss_open;        /* of what is being sent */
+    tally loss_due;         /* of what was sent before that: acks are still coming in */
     bool loss_again;        /* there were too many among those before, too */
     uint32_t loss_usual;    /* permille: what sending less did not cure */
     uint64_t loss_told;     /* when that was found */
@@ -450,7 +459,7 @@ static void ring_close_up(ring *r)
 }
 
 static int64_t pace_cap(const weir_conn *c);
-static void loss_begin(weir_conn *c, uint64_t now);
+static void loss_begin(weir_conn *c);
 static void set_pto_timer(weir_conn *c);
 static sent *sent_at(weir_conn *c, uint32_t i);
 static bool conn_over(const weir_conn *c);
@@ -615,7 +624,7 @@ weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uin
     c->rate_probe = c->rate_max && c->rate_safe >= c->rate_max ? 0 : c->rate_safe / 4;
     c->round_start = now_us;
     c->cc_updated = now_us;
-    loss_begin(c, now_us);
+    loss_begin(c);
     c->pace_last = now_us;
     c->pace_credit = pace_cap(c); /* a fresh connection may burst one quantum */
     c->budget_last = now_us;
@@ -822,7 +831,7 @@ static void conn_resume(weir_conn *c, uint64_t now)
     c->round_start = now;
     c->trial = TRIAL_NONE; /* the time asleep is neither a delay nor an answer */
     c->late_n = c->block_n = 0;
-    loss_begin(c, now);
+    loss_begin(c);
     c->loss_timer = WEIR_NO_TIME;
     c->ka_due = c->cfg.keepalive_us > 0; /* the binding is probably gone: say hello now */
     c->pto_count = 0;
@@ -1420,34 +1429,61 @@ static void delay_sample(weir_conn *c, uint64_t pn, uint64_t rtt, uint64_t now)
     delay_judge(c, now);
 }
 
-static void loss_begin(weir_conn *c, uint64_t now)
+static void tally_begin(tally *t, uint64_t pn)
 {
-    c->loss_pn = c->next_pn;
-    c->loss_end = WEIR_NO_TIME;
-    c->loss_sent = 0;
-    c->loss_mask = 0;
-    c->loss_since = now;
-    c->loss_acked = c->acked_bytes;
+    memset(t, 0, sizeof *t);
+    t->pn = pn;
 }
 
-/* Path mtu probes are lost for a reason of their own. */
-static bool loss_counts(const weir_conn *c, const sent *s)
+/* From the next packet on. */
+static void loss_begin(weir_conn *c)
 {
-    return s->pn >= c->loss_pn && s->pn < c->loss_end && !s->probe;
+    tally_begin(&c->loss_open, c->next_pn);
+    tally_begin(&c->loss_due, c->next_pn);
+}
+
+static void loss_sent(weir_conn *c, sent *s)
+{
+    tally *t = &c->loss_open;
+    if (t->count == 0) t->since = s->time_sent;
+    else t->bytes += s->bytes;
+    t->until = s->time_sent;
+    s->nth = ++t->count;
+}
+
+/* The one a packet is in, if there is still to be a verdict on it. */
+static tally *loss_tally(weir_conn *c, const sent *s)
+{
+    if (s->nth == 0 || s->pn < c->loss_due.pn) return NULL;
+    return s->pn < c->loss_open.pn ? &c->loss_due : &c->loss_open;
+}
+
+static void loss_declared(weir_conn *c, const sent *s)
+{
+    tally *t = loss_tally(c, s);
+    if (!t) return;
+    t->run = s->nth == t->last + 1 ? t->run + 1 : 1;
+    t->last = s->nth;
+    if (t->run > t->longest) t->longest = t->run;
+    t->lost++;
+}
+
+/* It was only late. The longest run still has it, and can be longer than all that is lost. */
+static void loss_revoked(weir_conn *c, const sent *s)
+{
+    tally *t = loss_tally(c, s);
+    if (t) t->lost--;
 }
 
 /* A full queue goes on delivering, so what it drops is spread among what gets through. While a
  * radio is out of reach nothing does: the longest run is left out. And a loss that is gone by
  * itself would look cured by any cut, so it has to last before a cut can tell anything. */
-static void loss_judge(weir_conn *c, uint64_t now)
+static void loss_judge(weir_conn *c, const tally *t, uint64_t now)
 {
-    uint64_t got = (c->acked_bytes - c->loss_acked) * 1000000 / umax(now - c->loss_since, 1), m;
-    uint32_t lost = 0, run = 0, spread;
+    uint64_t left = t->bytes * 1000000 / umax(t->until - t->since, 1); /* how fast they were sent */
+    uint32_t spread = t->lost > t->longest ? (t->lost - t->longest) * 1000 / (t->count - t->longest) : 0;
     bool again = c->loss_again;
-    for (m = c->loss_mask; m; m &= m - 1) lost++;
-    for (m = c->loss_mask; m; m &= m << 1) run++;
-    c->loss_permille = lost * 1000 / WEIR_LOSS_PACKETS;
-    spread = run < WEIR_LOSS_PACKETS ? (lost - run) * 1000 / (WEIR_LOSS_PACKETS - run) : 0;
+    c->loss_permille = t->lost * 1000 / t->count;
     c->loss_again = false;
     if (now > c->loss_told + WEIR_MIN_RTT_WINDOW_US) c->loss_usual = 0; /* the path may have changed */
     if (c->trial == TRIAL_LOSS) {
@@ -1457,12 +1493,28 @@ static void loss_judge(weir_conn *c, uint64_t now)
         c->loss_told = now;
         trial_undo(c, now);
     } else if (c->trial == TRIAL_NONE && 8 * (1000 - spread) < WEIR_CUT_NUM * (1000 - c->loss_usual) &&
-               2000 * got >= c->rate_safe * (1000 - c->loss_permille)) {
-        /* below half of what is safe it is not us */
-        if (again) trial_start(c, TRIAL_LOSS, spread, got, now);
-        else c->loss_again = true;
+               2 * left >= c->rate_safe) { /* below half of what is safe it is not us */
+        if (again) {
+            trial_start(c, TRIAL_LOSS, spread, left * (1000 - c->loss_permille) / 1000, now);
+            loss_begin(c); /* what was sent before the cut tells nothing about it */
+        } else {
+            c->loss_again = true;
+        }
     }
-    loss_begin(c, now);
+}
+
+/* At the end of a round all that was sent before it has had a round trip to be acknowledged. Every packet
+ * counts: the first ones of a burst alone find the queue empty. */
+static void loss_round(weir_conn *c, uint64_t now)
+{
+    tally due = c->loss_due;
+    if (c->loss_open.count >= WEIR_LOSS_PACKETS) {
+        c->loss_due = c->loss_open;
+        tally_begin(&c->loss_open, c->next_pn);
+    } else {
+        tally_begin(&c->loss_due, c->loss_open.pn);
+    }
+    if (due.count > 0) loss_judge(c, &due, now);
 }
 
 static void round_end(weir_conn *c, uint64_t now)
@@ -1481,6 +1533,7 @@ static void round_end(weir_conn *c, uint64_t now)
     trend_fit(c);
     if (ce > 0) rate_follow(c, rate_bound(c, umin(c->rate_est, c->rate_safe) * WEIR_CUT_NUM / 8), now);
     else rate_follow(c, rate_bound(c, umax(c->rate_safe, c->rate_est * WEIR_GROW_NUM / 4)), now);
+    loss_round(c, now);
     round_begin(c, now);
 }
 
@@ -1773,7 +1826,7 @@ static void sent_push(weir_conn *c, uint64_t pn, uint64_t now, uint64_t ref_firs
     s->bytes = bytes;
     s->state = state;
     s->probe = 0;
-    s->nth = (uint8_t)(c->loss_sent % WEIR_LOSS_PACKETS);
+    s->nth = 0;
     c->sent_count++;
 }
 
@@ -1804,7 +1857,7 @@ static void packet_resolved(weir_conn *c, sent *s, bool acked)
         c->acked_bytes += s->bytes;
     } else {
         c->st.packets_lost++;
-        if (loss_counts(c, s)) c->loss_mask |= (uint64_t)1 << s->nth;
+        loss_declared(c, s);
     }
 }
 
@@ -1820,7 +1873,7 @@ static void packet_spurious(weir_conn *c, sent *s, uint64_t now)
     resolve_refs(c, s, true);
     c->st.packets_lost_spurious++;
     c->acked_bytes += s->bytes;
-    if (loss_counts(c, s)) c->loss_mask &= ~((uint64_t)1 << s->nth);
+    loss_revoked(c, s);
     trace(c, WEIR_TR_LOST, now, s->pn, 1);
     c->reo_persist = WEIR_REO_PERSIST;
     if (now < c->reo_grow_end) return; /* the window grows one step per RTT */
@@ -1986,7 +2039,6 @@ static int process_ack(weir_conn *c, const uint8_t *body, size_t len, uint64_t n
     c->probes_pending = 0;
     detect_lost(c, now);
     if (c->largest_acked >= c->round_end_pn) round_end(c, now);
-    if (c->largest_acked >= c->loss_end) loss_judge(c, now);
     return 0;
 }
 
@@ -2478,7 +2530,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         if (c->probes_pending) c->probes_pending--;
         set_pto_timer(c);
         c->round_sent++;
-        if (c->loss_end == WEIR_NO_TIME && ++c->loss_sent == WEIR_LOSS_PACKETS) c->loss_end = c->next_pn;
+        loss_sent(c, sent_at(c, c->sent_count - 1));
         if (chunks_written > 0 || pad_len > 0) {
             c->pace_credit -= (int64_t)pos;
             budget_spend(c, now, pos);
