@@ -1985,7 +1985,7 @@ static void test_sleep_resume(void)
 /* Pumps with buffers large enough for probes; drops datagrams above path_max. */
 static int pump_mtu(pair *p, uint32_t path_max)
 {
-    uint8_t buf[1500];
+    static uint8_t buf[65535];
     size_t n;
     int moved = 0;
     while ((n = weir_emit(p->a, buf, sizeof buf, p->now)) > 0) {
@@ -2101,6 +2101,33 @@ static void test_pmtud(void)
     /* configuration: max_mtu below mtu is refused */
     ca.max_mtu = MTU - 1;
     CHECK_EQ(weir_conn_size(&ca), 0);
+}
+
+/* Padding of any size is a frame that the peer can read, and no longer than the datagram may be: above 16383 bytes its
+ * length takes four of them. */
+static void test_large_padding(void)
+{
+    static const uint16_t sizes[] = {16402, 16403, 16404, 16405, 16406, 16407, 16408, 16409, 16410, 20001, 65535};
+    size_t i;
+    for (i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+        pair p;
+        weir_config ca, cb;
+        weir_stats st;
+        cfg_for(&ca, 0xA0);
+        cfg_for(&cb, 0xA1);
+        ca.max_mtu = cb.max_mtu = sizes[i];
+        pair_open_cfg(&p, &ca, &cb);
+        CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "hi", 2, 1), WEIR_OK);
+        run_mtu(&p, 100000, sizes[i]);
+        CHECK_EQ(weir_probe(p.a, 2u * sizes[i]), WEIR_OK);
+        run_mtu(&p, 100000, sizes[i]);
+        weir_stats_get(p.a, &st);
+        CHECK(st.mtu_in_use > sizes[i] - 16u);
+        CHECK_EQ(st.mtu_probes, 1);
+        CHECK(st.padding_bytes_sent > 2u * sizes[i]);
+        CHECK_EQ(st.packets_acked, st.packets_sent);
+        pair_close(&p);
+    }
 }
 
 static void test_a_probe_too_large_is_no_loss(void)
@@ -3101,6 +3128,7 @@ int main(void)
     test_aggregation_waits_anew();
     test_aggregation_runs_while_paced();
     test_pmtud();
+    test_large_padding();
     test_a_probe_too_large_is_no_loss();
     test_path_shrinks_under_large_datagrams();
     test_small_probes_carry_the_message();

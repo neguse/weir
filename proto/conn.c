@@ -2217,6 +2217,17 @@ static size_t write_chunk_frame(weir_conn *c, uint8_t *out, size_t cap, uint32_t
     return pos + ch->part;
 }
 
+/* A PADDING frame that carries want bytes, or what room leaves beside its header; want tells how many. */
+static size_t write_padding(uint8_t *out, size_t room, size_t *want)
+{
+    size_t pos = 1 + weir_varint_size(room); /* the length of what fits takes no more than that of room */
+    if (*want > room - pos) *want = room - pos;
+    out[0] = WEIR_FR_PADDING;
+    pos = 1 + weir_varint_write(out + 1, room - 1, *want);
+    memset(out + pos, 0, *want);
+    return pos + *want;
+}
+
 /* The oldest in-flight reliable chunk, to carry in a probe. While probes go unanswered the second of
  * each two takes the others in turn: the peer may have to refuse the oldest until one of them is there. */
 static uint32_t probe_candidate(weir_conn *c)
@@ -2341,11 +2352,8 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         pos = hdr;
         out[pos++] = WEIR_FR_PING;
         out[pos++] = 0;
-        want = c->pmtu_probe_size - WEIR_TAG - pos - 3;
-        out[pos++] = WEIR_FR_PADDING;
-        pos += weir_varint_write(out + pos, 2, want);
-        memset(out + pos, 0, want);
-        pos += want;
+        want = c->pmtu_probe_size - WEIR_TAG - pos;
+        pos += write_padding(out + pos, want, &want);
         packet_nonce(nonce, pn);
         c->crypto.seal(c->crypto.ctx, c->cfg.send_key, nonce, out, hdr, out + hdr, pos - hdr, out + hdr, out + pos);
         pos += WEIR_TAG;
@@ -2478,19 +2486,14 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
     if (chunks_written > 0) ack_eliciting = true;
     if (have_data && c->probe_pending > 0 && limit - pos > 3) {
         /* padding fills what is left; alone it goes with a PING so it is acknowledged */
-        size_t room = limit - pos - 3, want = c->probe_pending;
-        if (want > room) want = room;
-        if (!ack_eliciting && limit - pos - 2 - 3 >= 1) {
+        size_t want = c->probe_pending;
+        if (!ack_eliciting && limit - pos > 2 + 3) {
             out[pos++] = WEIR_FR_PING;
             out[pos++] = 0;
             ping_len = 2;
             ack_eliciting = true;
-            if (want > limit - pos - 3) want = limit - pos - 3;
         }
-        out[pos++] = WEIR_FR_PADDING;
-        pos += weir_varint_write(out + pos, limit - pos, want);
-        memset(out + pos, 0, want);
-        pos += want;
+        pos += write_padding(out + pos, limit - pos, &want);
         pad_len = (uint32_t)want;
         c->probe_pending -= (uint32_t)want;
     }
