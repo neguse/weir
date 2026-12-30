@@ -40,12 +40,14 @@ WEIR_API int weir_rt_fd(const weir_rt *t); /* for the caller's poll loop; -1 if 
 WEIR_API void weir_rt_close(weir_rt *t);
 WEIR_API int weir_rt_error(const weir_rt *t); /* last platform error code */
 
-/* ---- UDP ---- */
+/* ---- UDP ----
+ * One socket, any number of peers. What goes wrong with one datagram or one peer stops neither
+ * a receive nor a batch: that datagram is gone, as if the network had lost it. */
 typedef struct weir_rt_udp_config {
     uint8_t bind_addr[WEIR_ADDR_MAX]; /* family 6 gives a dual-stack socket when the platform allows */
     uint8_t bind_len;
     uint8_t dscp;    /* 0..63, set on every datagram. A WAN strips it, a LAN and WiFi go by it */
-    uint8_t ecn;     /* 1: mark datagrams ECT(0) and read marks on receive */
+    uint8_t ecn;     /* 1: mark datagrams ECT(0), and read the marks of those received, except on Windows */
     uint8_t gso;     /* 1: on Linux, equal-sized datagrams to one peer in a batch go as one segmented
                         send (UDP_SEGMENT); turned off by itself where the kernel refuses */
     uint32_t mtu;    /* largest datagram sent or received through it: the core's max_mtu. 0 for 1200 */
@@ -68,7 +70,8 @@ WEIR_API size_t weir_rt_send_batch(weir_rt *t, const uint8_t *bufs, const size_t
 
 /* ---- TCP ----
  * A fallback where UDP does not pass: each datagram goes as a 2-byte big-endian length and
- * its bytes. One stream is one peer; addresses are the peer's, ECN is ignored. */
+ * its bytes. The core runs on it unchanged, but whatever the network loses holds back all that
+ * comes after it. One stream is one peer; addresses are the peer's, ECN is ignored. */
 WEIR_API weir_rt *weir_rt_tcp_connect(const uint8_t *addr, size_t addr_len, uint32_t mtu);
 typedef struct weir_rt_listener weir_rt_listener;
 WEIR_API weir_rt_listener *weir_rt_tcp_listen(const uint8_t *addr, size_t addr_len, uint32_t mtu);

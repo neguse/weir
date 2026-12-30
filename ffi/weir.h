@@ -74,10 +74,13 @@ typedef struct weir_event {
     uint64_t tag;
 } weir_event;
 
-/* How to send one message. Lanes are scheduled by lane_priority, then lane_weight, and
- * share the peer's room for reliable messages the same way. Each lane orders its reliable
- * messages on its own, so one that waits for a lost message never holds another back. slot
- * and deadline_us are for unreliable modes only. */
+/* How to send one message. Lanes are scheduled by lane_priority, then lane_weight. Within a
+ * lane, what was lost goes first, then messages go in the order they were sent. Each lane
+ * orders its reliable messages on its own, so one that waits for a lost message never holds
+ * another back. Lanes share the peer's room for reliable messages by priority and weight too:
+ * while a large one waits for enough of it, lanes of lower priority start none. Unreliable
+ * messages need none of that room, and pass. slot and deadline_us are for unreliable modes
+ * only. */
 typedef struct weir_msg {
     uint64_t tag;         /* handed back in WEIR_EV_ACKED / LOST / EXPIRED */
     uint64_t deadline_us; /* 0: none. Not on the wire by then: WEIR_EV_EXPIRED, nothing sent */
@@ -88,6 +91,7 @@ typedef struct weir_msg {
     uint32_t reserved;
 } weir_msg;
 
+/* Both peers must have the same mtu, lane_count and reliable_window: nothing compares them. */
 typedef struct weir_config {
     uint8_t local_cid[WEIR_CID_MAX];  /* expected on datagrams we receive */
     uint8_t remote_cid[WEIR_CID_MAX]; /* written on datagrams we send */
@@ -101,14 +105,18 @@ typedef struct weir_config {
                              datagrams that large once one was acknowledged (DPLPMTUD). Datagrams up
                              to this size are accepted. 0: no probing */
     uint32_t send_bytes;        /* outgoing message buffer: a message stays until it is acknowledged
-                                   or lost. The budget fills three quarters */
+                                   or lost. The budget fills three quarters. Bulk data over a path that
+                                   loses packets needs room for the few round trips a resend can take */
     uint32_t recv_bytes;        /* incoming message buffer. Reliable messages get seven eighths of it, and
                                    none longer than that can arrive: the handshake tells the peer, whose
-                                   weir_send refuses it */
+                                   weir_send refuses it. Ordered ones that wait for a missing one stay
+                                   here, so a small buffer slows bulk data down, but never stops it */
     uint32_t max_messages;      /* outgoing messages alive at once, all modes */
     uint32_t reliable_window;   /* per lane and reliable mode: sequence span allowed in flight on send
-                                   and buffered on receive. Peers must use the same value. */
-    uint32_t lane_count;        /* 1..WEIR_LANES_MAX, same on both peers */
+                                   and buffered on receive, from the oldest message not yet acknowledged
+                                   on. Bulk data needs one as long as what goes out while a message is
+                                   sent again */
+    uint32_t lane_count;        /* 1..WEIR_LANES_MAX */
     uint8_t lane_priority[WEIR_LANES_MAX]; /* lower goes first, strictly */
     uint8_t lane_weight[WEIR_LANES_MAX];   /* share of the bytes among lanes of equal priority, 1..255 */
     uint32_t lane_timeout_us[WEIR_LANES_MAX]; /* while the lane has data in flight, silence this long is
@@ -146,7 +154,10 @@ typedef struct weir_config {
     /* Send rate control. The budget tracks the rate the network confirmed, between min and
      * max (0: no max). Queueing delay or loss that lasts lowers it, and it returns if sending
      * less did not help; ECN marks lower it with the fall time constant. It rises with the
-     * rise one as deliveries prove more is fine. */
+     * rise one as deliveries prove more is fine. Sending little does not lower it.
+     * Nothing is dropped to keep to the rate: data beyond the budget queues, and leaves at up to
+     * a quarter more than safe and probe. So only an application that keeps to the budget stays
+     * within max on average. Acks, probes for lost packets and CLOSE are never held. */
     uint64_t initial_rate_bps;
     uint64_t min_rate_bps;
     uint64_t max_rate_bps;
@@ -235,8 +246,8 @@ WEIR_API int weir_conn_rotate_keys(weir_conn *c);
 WEIR_API int weir_send(weir_conn *c, const weir_msg *m, const void *data, size_t len);
 
 /* Feed one received datagram. WEIR_OK, WEIR_E_DROPPED, or WEIR_E_NOSPACE when the receive
- * buffer is full: the datagram is then not acknowledged and its reliable contents come
- * again once events have been polled. */
+ * buffer is full, because the application polls too rarely or too many messages are there only
+ * in part: the datagram is then not acknowledged and its reliable contents come again. */
 WEIR_API int weir_recv(weir_conn *c, const void *datagram, size_t len, uint64_t now_us);
 /* Same, with the datagram's ECN codepoint (enum weir_ecn); CE marks reach the peer's rate control. */
 WEIR_API int weir_recv_ecn(weir_conn *c, const void *datagram, size_t len, uint64_t now_us, uint32_t ecn);
@@ -264,8 +275,9 @@ WEIR_API const uint8_t *weir_recv_base(const weir_conn *c);
 WEIR_API void weir_stats_get(const weir_conn *c, weir_stats *out);
 
 /* Bytes the application may hand to weir_send now: safe is what the network has carried
- * without queueing, probe is what it may try on top. Both are payload bytes, header, tag
- * and ack overhead already taken off. Probe is zero at max_rate_bps. */
+ * without queueing, probe is what it may try on top, a quarter of safe and zero at
+ * max_rate_bps. Both are payload bytes: header, tag and ack overhead is already taken off, and
+ * so is what weir_send took and has not sent yet. */
 typedef struct weir_budget {
     uint32_t safe_bytes;
     uint32_t probe_bytes;
@@ -293,13 +305,20 @@ typedef struct weir_signals {
 } weir_signals;
 
 /* The budget for messages like m, of len bytes each. Ask before each message and send it if the sum
- * is at least len. One answer is good for several that are alike, as many as it covers.
+ * covers it. One answer is good for several that are alike, as many as it covers:
+ *
+ *     weir_budget_get(c, now, &m, len, &b);
+ *     if (b.safe_bytes + b.probe_bytes >= len) weir_send(c, &m, data, len);
+ *
+ * The budget holds what the rate lets through in 50 ms, or from one read to the next where that usually
+ * takes longer, up to a second. It covers a longer message whole once half of that has gathered. What
+ * goes out beyond the budget comes off the next ones, up to as much as it holds. It closes while more
+ * awaits its ack than the safe rate accounts for, so it stops soon after the acks do.
  *
  * weir_send takes what the budget covers: it leaves a quarter of send_bytes free for what is sent
  * whatever the budget says, and an eighth of max_messages, max_chunks and the reliable_window that m
- * goes through. It closes while more awaits its ack than the safe rate accounts for. A message too long
- * for all this is covered whole once nothing else is in its way. What goes out beyond the budget comes
- * off the next ones. What weir_send would never take is covered as well, so that its error tells why. */
+ * goes through. A message too long for what that leaves is covered once nothing else is there.
+ * What weir_send would never take is covered as well, so that its error tells why. */
 WEIR_API void weir_budget_get(weir_conn *c, uint64_t now_us, const weir_msg *m, size_t len, weir_budget *out);
 WEIR_API void weir_signals_get(const weir_conn *c, weir_signals *out);
 /* Both 0 keep the configured bounds. max 0 means no ceiling. */
@@ -326,8 +345,9 @@ enum weir_ecn { WEIR_ECN_NONE = 0, WEIR_ECN_ECT1 = 1, WEIR_ECN_ECT0 = 2, WEIR_EC
 /* ---- connect tokens ----
  * The token issuer (a backend the server trusts) and the server share server_key. A token
  * carries fresh keys for one connection; the private part only the server can read. The
- * client hands the whole token to weir_client_init. random is 88 bytes: two keys and a
- * nonce, drawn by the issuer. Returns WEIR_TOKEN_SIZE, or 0 if out is too small. */
+ * client hands the whole token to weir_client_init. expire_s is Unix time. random is 88
+ * bytes: two keys and a nonce, drawn by the issuer. Returns WEIR_TOKEN_SIZE, or 0 if out is
+ * too small. */
 WEIR_API size_t weir_token_write(uint8_t *out, size_t cap, const uint8_t *server_key, uint32_t version,
                                  uint64_t expire_s, uint64_t client_id, const uint8_t *user_data,
                                  const uint8_t *random);

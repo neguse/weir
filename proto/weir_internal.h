@@ -15,11 +15,15 @@
 #define WEIR_ROOM_RETRY_US 1000 /* no room to send: look for some again after the shortest wait poll() knows */
 #define WEIR_NONE UINT32_MAX
 
-/* First byte of a data packet: 0b0000_1kpp. Values 8..15 are unassigned in
- * RFC 7983 / RFC 9443 demultiplexing, so Weir can share a port with STUN, DTLS,
- * RTP and QUIC. k = key phase, which tells the two keys of a rotation apart, pp = packet
- * number length - 1.
- * 0b0000_01tt (4..7) is reserved for handshake packets that carry a version. */
+/* A data packet is its first byte, the connection id (0..8 bytes, always as many in one direction),
+ * the packet number cut to 1..4 bytes, then the frames, sealed. What comes before the frames is their
+ * associated data, the packet number is the nonce, and a 16-byte tag comes last. Each direction has
+ * its own key. No frame is read before the tag has been verified.
+ *
+ * First byte: 0b0000_1kpp. Values 8..15 are unassigned in RFC 7983 / RFC 9443 demultiplexing, so
+ * Weir can share a port with STUN, DTLS, RTP and QUIC. k = key phase, which tells the two keys of a
+ * rotation apart, pp = packet number length - 1.
+ * 0b0000_01tt (4..7) are handshake packets, which carry a version. */
 #define WEIR_FIRST_SHORT 0x08u
 #define WEIR_FIRST_SHORT_MASK 0xF8u
 #define WEIR_FIRST_LONG 0x04u
@@ -27,14 +31,16 @@
 #define WEIR_FIRST_KEY_PHASE 0x04u
 #define WEIR_FIRST_PN_MASK 0x03u
 
-/* Frames are type (1 byte), length (varint), body. Unknown types are skipped. */
+/* Frames are type (1 byte), length (varint), body. Unknown types are skipped, and still acknowledged. */
 #define WEIR_FR_PADDING 0x00u
 #define WEIR_FR_PING 0x01u
-#define WEIR_FR_ACK 0x02u
+#define WEIR_FR_ACK 0x02u    /* ranges, delay and ECN counts as in QUIC; the first one in a packet counts */
 #define WEIR_FR_CLOSE 0x03u
 #define WEIR_FR_REBIND 0x04u /* the server moved the client to a new source address */
 #define WEIR_FR_FLOW 0x05u   /* body: varint, the total reliable bytes the sender may have sent */
-#define WEIR_FR_MSG 0x10u /* 0x10..0x17: low bits below */
+/* 0x10..0x17: low bits below. Body: the lane, the sequence number unless the mode is unreliable, the length of
+ * the whole message and the offset of this part if it is a fragment, all varints, then the bytes. */
+#define WEIR_FR_MSG 0x10u
 #define WEIR_FR_MSG_MASK 0xF8u
 #define WEIR_FR_MSG_RELIABLE 0x01u
 #define WEIR_FR_MSG_ORDERED 0x02u /* sequenced when unreliable */

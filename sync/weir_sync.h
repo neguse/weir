@@ -33,8 +33,9 @@ WEIR_API int weir_sync_remove(weir_sync *s, uint64_t id);
 WEIR_API uint32_t weir_sync_count(const weir_sync *s);
 
 /* One tick: every entity accumulates its priority, then the highest accumulated ones
- * are picked while their costs fit budget_bytes (an entity that does not fit is passed
- * over for cheaper ones). Picked entities start again from zero, so nothing starves:
+ * are picked while their costs fit budget_bytes, which is what weir_budget_get says for the
+ * messages they will go in (an entity that does not fit is passed over for cheaper ones).
+ * Picked entities start again from zero, so nothing starves:
  * low priority only means fewer picks. Returns how many ids were written. */
 WEIR_API size_t weir_sync_pick(weir_sync *s, uint64_t now_us, uint32_t budget_bytes, uint64_t *out_ids, size_t cap);
 
