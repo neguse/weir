@@ -65,7 +65,7 @@ size_t weir_rt_client_pump(weir_client *cl, weir_rt *t, const uint8_t *server_ad
     for (;;) {
         size_t len = weir_client_emit(cl, outbuf, t->mtu, now_us);
         if (len == 0) break;
-        if (weir_rt_send(t, outbuf, len, server_addr, addr_len, WEIR_ECN_ECT0) != 0) break;
+        if (t->ops->send(t, outbuf, len, server_addr, addr_len, WEIR_ECN_ECT0) < 0) break;
     }
     return received;
 }

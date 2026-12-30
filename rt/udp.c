@@ -13,11 +13,21 @@ static int tos_of(const weir_rt *t, uint32_t ecn)
     return (int)(((uint32_t)t->dscp << 2) | (t->ecn ? (ecn & 3u) : 0u));
 }
 
+/* Out of room for now, the socket or the interface under it: the next one would not go either. */
+static bool no_room(int err)
+{
+#ifdef _WIN32
+    return weir_rt_would_block(err) || err == WSAENOBUFS;
+#else
+    return weir_rt_would_block(err) || err == ENOBUFS;
+#endif
+}
+
 static int udp_send(weir_rt *t, const void *data, size_t len, const uint8_t *addr, size_t addr_len, uint32_t ecn)
 {
     struct sockaddr_storage ss;
     size_t sl = weir_rt_to_sockaddr(addr, addr_len, t->v6, &ss);
-    if (sl == 0) return -1;
+    if (sl == 0) return 1;
     if (t->ecn) { /* per-datagram marks: set the TOS before each send */
         int tos = tos_of(t, ecn ? ecn : WEIR_ECN_ECT0);
         if (t->v6) setsockopt(t->fd, IPPROTO_IPV6, IPV6_TCLASS, (const char *)&tos, sizeof tos);
@@ -29,7 +39,7 @@ static int udp_send(weir_rt *t, const void *data, size_t len, const uint8_t *add
     if (sendto(t->fd, data, len, 0, (struct sockaddr *)&ss, (weir_socklen)sl) == (ssize_t)len) return 0;
 #endif
     t->error = weir_sock_errno();
-    return -1;
+    return no_room(t->error) ? -1 : 1;
 }
 
 #ifndef _WIN32
@@ -189,7 +199,7 @@ static size_t udp_send_gso(weir_rt *t, const uint8_t *bufs, const size_t *lens, 
     memcpy(CMSG_DATA(c), &seg, sizeof seg);
     if (sendmsg(t->fd, &msg, 0) < 0) {
         int err = weir_sock_errno();
-        if (weir_rt_would_block(err)) return 0;
+        if (no_room(err)) return 0;
         t->gso = false; /* the kernel or the interface has no offload: never again on this socket */
         return 0;
     }
@@ -206,8 +216,7 @@ static size_t udp_send_batch(weir_rt *t, const uint8_t *bufs, const size_t *lens
     struct mmsghdr msgs[WEIR_RT_BATCH];
     struct iovec iovs[WEIR_RT_BATCH];
     struct sockaddr_storage names[WEIR_RT_BATCH];
-    size_t i, n = 0, gso;
-    int r;
+    size_t i, n, gso;
     if (count > WEIR_RT_BATCH) count = WEIR_RT_BATCH;
     if (t->ecn) {
         int tos = tos_of(t, ecn ? ecn : WEIR_ECN_ECT0);
@@ -222,24 +231,25 @@ static size_t udp_send_batch(weir_rt *t, const uint8_t *bufs, const size_t *lens
     }
     memset(msgs, 0, sizeof msgs);
     for (i = 0; i < count; i++) {
-        size_t sl = weir_rt_to_sockaddr(addrs + i * WEIR_ADDR_MAX, addr_lens[i], t->v6, &names[i]);
-        if (sl == 0) break;
         iovs[i].iov_base = (void *)(bufs + i * t->mtu);
         iovs[i].iov_len = lens[i];
-        msgs[i].msg_hdr.msg_name = &names[i];
-        msgs[i].msg_hdr.msg_namelen = (socklen_t)sl;
+        msgs[i].msg_hdr.msg_name = &names[i]; /* 0 long for an address of the other family, which the kernel refuses */
+        msgs[i].msg_hdr.msg_namelen =
+            (socklen_t)weir_rt_to_sockaddr(addrs + i * WEIR_ADDR_MAX, addr_lens[i], t->v6, &names[i]);
         msgs[i].msg_hdr.msg_iov = &iovs[i];
         msgs[i].msg_hdr.msg_iovlen = 1;
-        n++;
     }
-    if (n == 0) return 0;
-    r = sendmmsg(t->fd, msgs, (unsigned int)n, 0);
-    if (r < 0) {
-        int err = weir_sock_errno();
-        if (!weir_rt_would_block(err)) t->error = err;
-        return 0;
+    for (n = 0; n < count;) { /* the kernel stops at one that it refuses, and says why when asked to start with it */
+        int r = sendmmsg(t->fd, msgs + n, (unsigned int)(count - n), 0);
+        if (r < 0) {
+            int err = weir_sock_errno();
+            if (no_room(err)) break;
+            t->error = err;
+            r = 1;
+        }
+        n += (size_t)r;
     }
-    return (size_t)r;
+    return n;
 }
 #endif
 

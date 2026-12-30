@@ -632,7 +632,8 @@ static int wt_send_impl(weir_rt *t, const void *data, size_t len, const uint8_t 
     wt_ep *ep = (wt_ep *)t;
     uint32_t slot;
     (void)addr, (void)addr_len, (void)ecn;
-    if (t->failed || !ep->session_open || len == 0 || len > t->mtu) return -1;
+    if (len == 0 || len > t->mtu) return 1;
+    if (t->failed || !ep->session_open) return -1;
     if (ep->sq_count == WT_DGRAM_QUEUE) return -1; /* would block */
     slot = (ep->sq_head + ep->sq_count) % WT_DGRAM_QUEUE;
     memcpy(ep->sq[slot], data, len);

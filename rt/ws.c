@@ -296,7 +296,8 @@ static int ws_send(weir_rt *t, const void *data, size_t len, const uint8_t *addr
     uint8_t hdr[8];
     size_t hl = 2;
     (void)addr, (void)addr_len, (void)ecn;
-    if (t->failed || len == 0 || len > 65535 || len > t->mtu) return -1;
+    if (len == 0 || len > 65535 || len > t->mtu) return 1;
+    if (t->failed) return -1;
     if (w->state != WS_OPEN && weir_rt_ws_ready(t) <= 0) return -1;
     hdr[0] = 0x82; /* FIN, binary */
     if (len < 126) {

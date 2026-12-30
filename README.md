@@ -216,7 +216,9 @@ ids start again from zero, so nothing starves. The module knows nothing about wh
 (`weir_rt`) puts datagrams in, takes them out and answers its MTU; addresses are opaque
 bytes (family, port, ip). `weir_rt_udp_open` gives a UDP socket, dual stack when bound to a v6 address, with DSCP
 and ECN marks on the IP header (marks are read back on POSIX only; the Windows path
-sends them but reports none) and `recvmmsg` / `sendmmsg` batches on Linux. `weir_rt_tcp_connect` / `weir_rt_tcp_listen` give a stream carrying
+sends them but reports none) and `recvmmsg` / `sendmmsg` batches on Linux. What goes wrong with
+one datagram or one peer stops neither a receive nor a batch: that datagram is gone, as if the
+network had lost it, and the next one has its turn. `weir_rt_tcp_connect` / `weir_rt_tcp_listen` give a stream carrying
 length-framed datagrams for networks where UDP does not pass; the core runs on it
 unchanged, with the head-of-line blocking a stream brings. `weir_rt_ws_connect` /
 `weir_rt_ws_accept` do the same as WebSocket binary frames (ws://, no TLS) for browsers

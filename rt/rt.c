@@ -231,7 +231,7 @@ int weir_rt_random(uint8_t *out, size_t n)
 int weir_rt_send(weir_rt *t, const void *data, size_t len, const uint8_t *addr, size_t addr_len, uint32_t ecn)
 {
     if (!t || !data) return -1;
-    return t->ops->send(t, data, len, addr, addr_len, ecn);
+    return t->ops->send(t, data, len, addr, addr_len, ecn) == 0 ? 0 : -1;
 }
 
 int weir_rt_recv(weir_rt *t, void *buf, size_t cap, uint8_t *addr, size_t *addr_len, uint32_t *ecn)
@@ -258,14 +258,12 @@ size_t weir_rt_recv_batch(weir_rt *t, uint8_t *bufs, size_t *lens, uint8_t *addr
 size_t weir_rt_send_batch(weir_rt *t, const uint8_t *bufs, const size_t *lens, const uint8_t *addrs,
                           const size_t *addr_lens, uint32_t ecn, size_t count)
 {
-    size_t i, n = 0;
+    size_t i;
     if (!t) return 0;
     if (t->ops->send_batch) return t->ops->send_batch(t, bufs, lens, addrs, addr_lens, ecn, count);
-    for (i = 0; i < count; i++) {
-        if (t->ops->send(t, bufs + i * t->mtu, lens[i], addrs + i * WEIR_ADDR_MAX, addr_lens[i], ecn) != 0) break;
-        n++;
-    }
-    return n;
+    for (i = 0; i < count; i++)
+        if (t->ops->send(t, bufs + i * t->mtu, lens[i], addrs + i * WEIR_ADDR_MAX, addr_lens[i], ecn) < 0) break;
+    return i;
 }
 
 uint32_t weir_rt_mtu(const weir_rt *t) { return t ? t->mtu : 0; }

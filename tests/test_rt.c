@@ -257,6 +257,37 @@ static void test_udp_survives_a_peer_that_left(void)
     weir_rt_close(b);
 }
 
+/* One that the system refuses, for its length as with an mtu probe or for its address, takes no other with it. */
+static void test_udp_batch_loses_only_the_refused(void)
+{
+    static uint8_t bufs[4][65507];
+    weir_rt_udp_config cfg;
+    weir_rt *a, *b = udp_on("127.0.0.1:0", 0);
+    uint8_t addrs[4][WEIR_ADDR_MAX], from[WEIR_ADDR_MAX], buf[MTU];
+    size_t addr_lens[4], lens[4] = {5, sizeof bufs[1], 6, 7}, flen = 0, k;
+    uint32_t ecn;
+    int i, r;
+    weir_rt_udp_config_default(&cfg);
+    cfg.bind_len = (uint8_t)weir_rt_addr_parse("0.0.0.0:0", cfg.bind_addr, sizeof cfg.bind_addr);
+    cfg.mtu = sizeof bufs[0];
+    a = weir_rt_udp_open(&cfg);
+    CHECK(a && b);
+    addr_lens[0] = weir_rt_local_addr(b, addrs[0], sizeof addrs[0]);
+    addr_lens[1] = weir_rt_addr_parse("192.0.2.1:9", addrs[1], sizeof addrs[1]);
+    addr_lens[2] = weir_rt_addr_parse("[::1]:9", addrs[2], sizeof addrs[2]);
+    addr_lens[3] = weir_rt_local_addr(b, addrs[3], sizeof addrs[3]);
+    CHECK_EQ(weir_rt_send_batch(a, bufs[0], lens, addrs[0], addr_lens, WEIR_ECN_NONE, 4), 4);
+    for (k = 0; k < 4; k += 3) {
+        for (i = 0, r = 0; i < 100 && r == 0; i++) {
+            r = weir_rt_recv(b, buf, sizeof buf, from, &flen, &ecn);
+            if (r == 0) nap_ms(10);
+        }
+        CHECK_EQ(r, lens[k]);
+    }
+    weir_rt_close(a);
+    weir_rt_close(b);
+}
+
 typedef struct endpoints {
     weir_server *sv;
     weir_client *cl;
@@ -265,7 +296,7 @@ typedef struct endpoints {
 
 static const uint8_t server_key[32] = {7, 7, 7};
 
-static void endpoints_open(endpoints *e, uint32_t mtu, uint64_t now)
+static void endpoints_open(endpoints *e, uint32_t mtu, uint32_t client_max_mtu, uint64_t now)
 {
     weir_server_config scfg;
     weir_client_config ccfg;
@@ -286,6 +317,7 @@ static void endpoints_open(endpoints *e, uint32_t mtu, uint64_t now)
     CHECK(e->sv != NULL);
     weir_client_config_default(&ccfg);
     ccfg.conn.mtu = (uint16_t)mtu;
+    ccfg.conn.max_mtu = (uint16_t)client_max_mtu;
     ccfg.conn.keepalive_us = 50000;
     ccfg.version = 1;
     ccfg.retry_interval_us = 50000;
@@ -379,9 +411,87 @@ static void test_udp_handshake(void)
     size_t slen;
     CHECK(srt && crt);
     slen = weir_rt_local_addr(srt, saddr, sizeof saddr);
-    endpoints_open(&e, MTU, weir_rt_now_us());
+    endpoints_open(&e, MTU, 0, weir_rt_now_us());
     exchange(&e, srt, crt, saddr, slen, NULL);
     endpoints_close(&e);
+    weir_rt_close(srt);
+    weir_rt_close(crt);
+}
+
+/* An mtu probe goes before all else that a client has to say, and the link may refuse it: the rest still goes in the
+ * same pump. */
+static void test_client_pump_goes_past_the_refused(void)
+{
+    static uint8_t buf[UINT16_MAX]; /* no UDP datagram is that long */
+    endpoints e;
+    weir_rt_udp_config cfg;
+    weir_stats st;
+    weir_rt *srt = udp_on("127.0.0.1:0", 0), *crt;
+    uint8_t saddr[WEIR_ADDR_MAX];
+    size_t slen = weir_rt_local_addr(srt, saddr, sizeof saddr);
+    uint64_t now = weir_rt_now_us(), start = now;
+    weir_rt_udp_config_default(&cfg);
+    cfg.mtu = sizeof buf;
+    crt = weir_rt_udp_open(&cfg);
+    CHECK(srt && crt);
+    endpoints_open(&e, MTU, sizeof buf, now);
+    memset(&st, 0, sizeof st);
+    while (now < start + 5000000 && st.mtu_probes == 0) {
+        if (weir_client_state(e.cl) == WEIR_CLIENT_CONNECTED) {
+            weir_set_rate_bounds(weir_client_conn(e.cl), 8000000000u, 0); /* the pacer lets more than the probe go */
+            CHECK_EQ(send_text(weir_client_conn(e.cl), "behind the probe"), WEIR_OK);
+        }
+        weir_rt_server_pump(e.sv, srt, now, weir_rt_wall_s());
+        nap_ms(1);
+        now = weir_rt_now_us();
+        weir_rt_client_pump(e.cl, crt, saddr, slen, now);
+        if (weir_client_state(e.cl) == WEIR_CLIENT_CONNECTED) weir_stats_get(weir_client_conn(e.cl), &st);
+    }
+    CHECK_EQ(st.mtu_probes, 1);
+    CHECK_EQ(weir_client_emit(e.cl, buf, sizeof buf, now), 0);
+    endpoints_close(&e);
+    weir_rt_close(srt);
+    weir_rt_close(crt);
+}
+
+/* Both ends of a stream, connected. */
+static void tcp_pair(weir_rt **srt, weir_rt **crt)
+{
+    uint8_t addr[WEIR_ADDR_MAX];
+    size_t len = weir_rt_addr_parse("127.0.0.1:0", addr, sizeof addr);
+    weir_rt_listener *l = weir_rt_tcp_listen(addr, len, MTU);
+    int i;
+    len = weir_rt_listener_addr(l, addr, sizeof addr);
+    *crt = weir_rt_tcp_connect(addr, len, MTU);
+    *srt = NULL;
+    for (i = 0; i < 100 && !*srt; i++) {
+        *srt = weir_rt_tcp_accept(l);
+        if (!*srt) nap_ms(10);
+    }
+    for (i = 0; i < 100 && weir_rt_tcp_ready(*crt) == 0; i++) nap_ms(10);
+    CHECK(*srt && *crt);
+    weir_rt_listener_close(l);
+}
+
+/* A stream refuses an empty one and one above its mtu, and takes what comes behind them. */
+static void test_tcp_batch_loses_only_the_refused(void)
+{
+    static const uint8_t bufs[4 * MTU] = {0}, addrs[4 * WEIR_ADDR_MAX] = {0};
+    static const size_t lens[4] = {5, 0, MTU + 1, 7}, addr_lens[4] = {0};
+    weir_rt *srt, *crt;
+    uint8_t buf[MTU], from[WEIR_ADDR_MAX];
+    size_t flen = 0, k;
+    uint32_t ecn;
+    int i, r;
+    tcp_pair(&srt, &crt);
+    CHECK_EQ(weir_rt_send_batch(crt, bufs, lens, addrs, addr_lens, WEIR_ECN_NONE, 4), 4);
+    for (k = 0; k < 4; k += 3) {
+        for (i = 0, r = 0; i < 100 && r == 0; i++) {
+            r = weir_rt_recv(srt, buf, sizeof buf, from, &flen, &ecn);
+            if (r == 0) nap_ms(10);
+        }
+        CHECK_EQ(r, lens[k]);
+    }
     weir_rt_close(srt);
     weir_rt_close(crt);
 }
@@ -431,7 +541,7 @@ static void test_tcp(void)
     }
     CHECK_EQ(r, MTU);
     CHECK_EQ(buf[MTU - 1], 7);
-    endpoints_open(&e, MTU, weir_rt_now_us());
+    endpoints_open(&e, MTU, 0, weir_rt_now_us());
     exchange(&e, srt, crt, saddr, slen, NULL);
     endpoints_close(&e);
     weir_rt_close(crt);
@@ -482,7 +592,7 @@ static void test_ws(void)
     }
     CHECK_EQ(r, 5);
     CHECK_EQ(memcmp(buf, "plain", 5), 0);
-    endpoints_open(&e, MTU, weir_rt_now_us());
+    endpoints_open(&e, MTU, 0, weir_rt_now_us());
     exchange(&e, srt, crt, saddr, slen, NULL);
     endpoints_close(&e);
     weir_rt_close(crt);
@@ -573,7 +683,7 @@ static void test_wt(void)
     }
     CHECK_EQ(r, 2);
     CHECK_EQ(memcmp(buf, "h3", 2), 0);
-    endpoints_open(&e, mtu, weir_rt_now_us());
+    endpoints_open(&e, mtu, 0, weir_rt_now_us());
     exchange(&e, srt, crt, saddr, slen, NULL);
     endpoints_close(&e);
     weir_rt_close(crt);
@@ -890,7 +1000,10 @@ int main(void)
     test_udp_survives_a_long_datagram();
     test_udp_empty_datagram_hides_nothing();
     test_udp_survives_a_peer_that_left();
+    test_udp_batch_loses_only_the_refused();
     test_udp_handshake();
+    test_client_pump_goes_past_the_refused();
+    test_tcp_batch_loses_only_the_refused();
     test_tcp();
     test_ws();
     test_wt();

@@ -49,6 +49,8 @@ typedef socklen_t weir_socklen;
 #define WEIR_RT_BATCH 16
 
 typedef struct weir_rt_ops {
+    /* 0 when it went; 1 when the system refused this one alone (too long for the link, no way there), and the next may
+     * go; -1 when there is no room for more, or the transport failed */
     int (*send)(weir_rt *t, const void *data, size_t len, const uint8_t *addr, size_t addr_len, uint32_t ecn);
     int (*recv)(weir_rt *t, void *buf, size_t cap, uint8_t *addr, size_t *addr_len, uint32_t *ecn);
     size_t (*recv_batch)(weir_rt *t, uint8_t *bufs, size_t *lens, uint8_t *addrs, size_t *addr_lens, uint32_t *ecns,

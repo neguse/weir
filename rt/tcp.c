@@ -36,7 +36,8 @@ static int tcp_flush(weir_rt *t)
 static int tcp_send(weir_rt *t, const void *data, size_t len, const uint8_t *addr, size_t addr_len, uint32_t ecn)
 {
     (void)addr, (void)addr_len, (void)ecn;
-    if (t->failed || len == 0 || len > 65535 || len > t->mtu) return -1; /* empty frames cannot be told from idle */
+    if (len == 0 || len > 65535 || len > t->mtu) return 1; /* empty frames cannot be told from idle */
+    if (t->failed) return -1;
     if (!t->connected && weir_rt_tcp_ready(t) <= 0) return -1;
     if (t->out_len + 2 + len > t->out_cap) {
         tcp_flush(t);

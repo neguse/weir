@@ -58,7 +58,9 @@ WEIR_API weir_rt *weir_rt_udp_open(const weir_rt_udp_config *cfg);
 /* The bound address, useful after binding port 0. */
 WEIR_API size_t weir_rt_local_addr(const weir_rt *t, uint8_t *addr, size_t cap);
 /* Batches on Linux (recvmmsg / sendmmsg), loops elsewhere. Each buffer holds mtu bytes;
- * lens, addrs (WEIR_ADDR_MAX each), addr_lens and ecns are per datagram. */
+ * lens, addrs (WEIR_ADDR_MAX each), addr_lens and ecns are per datagram. A send answers how
+ * many it is done with, to go on from there when the socket has room again; one that the
+ * system refuses, for its length or its address, is lost alone and counts. */
 WEIR_API size_t weir_rt_recv_batch(weir_rt *t, uint8_t *bufs, size_t *lens, uint8_t *addrs, size_t *addr_lens,
                                    uint32_t *ecns, size_t count);
 WEIR_API size_t weir_rt_send_batch(weir_rt *t, const uint8_t *bufs, const size_t *lens, const uint8_t *addrs,
