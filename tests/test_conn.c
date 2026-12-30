@@ -1224,6 +1224,16 @@ static void test_pacing(void)
     pair_close(&p);
 }
 
+/* Sends bytes in messages of len, on one lane after the other, until less than len is left or one is
+ * refused. Returns what is left. */
+static uint32_t use_up(pair *p, uint32_t bytes, uint32_t lanes, uint32_t mode, uint32_t len)
+{
+    static const uint8_t data[3000];
+    uint32_t i;
+    for (i = 0; bytes >= len && sendx(p->a, i % lanes, mode, data, len, 0, 0, 0) == WEIR_OK; i++) bytes -= len;
+    return bytes;
+}
+
 /* What leaves in a second at 1 Mbit/s: called every step_us, or for 0 exactly when it asks to be. */
 static uint64_t sent_in_a_second(uint64_t step_us, uint32_t *turns)
 {
@@ -1320,6 +1330,12 @@ static void test_budget(void)
     weir_budget_get(p.a, p.now, &b);
     CHECK(b.safe_bytes >= 600 && b.safe_bytes <= 700);
     CHECK(b.probe_bytes >= 150 && b.probe_bytes <= 175);
+    CHECK_EQ(use_up(&p, 850, 1, WEIR_UNRELIABLE, 425), 0); /* what safe does not cover, probe does: */
+    CHECK(weir_emit(p.a, buf, sizeof buf, p.now) > 0);
+    p.now += 10000;
+    weir_budget_get(p.a, p.now, &b); /* neither owes the other anything */
+    CHECK(b.safe_bytes >= 600 && b.safe_bytes <= 700);
+    CHECK(b.probe_bytes >= 150 && b.probe_bytes <= 280); /* overhead is taken off for full datagrams */
     weir_signals_get(p.a, &sg);
     CHECK_EQ(sg.at_max, 0);
     CHECK_EQ(sg.rate_probe_bps, 160000);
@@ -1332,6 +1348,68 @@ static void test_budget(void)
     weir_signals_get(p.a, &sg);
     CHECK_EQ(sg.at_max, 0);
     CHECK_EQ(sg.rate_probe_bps, 80000);
+    pair_close(&p);
+}
+
+/* What may be in flight covers the time to the next read. Data that leaves meanwhile does not shorten it. */
+static void test_offer_lasts_until_the_next_read(void)
+{
+    pair p;
+    weir_budget b;
+    uint32_t frame;
+    pair_open_rates(&p, 8000000, 8000000, 8000000); /* 1 MB/s */
+    for (frame = 0; frame < 10; frame++) {
+        run(&p, 50000);
+        drain(p.b, WEIR_EV_MESSAGE);
+        weir_budget_get(p.a, p.now, &b);
+        CHECK(b.safe_bytes >= 40000); /* fifty milliseconds of it, about 85% payload */
+        use_up(&p, b.safe_bytes, 1, WEIR_UNRELIABLE, 1000);
+    }
+    pair_close(&p);
+}
+
+/* An application that sends as long as anything is left of the budget goes over it by a part of a
+ * message each time. That comes off the next offers, so on average it stays within its ceiling. */
+static void test_what_goes_over_the_budget_is_owed(void)
+{
+    static const uint8_t payload[1000];
+    pair p;
+    weir_budget b;
+    weir_stats st;
+    uint64_t started;
+    int64_t left;
+    pair_open_rates(&p, 1000000, 1000000, 1000000);
+    for (started = p.now; p.now < started + 5000000;) {
+        weir_budget_get(p.a, p.now, &b);
+        for (left = (int64_t)b.safe_bytes + b.probe_bytes; left > 0; left -= (int64_t)sizeof payload)
+            CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, payload, sizeof payload, 0), WEIR_OK);
+        run(&p, 16000);
+        drain(p.b, WEIR_EV_MESSAGE);
+    }
+    weir_stats_get(p.a, &st);
+    CHECK(st.bytes_sent >= 600000 && st.bytes_sent <= 625000 + 3 * MTU); /* five seconds of 1 Mbit/s */
+    pair_close(&p);
+}
+
+/* What is owed has an end: whoever sent for a second without asking has a budget again soon after. */
+static void test_a_heedless_second_does_not_close_the_budget(void)
+{
+    static const uint8_t payload[1000];
+    pair p;
+    weir_budget b;
+    weir_signals sg;
+    uint32_t i;
+    pair_open_rates(&p, 1000000, 1000000, 1000000);
+    for (i = 0; i < 150; i++) CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, payload, sizeof payload, 0), WEIR_OK);
+    do { /* paced a quarter above the rate, so a quarter of a second of it is too much */
+        run(&p, 1000);
+        weir_signals_get(p.a, &sg);
+    } while (sg.unsent_bytes > 0);
+    weir_budget_get(p.a, p.now, &b);
+    CHECK_EQ(b.safe_bytes, 0);
+    p.now += 60000;
+    weir_budget_get(p.a, p.now, &b);
+    CHECK(b.safe_bytes > 0);
     pair_close(&p);
 }
 
@@ -1352,16 +1430,6 @@ static uint32_t offer(pair *p)
     weir_budget b;
     weir_budget_get(p->a, p->now, &b);
     return b.safe_bytes + b.probe_bytes;
-}
-
-/* Sends bytes in messages of len, on one lane after the other, until less than len is left or one is
- * refused. Returns what is left. */
-static uint32_t use_up(pair *p, uint32_t bytes, uint32_t lanes, uint32_t mode, uint32_t len)
-{
-    static const uint8_t data[3000];
-    uint32_t i;
-    for (i = 0; bytes >= len && sendx(p->a, i % lanes, mode, data, len, 0, 0, 0) == WEIR_OK; i++) bytes -= len;
-    return bytes;
 }
 
 /* All that was sent arrives and is acknowledged. */
@@ -2870,6 +2938,9 @@ int main(void)
     test_pacing_does_not_depend_on_the_calls();
     test_budget_does_not_depend_on_the_reads();
     test_budget();
+    test_offer_lasts_until_the_next_read();
+    test_what_goes_over_the_budget_is_owed();
+    test_a_heedless_second_does_not_close_the_budget();
     test_offer_fits_by_number();
     test_offer_fits_where_sizes_vary();
     test_window_limits_its_own();

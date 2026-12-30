@@ -43,6 +43,7 @@ typedef struct path {
 typedef struct app {
     uint64_t start_bps;  /* the rate the connection begins with */
     uint64_t demand_bps; /* 0: all it is offered */
+    uint32_t frame_us;   /* 0: FRAME_US */
     uint32_t reads;      /* of the budget in a frame */
     int heedless;        /* sends its demand whatever the budget says */
     uint32_t updates;    /* bytes of state update in a frame besides, whatever the budget says */
@@ -93,9 +94,11 @@ static int send_message(weir_conn *c, uint32_t mode, size_t len)
     return weir_send(c, &m, payload, len) == WEIR_OK;
 }
 
+static uint32_t frame_us(const app *a) { return a->frame_us ? a->frame_us : FRAME_US; }
+
 static void app_frame(weir_conn *c, const app *a, uint64_t now, result *r)
 {
-    uint64_t left = a->demand_bps ? a->demand_bps / 8 * FRAME_US / 1000000 : UINT64_MAX;
+    uint64_t left = a->demand_bps ? a->demand_bps / 8 * frame_us(a) / 1000000 : UINT64_MAX;
     size_t len = a->msg_bytes ? a->msg_bytes : MSG_BYTES;
     weir_budget b = {0, 0};
     uint32_t i;
@@ -186,7 +189,7 @@ static result run(const char *name, const path *p, const app *a)
             CHECK(sim_link_push(&line, now, buf, OTHER_BYTES) >= 0);
             other_due[(other_head + other_n) % SIM_LINK_CAPACITY] = line.busy_until_us + 2 * DELAY_US;
         }
-        if (now % FRAME_US == 0) app_frame(ca, a, now, &r);
+        if (now % frame_us(a) == 0) app_frame(ca, a, now, &r);
         while ((n = weir_emit(ca, buf, sizeof buf, now)) > 0) {
             r.overflow -= line.queue_dropped;
             CHECK(sim_link_push(&line, now, buf, n) >= 0);
@@ -456,6 +459,16 @@ static void test_reading_the_budget_changes_nothing_sent(void)
     CHECK_EQ(r.safe_bps, q.safe_bps);
 }
 
+static void test_a_slower_tick_costs_no_budget(void)
+{
+    static const path p = {.queue_ms = 200};
+    app slow = bulk;
+    result r;
+    slow.frame_us = 50000;
+    r = run("20 frames a second, bulk", &p, &slow);
+    CHECK(r.got_bps >= LINK_BPS * 3 / 4);
+}
+
 static void test_reading_it_again_at_once_changes_nothing(void)
 {
     static const path p = {.queue_ms = 100};
@@ -486,6 +499,7 @@ int main(void)
     test_nothing_within_the_budget_is_refused();
     test_a_few_tiny_messages_do_not_close_the_budget();
     test_reading_the_budget_changes_nothing_sent();
+    test_a_slower_tick_costs_no_budget();
     test_reading_it_again_at_once_changes_nothing();
     return check_done("test_rate");
 }

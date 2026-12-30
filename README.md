@@ -109,10 +109,13 @@ is reported `WEIR_EV_LOST`, so what to send again after reconnecting is exact.
 `weir_budget_get` returns how many payload bytes the application may hand over now:
 `safe_bytes` is what the network has carried without queueing, `probe_bytes` what it may
 try on top (a quarter of safe, zero at `max_rate_bps`). Overhead is already taken off and
-what is queued but unsent is not offered twice. The offer closes while more is in flight
-than the safe rate accounts for, so it stops soon after the acks do. The transport drops
-nothing: data beyond the budget queues and leaves at the controlled rate (pacing in
-`pacing_quantum_us` bursts); acks, probes and CLOSE are never held.
+what is queued but unsent is not offered twice. What goes out beyond the offer comes off
+the next ones, up to fifty milliseconds of the safe rate. The offer closes while more is
+in flight than the safe rate accounts for, so it stops soon after the acks do. The transport
+drops nothing: data beyond the budget queues and leaves in `pacing_quantum_us` bursts, at up
+to a quarter more than safe and probe allow, so that an offer is used up before the next.
+Only an application that keeps to the budget stays within `max_rate_bps` on average. Acks,
+probes and CLOSE are never held.
 
 The offer also stays within what `weir_send` can take. A message holds its bytes of the
 send buffer until it is acknowledged, or lost if nothing resends it. The budget fills three

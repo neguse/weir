@@ -111,8 +111,8 @@ Check(nextExpected == Ordered, $"delivered {nextExpected} of {Ordered} ordered m
 {
     var sig = a.Signals;
     Check(sig.RateSafeBps > 0, "signals carry a rate"); // rtt is 0 here: both ends run in the same instant
-    var budget = a.Budget(now + 10_000);
-    Check(budget.SafeBytes > 0, "a budget is offered");
+    Check(a.Budget(now + 1_000).SafeBytes == 0, "what was sent without asking is owed first");
+    Check(a.Budget(now + 100_000).SafeBytes > 0, "a budget is offered");
     a.SetRateBounds(0, 1_000_000);
     Check(a.Signals.RateSafeBps <= 1_000_000, "a ceiling clamps the safe rate");
     a.SetRateBounds(0, 0);

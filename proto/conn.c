@@ -245,6 +245,7 @@ struct weir_conn {
     uint64_t budget_safe_rest;
     uint64_t budget_probe_rest;
     uint64_t budget_last;
+    uint64_t budget_read;    /* the last time */
     uint64_t budget_gap;     /* the usual time between two reads */
     uint64_t budget_offered; /* at the last read */
     uint64_t budget_taken;   /* of it, by weir_send */
@@ -630,6 +631,7 @@ weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uin
     c->pace_last = now_us;
     c->pace_credit = pace_cap(c); /* a fresh connection may burst one quantum */
     c->budget_last = now_us;
+    c->budget_read = now_us;
     c->last_send_time = now_us;
     c->last_call_time = now_us;
     c->ka_interval = cfg->keepalive_us;
@@ -827,6 +829,7 @@ static void conn_resume(weir_conn *c, uint64_t now)
     c->last_ae_sent = now;
     c->pace_last = now;
     c->budget_last = now;
+    c->budget_read = now;
     c->cc_updated = now;
     c->round_start = now;
     c->trial = TRIAL_NONE; /* the time asleep is neither a delay nor an answer */
@@ -1576,35 +1579,39 @@ static void budget_learn(weir_conn *c, uint64_t dt)
 /* Budget: credit grows with the rates and is spent by what leaves; the application
  * sees payload bytes, so the per-packet overhead comes off, and what it already queued
  * but has not left yet is not offered twice. */
-static void budget_refill(weir_conn *c, uint64_t now)
+static int64_t budget_cap(const weir_conn *c)
 {
-    uint64_t dt = now > c->budget_last ? now - c->budget_last : 0;
-    int64_t cap_safe = (int64_t)(c->rate_safe * WEIR_BUDGET_CAP_US / 1000000);
-    int64_t cap_probe = (int64_t)(c->rate_probe * WEIR_BUDGET_CAP_US / 1000000);
     /* at low rates the window is less than a message: two datagrams can always gather,
      * which is also the burst the pacer lets out (seen on the netem soak at 64 kbps) */
-    if (cap_safe < 2 * (int64_t)c->cfg.mtu) cap_safe = 2 * (int64_t)c->cfg.mtu;
-    c->budget_last = now;
-    c->budget_safe += grown(&c->budget_safe_rest, c->rate_safe, dt);
-    c->budget_probe += grown(&c->budget_probe_rest, c->rate_probe, dt);
-    if (c->budget_safe > cap_safe) c->budget_safe = cap_safe;
-    if (c->budget_probe > cap_probe) c->budget_probe = cap_probe;
-    if (dt > WEIR_BUDGET_CAP_US) dt = WEIR_BUDGET_CAP_US;
-    c->budget_gap -= umin(c->budget_gap, (dt + 7) / 8); /* by time: some read it more than once a frame */
-    c->budget_gap = umax(c->budget_gap, dt);
-    budget_learn(c, dt);
+    return (int64_t)umax(c->rate_safe * WEIR_BUDGET_CAP_US / 1000000, 2 * (uint64_t)c->cfg.mtu);
 }
 
-static void budget_spend(weir_conn *c, uint64_t bytes)
+static void budget_refill(weir_conn *c, uint64_t now)
 {
-    int64_t b = (int64_t)bytes;
-    if (c->budget_safe >= b) {
-        c->budget_safe -= b;
-        return;
+    int64_t cap_safe = budget_cap(c);
+    int64_t cap_probe = (int64_t)(c->rate_probe * WEIR_BUDGET_CAP_US / 1000000);
+    if (now > c->budget_last) {
+        c->budget_safe += grown(&c->budget_safe_rest, c->rate_safe, now - c->budget_last);
+        c->budget_probe += grown(&c->budget_probe_rest, c->rate_probe, now - c->budget_last);
+        c->budget_last = now;
     }
-    b -= c->budget_safe;
-    c->budget_safe = 0;
-    c->budget_probe = c->budget_probe > b ? c->budget_probe - b : 0;
+    if (c->budget_safe > cap_safe) c->budget_safe = cap_safe;
+    if (c->budget_probe > cap_probe) c->budget_probe = cap_probe;
+}
+
+/* What neither safe nor probe covers is owed, or going a little over each time would be for free.
+ * No more than safe can hold: whoever does not ask for a while has a budget again soon after. */
+static void budget_spend(weir_conn *c, uint64_t now, uint64_t bytes)
+{
+    int64_t most = budget_cap(c), part;
+    budget_refill(c, now);
+    c->budget_safe -= (int64_t)bytes;
+    if (c->budget_safe < 0) {
+        part = -c->budget_safe < c->budget_probe ? -c->budget_safe : c->budget_probe;
+        c->budget_safe += part;
+        c->budget_probe -= part;
+    }
+    if (c->budget_safe < -most) c->budget_safe = -most;
 }
 
 /* What a limit that counts messages leaves, in bytes. */
@@ -1636,12 +1643,17 @@ static int64_t send_room(const weir_conn *c)
 
 void weir_budget_get(weir_conn *c, uint64_t now_us, weir_budget *out)
 {
-    uint64_t eff_num, eff_den;
+    uint64_t eff_num, eff_den, gap;
     int64_t safe, probe, room, fits;
     if (!out) return;
     out->safe_bytes = out->probe_bytes = 0;
     if (!c || conn_over(c) || c->close_pending) return;
+    gap = umin(now_us > c->budget_read ? now_us - c->budget_read : 0, WEIR_BUDGET_CAP_US);
+    c->budget_read = now_us;
+    c->budget_gap -= umin(c->budget_gap, (gap + 7) / 8); /* by time: some read it more than once a frame */
+    c->budget_gap = umax(c->budget_gap, gap);
     budget_refill(c, now_us);
+    budget_learn(c, gap);
     eff_num = c->max_chunk; /* payload per full packet */
     eff_den = c->cfg.mtu;
     safe = c->budget_safe * (int64_t)eff_num / (int64_t)eff_den - (int64_t)c->unsent_bytes;
@@ -2514,7 +2526,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         if (c->loss_end == WEIR_NO_TIME && ++c->loss_sent == WEIR_LOSS_PACKETS) c->loss_end = c->next_pn;
         if (chunks_written > 0 || pad_len > 0) {
             c->pace_credit -= (int64_t)pos;
-            budget_spend(c, pos);
+            budget_spend(c, now, pos);
         }
     } else if (sent_make_room(c, now)) {
         sent_push(c, pn, now, c->ref_head, 0, (uint32_t)pos, PK_ACKONLY); /* kept only for an RTT sample */

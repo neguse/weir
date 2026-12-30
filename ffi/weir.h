@@ -264,7 +264,8 @@ WEIR_API void weir_stats_get(const weir_conn *c, weir_stats *out);
 /* Bytes the application may hand to weir_send since the last call: safe is what the
  * network has carried without queueing, probe is what it may try on top. Both are
  * payload bytes, header, tag and ack overhead already taken off. Probe is zero at
- * max_rate_bps. Both are zero while more awaits its ack than the safe rate accounts for,
+ * max_rate_bps. What goes out beyond them comes off the next offers.
+ * Both are zero while more awaits its ack than the safe rate accounts for,
  * and stay within what weir_send can take, in messages of the size that earlier offers were
  * used for, without using up the room for what is sent whatever the budget says. */
 typedef struct weir_budget {
