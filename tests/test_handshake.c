@@ -175,6 +175,7 @@ static int sv_events(world *w, uint32_t type, weir_server_event *out)
     weir_server_event ev[16];
     size_t n, k;
     int count = 0;
+    if (out) memset(out, 0, sizeof *out); /* there may be none */
     n = weir_server_poll(w->sv, ev, 16);
     for (k = 0; k < n; k++)
         if (ev[k].type == type) {
