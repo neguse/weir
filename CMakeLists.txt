@@ -129,9 +129,11 @@ target_link_libraries(test_sync PRIVATE weir_sync)
 add_test(NAME test_sync COMMAND test_sync)
 
 if(NOT WIN32)
-  # Same sources with freestanding flags, only to prove they need nothing from libc.
+  # Same sources with freestanding flags, only to prove they need nothing from libc. Some distributions
+  # turn on _FORTIFY_SOURCE in the compiler itself, which calls libc's checked memcpy.
   add_library(weir_freestanding OBJECT EXCLUDE_FROM_ALL ${WEIR_PROTO_SOURCES})
-  target_compile_options(weir_freestanding PRIVATE ${WEIR_WARNINGS} -ffreestanding -fno-stack-protector -fno-sanitize=all)
+  target_compile_options(weir_freestanding PRIVATE ${WEIR_WARNINGS} -ffreestanding -fno-stack-protector
+                         -fno-sanitize=all -U_FORTIFY_SOURCE)
   add_test(NAME freestanding
            COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_freestanding.sh $<TARGET_OBJECTS:weir_freestanding>
            COMMAND_EXPAND_LISTS)
