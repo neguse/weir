@@ -25,7 +25,7 @@ namespace Weir
             return cfg;
         }
 
-        /// <summary>seed: 32 random bytes for cookie keys and resume tokens.</summary>
+        /// <summary>seed: 32 random bytes, drawn anew for each server.</summary>
         public Server(in WeirServerConfig config, ReadOnlySpan<byte> seed, ulong nowUs)
         {
             if (seed.Length != 32) throw new ArgumentOutOfRangeException(nameof(seed));

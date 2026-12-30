@@ -1,6 +1,6 @@
 /* Connect tokens: issued by a backend that shares server_key with the server. The public
  * part gives the client two keys; the private part gives the server the same keys, the
- * client id and user data, readable by nobody else. Resume tokens use the same format. */
+ * client id and user data, readable by nobody else. */
 #include "weir_internal.h"
 
 size_t weir_token_write(uint8_t *out, size_t cap, const uint8_t *server_key, uint32_t version, uint64_t expire_s,

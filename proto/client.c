@@ -13,8 +13,6 @@ struct weir_client {
     uint8_t cookie[WEIR_COOKIE_SIZE];
     uint8_t c2s[32]; /* the keys of this try, not the token's */
     uint8_t s2c[32];
-    uint8_t resume[WEIR_TOKEN_SIZE];
-    size_t resume_len;
     uint32_t state;
     uint32_t deny_reason;
     uint32_t server_version;
@@ -115,12 +113,8 @@ static int handle_accept(weir_client *cl, const uint8_t *d, size_t len)
         client_fail(cl, WEIR_CLIENT_DENIED, body[0]);
         return WEIR_OK;
     }
-    if (body[5] > WEIR_CID_MAX) return WEIR_E_DROPPED;
-    weir_conn_set_remote_cid(cl->conn, body + 6, body[5]);
-    cl->resume_len = (size_t)body[14] | ((size_t)body[15] << 8);
-    if (cl->resume_len > WEIR_TOKEN_SIZE) cl->resume_len = 0;
-    memcpy(cl->resume, body + 16, WEIR_TOKEN_SIZE);
-    weir_conn_set_peer_credit(cl->conn, weir_ld32(body + 16 + WEIR_TOKEN_SIZE));
+    weir_conn_set_remote_cid(cl->conn, body + 5, WEIR_CID_MAX);
+    weir_conn_set_peer_credit(cl->conn, weir_ld32(body + 5 + WEIR_CID_MAX));
     cl->state = WEIR_CLIENT_CONNECTED;
     return WEIR_OK;
 }
@@ -211,13 +205,6 @@ uint32_t weir_client_deny_reason(const weir_client *cl) { return cl ? cl->deny_r
 uint32_t weir_client_server_version(const weir_client *cl) { return cl ? cl->server_version : 0; }
 
 weir_conn *weir_client_conn(weir_client *cl) { return cl ? cl->conn : NULL; }
-
-size_t weir_client_resume_token(const weir_client *cl, uint8_t *out, size_t cap)
-{
-    if (!cl || !out || cl->resume_len == 0 || cap < cl->resume_len) return 0;
-    memcpy(out, cl->resume, cl->resume_len);
-    return cl->resume_len;
-}
 
 void weir_client_close(weir_client *cl)
 {

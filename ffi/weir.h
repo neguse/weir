@@ -349,10 +349,19 @@ enum weir_ecn { WEIR_ECN_NONE = 0, WEIR_ECN_ECT1 = 1, WEIR_ECN_ECT0 = 2, WEIR_EC
 /* ---- connect tokens ----
  * The token issuer (a backend the server trusts) and the server share server_key. A token
  * carries two keys that the connection's are made from; the private part only the server can
- * read. The client hands the whole token to weir_client_init. A server takes it once, until
- * expire_s, which is Unix time. It does not know what another server took, or itself before
- * a restart, so let a token expire soon. random is 88 bytes: two keys and a nonce, drawn by
- * the issuer. Returns WEIR_TOKEN_SIZE, or 0 if out is too small. */
+ * read. The client hands the whole token to weir_client_init, and the same one again to come
+ * back after its connection ended.
+ *
+ * A token is good until expire_s, which is Unix time. Once a client has connected with it, it is
+ * also good for as long as the server has the connection, and for return_window_s after that
+ * ended. It is no longer good once the application has called weir_server_disconnect, or the
+ * client has connected with another token. The server knows this of the connections that it has
+ * and of the last ones that ended, at least three times max_clients. After a restart, and on
+ * another server, expire_s alone decides. So let a token expire soon, and have the issuer write
+ * another one for a client that is refused.
+ *
+ * random is 88 bytes: two keys and a nonce, drawn by the issuer. Returns WEIR_TOKEN_SIZE, or 0
+ * if out is too small. */
 WEIR_API size_t weir_token_write(uint8_t *out, size_t cap, const uint8_t *server_key, uint32_t version,
                                  uint64_t expire_s, uint64_t client_id, const uint8_t *user_data,
                                  const uint8_t *random);
@@ -371,7 +380,7 @@ enum weir_client_state {
 enum weir_deny_reason {
     WEIR_DENY_VERSION = 1, /* weir_client_server_version tells what the server runs */
     WEIR_DENY_FULL = 2,
-    WEIR_DENY_TOKEN = 3    /* expired or already used */
+    WEIR_DENY_TOKEN = 3    /* no longer good: see weir_token_write */
 };
 
 typedef struct weir_client_config {
@@ -395,9 +404,6 @@ WEIR_API uint32_t weir_client_state(const weir_client *cl);
 WEIR_API uint32_t weir_client_deny_reason(const weir_client *cl);
 WEIR_API uint32_t weir_client_server_version(const weir_client *cl);
 WEIR_API weir_conn *weir_client_conn(weir_client *cl);
-/* The resume token the server issued: a connect token for coming back without asking the issuer for
- * another, good for resume_lifetime_s from when the server accepted. 0 bytes until connected. */
-WEIR_API size_t weir_client_resume_token(const weir_client *cl, uint8_t *out, size_t cap);
 WEIR_API void weir_client_close(weir_client *cl);
 
 /* ---- server ----
@@ -430,7 +436,7 @@ typedef struct weir_server_config {
     uint32_t max_clients;
     uint8_t server_key[32];        /* shared with the token issuer */
     uint32_t handshake_timeout_us; /* how long a challenge cookie stays valid */
-    uint32_t resume_lifetime_s;    /* validity of the resume token issued on connect */
+    uint32_t return_window_s;      /* how long after a connection ended its token still brings the client back */
     uint32_t requests_per_second;  /* connection requests answered per source address */
 } weir_server_config;
 
@@ -438,7 +444,7 @@ typedef struct weir_server weir_server;
 
 WEIR_API void weir_server_config_default(weir_server_config *cfg);
 WEIR_API size_t weir_server_size(const weir_server_config *cfg);
-/* seed: 32 random bytes for cookie keys and resume tokens. */
+/* seed: 32 random bytes, drawn anew for each call. */
 WEIR_API weir_server *weir_server_init(void *mem, size_t mem_len, const weir_server_config *cfg, const uint8_t *seed,
                                        uint64_t now_us);
 /* Feeds one datagram from addr. When *reply_len comes back nonzero, reply (at least
@@ -461,6 +467,7 @@ WEIR_API weir_conn *weir_server_conn(weir_server *sv, uint32_t client);
 WEIR_API const uint8_t *weir_server_user_data(const weir_server *sv, uint32_t client);
 WEIR_API uint64_t weir_server_client_id(const weir_server *sv, uint32_t client);
 WEIR_API const uint8_t *weir_server_client_addr(const weir_server *sv, uint32_t client, size_t *addr_len);
+/* Closes the connection. The client's token does not bring it back. */
 WEIR_API void weir_server_disconnect(weir_server *sv, uint32_t client);
 /* Frees a slot reported WEIR_SV_DISCONNECTED once its connection has been polled dry. */
 WEIR_API void weir_server_release(weir_server *sv, uint32_t client);

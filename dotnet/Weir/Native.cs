@@ -263,7 +263,7 @@ namespace Weir
         public uint MaxClients;
         public fixed byte ServerKey[32];
         public uint HandshakeTimeoutUs;
-        public uint ResumeLifetimeS;
+        public uint ReturnWindowS;
         public uint RequestsPerSecond;
 
         public void SetServerKey(ReadOnlySpan<byte> key)

@@ -11,18 +11,26 @@
 
 enum { SL_FREE = 0, SL_ACTIVE = 1, SL_DONE = 2 };
 
+/* A token that has made a connection. However many it made, it takes one entry: a client that comes and goes does not
+ * crowd out the others. */
+typedef struct token_use {
+    uint64_t tag;
+    uint64_t client_id;
+    uint64_t cookie; /* the number of the cookie that made the last connection */
+    uint64_t until;  /* the token is good until then, even past its expire_s */
+    bool revoked;    /* it is not any more, even before its expire_s */
+} token_use;
+
 typedef struct slot {
     weir_conn *conn;
+    token_use *token; /* the one that made the connection */
     uint64_t client_id;
-    uint64_t token;  /* the tag of the one that made the connection */
-    uint64_t cookie; /* the number of the cookie that did */
     uint32_t gen;
     uint32_t reason;
     uint8_t state;
     uint8_t addr_len;
     uint8_t addr[WEIR_ADDR_MAX];
     uint8_t user[WEIR_USER_DATA];
-    uint8_t resume[WEIR_TOKEN_SIZE];
 } slot;
 
 typedef struct bucket {
@@ -45,8 +53,7 @@ struct weir_server {
     size_t conn_size;
     uint32_t cursor;
     uint32_t gen_counter;
-    uint64_t *used; /* the tags of the last tokens that made a connection */
-    uint32_t used_next;
+    token_use *tokens;
     bucket rate[WEIR_RATE_BUCKETS];
     weir_server_event *events;
     uint32_t ev_cap;
@@ -60,7 +67,7 @@ void weir_server_config_default(weir_server_config *cfg)
     weir_config_default(&cfg->conn);
     cfg->max_clients = 64;
     cfg->handshake_timeout_us = 10000000;
-    cfg->resume_lifetime_s = 300;
+    cfg->return_window_s = 300;
     cfg->requests_per_second = 10;
 }
 
@@ -71,9 +78,9 @@ static void conn_template(const weir_server_config *cfg, weir_config *out)
     out->remote_cid_len = 0;           /* a client has one connection */
 }
 
-/* How many used tokens to remember. A RESPONSE seen on the wire can come again for handshake_timeout_us, so it has to
- * be more than connect in that time. */
-static uint32_t used_cap(const weir_server_config *cfg) { return cfg->max_clients > 64 ? cfg->max_clients * 4 : 256; }
+/* How many tokens to remember, those of the connections that are there among them. A RESPONSE seen on the wire can come
+ * again for handshake_timeout_us, so it has to be more than connect in that time. */
+static uint32_t token_cap(const weir_server_config *cfg) { return cfg->max_clients > 64 ? cfg->max_clients * 4 : 256; }
 
 size_t weir_server_size(const weir_server_config *cfg)
 {
@@ -82,11 +89,11 @@ size_t weir_server_size(const weir_server_config *cfg)
     if (!cfg || cfg->max_clients == 0 || cfg->max_clients > (1u << 20) || cfg->handshake_timeout_us == 0) return 0;
     conn_template(cfg, &cc);
     n = weir_conn_size(&cc);
-    if (n == 0 || cc.mtu < WEIR_HS_HEADER + WEIR_ACCEPT_BODY + 16) return 0;
+    if (n == 0) return 0;
     o = ALIGN16(sizeof(struct weir_server));
     o += ALIGN16(sizeof(slot) * cfg->max_clients);
     o += ALIGN16(sizeof(weir_server_event) * cfg->max_clients * 4);
-    o += ALIGN16(sizeof(uint64_t) * used_cap(cfg));
+    o += ALIGN16(sizeof(token_use) * token_cap(cfg));
     o += ALIGN16(n) * cfg->max_clients;
     return o;
 }
@@ -126,8 +133,8 @@ weir_server *weir_server_init(void *mem, size_t mem_len, const weir_server_confi
     sv->events = (weir_server_event *)((uint8_t *)mem + o);
     sv->ev_cap = cfg->max_clients * 4;
     o += ALIGN16(sizeof(weir_server_event) * sv->ev_cap);
-    sv->used = (uint64_t *)((uint8_t *)mem + o);
-    o += ALIGN16(sizeof(uint64_t) * used_cap(cfg));
+    sv->tokens = (token_use *)((uint8_t *)mem + o);
+    o += ALIGN16(sizeof(token_use) * token_cap(cfg));
     sv->conn_base = (uint8_t *)mem + o;
     conn_template(cfg, &cc);
     sv->conn_size = ALIGN16(weir_conn_size(&cc));
@@ -168,18 +175,23 @@ static bool rate_allow(weir_server *sv, const uint8_t *addr, size_t addr_len, ui
     return ++b->count <= sv->cfg.requests_per_second;
 }
 
-static bool token_used(const weir_server *sv, uint64_t token)
+/* NULL for a token that has made no connection, or whose entry another one has taken since. */
+static token_use *find_token(const weir_server *sv, uint64_t tag)
 {
-    uint32_t i, n = used_cap(&sv->cfg);
+    uint32_t i, n = token_cap(&sv->cfg);
     for (i = 0; i < n; i++)
-        if (sv->used[i] == token) return true;
-    return false;
+        if (sv->tokens[i].tag == tag) return &sv->tokens[i];
+    return NULL;
 }
 
-static void token_use(weir_server *sv, uint64_t token)
+/* The one whose connection ended first makes room. There are more entries than connections, so there is one. */
+static token_use *oldest_token(const weir_server *sv)
 {
-    sv->used[sv->used_next] = token;
-    sv->used_next = (sv->used_next + 1) % used_cap(&sv->cfg);
+    token_use *use = sv->tokens;
+    uint32_t i, n = token_cap(&sv->cfg);
+    for (i = 1; i < n; i++)
+        if (sv->tokens[i].until < use->until) use = &sv->tokens[i];
+    return use;
 }
 
 static uint32_t find_client(const weir_server *sv, uint64_t client_id, uint8_t state)
@@ -207,12 +219,8 @@ static size_t write_accept(weir_server *sv, uint8_t *out, size_t cap, const uint
     weir_st32(body + 1, sv->cfg.version);
     if (status == 0) {
         slot *sl = &sv->slots[client];
-        body[5] = WEIR_CID_MAX;
-        slot_cid(sl, client, body + 6);
-        body[14] = (uint8_t)(WEIR_TOKEN_SIZE & 255);
-        body[15] = (uint8_t)(WEIR_TOKEN_SIZE >> 8);
-        memcpy(body + 16, sl->resume, WEIR_TOKEN_SIZE);
-        weir_st32(body + 16 + WEIR_TOKEN_SIZE, weir_conn_own_credit(sl->conn));
+        slot_cid(sl, client, body + 5);
+        weir_st32(body + 5 + WEIR_CID_MAX, weir_conn_own_credit(sl->conn));
     }
     out[0] = WEIR_HS_ACCEPT;
     weir_st32(out + 1, sv->cfg.version);
@@ -223,37 +231,41 @@ static size_t write_accept(weir_server *sv, uint8_t *out, size_t cap, const uint
     return n;
 }
 
-static void finish_slot(weir_server *sv, uint32_t i, uint32_t reason)
+static void finish_slot(weir_server *sv, uint32_t i, uint32_t reason, uint64_t now)
 {
     slot *sl = &sv->slots[i];
     if (sl->state != SL_ACTIVE) return;
     sl->state = SL_DONE;
+    sl->token->until = now + (uint64_t)sv->cfg.return_window_s * 1000000;
     push_event(sv, WEIR_SV_DISCONNECTED, i, sl->client_id, reason);
 }
 
-/* A client that holds the token's key and hears what goes to its address: give it a connection, a resume token and an
- * ACCEPT. A token makes one connection: its RESPONSE can come again, from the client or from whoever saw it. cookie is
- * what was sealed in it, with the connection's keys in place of the token's. */
+/* A client that holds the token's key and hears what goes to its address: give it a connection and an ACCEPT. A cookie
+ * makes one connection, and none once the token has made one with a later cookie: a RESPONSE can come again, from the
+ * client or from whoever saw it. cookie is what was sealed in it, but with the connection's keys, not the token's. */
 static size_t accept_client(weir_server *sv, const uint8_t *cookie, uint64_t number, uint32_t credit, uint64_t now,
-                            uint64_t wall_s, uint8_t *reply, size_t cap)
+                            uint8_t *reply, size_t cap)
 {
-    uint64_t client_id = weir_ld64(cookie), token = weir_ld64(cookie + WEIR_CK_TOKEN);
+    uint64_t client_id = weir_ld64(cookie), tag = weir_ld64(cookie + WEIR_CK_TOKEN);
+    token_use *use = find_token(sv, tag);
     const uint8_t *s2c = cookie + WEIR_CK_S2C, *user = cookie + WEIR_CK_USER, *addr = cookie + WEIR_CK_ADDR;
     size_t addr_len = cookie[WEIR_CK_ADDR_LEN];
     uint32_t i = find_client(sv, client_id, SL_ACTIVE), free_slot = WEIR_NONE;
     weir_config cc;
     slot *sl;
-    uint8_t random[88];
-    if (i != WEIR_NONE && sv->slots[i].token == token) /* our ACCEPT was lost, or another client has the token too */
-        return write_accept(sv, reply, cap, s2c, sv->slots[i].cookie == number ? 0 : WEIR_DENY_TOKEN, i);
-    if (token_used(sv, token)) return write_accept(sv, reply, cap, s2c, WEIR_DENY_TOKEN, 0);
+    if (use && use->revoked) return write_accept(sv, reply, cap, s2c, WEIR_DENY_TOKEN, 0);
+    if (use && number <= use->cookie) {
+        /* our ACCEPT was lost, if this is the cookie that made the connection and that one is still here */
+        bool here = number == use->cookie && i != WEIR_NONE && sv->slots[i].token == use;
+        return here ? write_accept(sv, reply, cap, s2c, 0, i) : 0;
+    }
     if (i != WEIR_NONE) {
         /* The client is back while its old connection is still here, after a crash for one: that one would hold a slot
-         * until it timed out. Nobody else has a token with this id. */
+         * until it timed out. */
         sl = &sv->slots[i];
         sl->reason = WEIR_DC_REPLACED;
         weir_conn_close(sl->conn);
-        finish_slot(sv, i, WEIR_DC_REPLACED);
+        finish_slot(sv, i, WEIR_DC_REPLACED, now);
     }
     for (i = 0; i < sv->cfg.max_clients; i++)
         if (sv->slots[i].state == SL_FREE) {
@@ -265,14 +277,17 @@ static size_t accept_client(weir_server *sv, const uint8_t *cookie, uint64_t num
         if (find_client(sv, client_id, SL_DONE) != WEIR_NONE) return 0;
         return write_accept(sv, reply, cap, s2c, WEIR_DENY_FULL, 0);
     }
-    token_use(sv, token);
+    if (!use) use = oldest_token(sv);
+    *use = (token_use){tag, client_id, number, WEIR_NO_TIME, false};
+    /* Whoever has a token that the client had before is not to take the connection from it. */
+    for (i = 0; i < token_cap(&sv->cfg); i++)
+        if (sv->tokens[i].client_id == client_id && sv->tokens[i].tag != tag) sv->tokens[i].revoked = true;
     sl = &sv->slots[free_slot];
     memset(sl, 0, sizeof *sl);
     sl->state = SL_ACTIVE;
     sl->gen = ++sv->gen_counter;
     sl->client_id = client_id;
-    sl->token = token;
-    sl->cookie = number;
+    sl->token = use;
     sl->addr_len = (uint8_t)addr_len;
     memcpy(sl->addr, addr, addr_len);
     memcpy(sl->user, user, WEIR_USER_DATA);
@@ -282,10 +297,6 @@ static size_t accept_client(weir_server *sv, const uint8_t *cookie, uint64_t num
     memcpy(cc.recv_key, cookie + WEIR_CK_C2S, 32);
     sl->conn = weir_conn_init(sv->conn_base + sv->conn_size * free_slot, sv->conn_size, &cc, now);
     weir_conn_set_peer_credit(sl->conn, credit);
-    server_random(sv, random, sizeof random);
-    weir_token_write(sl->resume, sizeof sl->resume, sv->cfg.server_key, sv->cfg.version,
-                     wall_s + sv->cfg.resume_lifetime_s, client_id, user, random);
-    memset(random, 0, sizeof random);
     push_event(sv, WEIR_SV_CONNECTED, free_slot, client_id, 0);
     return write_accept(sv, reply, cap, s2c, 0, free_slot);
 }
@@ -294,20 +305,20 @@ static size_t handle_request(weir_server *sv, const uint8_t *d, size_t len, cons
                              uint64_t now, uint64_t wall_s, uint8_t *reply, size_t cap)
 {
     const uint8_t *core = d + 5;
+    const token_use *use;
     uint8_t plain[WEIR_TOKEN_PRIVATE], cookie[WEIR_COOKIE_PLAIN], nonce[12], key[32];
-    uint64_t token;
+    uint64_t tag;
     size_t n;
     if (len != WEIR_REQUEST_SIZE || !rate_allow(sv, addr, addr_len, now)) return 0;
     if (weir_token_open(core, sv->cfg.server_key, plain) != 0) return 0;
-    token = weir_ld64(core + WEIR_TOKEN_CORE - 8);
+    tag = weir_ld64(core + WEIR_TOKEN_CORE - 8);
     weir_hs_key(plain + 44, core + WEIR_TOKEN_CORE, NULL, key);
     if (weir_ld32(d + 1) != sv->cfg.version || weir_ld32(plain) != sv->cfg.version)
         return write_accept(sv, reply, cap, key, WEIR_DENY_VERSION, 0);
-    /* A used token gets no cookie: whoever starts over with it would be handed the connection that it has made. */
-    if (wall_s > weir_ld64(core) || token_used(sv, token))
+    use = find_token(sv, tag);
+    if (wall_s > weir_ld64(core) && !(use && now <= use->until))
         return write_accept(sv, reply, cap, key, WEIR_DENY_TOKEN, 0);
-    /* CHALLENGE: a cookie holding the token's content, bound to the source address. A token the server issued itself is
-     * no exception: it tells who the client is, not that the request came from where it says. */
+    /* CHALLENGE: a cookie holding the token's content, bound to the source address. */
     if (cap < WEIR_HS_HEADER + WEIR_COOKIE_SIZE + 16) return 0;
     memcpy(cookie, plain + 4, 8);
     memcpy(cookie + WEIR_CK_C2S, plain + 12, 64);
@@ -316,7 +327,7 @@ static size_t handle_request(weir_server *sv, const uint8_t *d, size_t len, cons
     memset(cookie + WEIR_CK_ADDR, 0, WEIR_ADDR_MAX);
     memcpy(cookie + WEIR_CK_ADDR, addr, addr_len);
     weir_st64(cookie + WEIR_CK_ISSUED, now);
-    weir_st64(cookie + WEIR_CK_TOKEN, token);
+    weir_st64(cookie + WEIR_CK_TOKEN, tag);
     reply[0] = WEIR_HS_CHALLENGE;
     weir_st32(reply + 1, sv->cfg.version);
     weir_st64(reply + 5, sv->challenge_seq);
@@ -334,7 +345,7 @@ static size_t handle_request(weir_server *sv, const uint8_t *d, size_t len, cons
 }
 
 static size_t handle_response(weir_server *sv, const uint8_t *d, size_t len, const uint8_t *addr, size_t addr_len,
-                              uint64_t now, uint64_t wall_s, uint8_t *reply, size_t cap)
+                              uint64_t now, uint8_t *reply, size_t cap)
 {
     const uint8_t *cookie = d + WEIR_HS_HEADER, *salt = cookie + WEIR_COOKIE_SIZE, *sealed = salt + WEIR_SALT_SIZE;
     uint8_t plain[WEIR_COOKIE_PLAIN], nonce[12], credit[WEIR_CREDIT_BODY];
@@ -354,7 +365,7 @@ static size_t handle_response(weir_server *sv, const uint8_t *d, size_t len, con
     if (weir_crypto_default()->open(NULL, plain + WEIR_CK_C2S, nonce, d, (size_t)(sealed - d), sealed, sizeof credit,
                                     sealed + sizeof credit, credit) != 0)
         return 0;
-    return accept_client(sv, plain, weir_ld64(cookie), weir_ld32(credit), now, wall_s, reply, cap);
+    return accept_client(sv, plain, weir_ld64(cookie), weir_ld32(credit), now, reply, cap);
 }
 
 /* What a client is told at addr and nowhere else. The server computes it anew each time and remembers no address it has
@@ -416,7 +427,7 @@ int weir_server_recv_ecn(weir_server *sv, const void *datagram, size_t len, cons
         if (d[0] == WEIR_HS_REQUEST)
             *reply_len = handle_request(sv, d, len, addr, addr_len, now_us, wall_s, reply, reply_cap);
         else if (d[0] == WEIR_HS_RESPONSE)
-            *reply_len = handle_response(sv, d, len, addr, addr_len, now_us, wall_s, reply, reply_cap);
+            *reply_len = handle_response(sv, d, len, addr, addr_len, now_us, reply, reply_cap);
         return WEIR_OK;
     }
     if ((d[0] & WEIR_FIRST_SHORT_MASK) != WEIR_FIRST_SHORT || len < 1 + WEIR_CID_MAX) return WEIR_E_DROPPED;
@@ -428,7 +439,7 @@ int weir_server_recv_ecn(weir_server *sv, const void *datagram, size_t len, cons
     if (r == WEIR_E_DROPPED) return r;
     if (sl->addr_len != addr_len || memcmp(sl->addr, addr, addr_len) != 0)
         *reply_len = client_elsewhere(sv, index, addr, addr_len, now_us, reply);
-    if (weir_conn_closed(sl->conn)) finish_slot(sv, index, WEIR_DC_CLOSED);
+    if (weir_conn_closed(sl->conn)) finish_slot(sv, index, WEIR_DC_CLOSED, now_us);
     return r;
 }
 
@@ -443,7 +454,7 @@ size_t weir_server_emit(weir_server *sv, void *out, size_t cap, uint8_t *addr, s
         size_t n;
         if (sl->state != SL_ACTIVE) continue;
         n = weir_emit(sl->conn, out, cap, now_us);
-        if (weir_conn_closed(sl->conn)) finish_slot(sv, i, sl->reason ? sl->reason : WEIR_DC_TIMEOUT);
+        if (weir_conn_closed(sl->conn)) finish_slot(sv, i, sl->reason ? sl->reason : WEIR_DC_TIMEOUT, now_us);
         if (n == 0) continue;
         sv->cursor = i + 1;
         memcpy(addr, sl->addr, sl->addr_len);
@@ -515,6 +526,7 @@ void weir_server_disconnect(weir_server *sv, uint32_t client)
     slot *sl = slot_in_use(sv, client);
     if (!sl || sl->state != SL_ACTIVE) return;
     sl->reason = WEIR_DC_LOCAL;
+    sl->token->revoked = true;
     weir_conn_close(sl->conn); /* the CLOSE datagrams go out through weir_server_emit */
 }
 

@@ -40,6 +40,7 @@ namespace Weir
             return cfg;
         }
 
+        /// <summary>token: from Token.Write, and the same one again to come back after a connection ended.</summary>
         public Client(in WeirClientConfig config, ReadOnlySpan<byte> token, ulong nowUs)
         {
             WeirClientConfig cfg = config;
@@ -130,19 +131,6 @@ namespace Weir
             {
                 ThrowIfDisposed();
                 return Native.weir_client_server_version(_client);
-            }
-        }
-
-        /// <summary>The resume token the server issued, or empty until connected.</summary>
-        public byte[] ResumeToken
-        {
-            get
-            {
-                ThrowIfDisposed();
-                var buf = new byte[Token.Size];
-                nuint n;
-                fixed (byte* p = buf) n = Native.weir_client_resume_token(_client, p, (nuint)buf.Length);
-                return n == 0 ? Array.Empty<byte>() : buf;
             }
         }
 

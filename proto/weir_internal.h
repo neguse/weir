@@ -137,8 +137,8 @@ static inline void weir_st64(uint8_t *p, uint64_t v)
  *   REQUEST    core of the token | salt 16 | zeros
  *   CHALLENGE  [cookie]
  *   RESPONSE   cookie | salt 16 | [the client's credit u32] | zeros
- *   ACCEPT     [status u8 | the server's version u32 | cid length u8 | cid 8 | resume token length u16 | resume token |
- *              the server's credit u32], with zeros after a status that is not 0 but an enum weir_deny_reason
+ *   ACCEPT     [status u8 | the server's version u32 | cid 8 | the server's credit u32], with zeros after a status that
+ *              is not 0 but an enum weir_deny_reason
  * The nonce is the sequence number behind a prefix that keeps it apart from the packet numbers of data. */
 #define WEIR_HS_REQUEST 0x04u
 #define WEIR_HS_CHALLENGE 0x05u
@@ -170,7 +170,7 @@ static inline void weir_st64(uint8_t *p, uint64_t v)
 #define WEIR_CK_ISSUED 169
 #define WEIR_CK_TOKEN 177
 #define WEIR_COOKIE_PLAIN 185
-#define WEIR_ACCEPT_BODY (1 + 4 + 1 + WEIR_CID_MAX + 2 + WEIR_TOKEN_SIZE + 4)
+#define WEIR_ACCEPT_BODY (1 + 4 + WEIR_CID_MAX + 4)
 #define WEIR_CREDIT_BODY 4
 #define WEIR_COOKIE_SIZE (8 + WEIR_COOKIE_PLAIN + 16) /* its number, which is its nonce | sealed */
 #define WEIR_SALT_SIZE 16 /* random bytes, new for each weir_client */

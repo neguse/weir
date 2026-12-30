@@ -36,7 +36,6 @@ FUNCS = [
     ("uint", "weir_client_deny_reason", "void* cl"),
     ("uint", "weir_client_server_version", "void* cl"),
     ("void*", "weir_client_conn", "void* cl"),
-    ("nuint", "weir_client_resume_token", "void* cl, byte* output, nuint cap"),
     ("void", "weir_client_close", "void* cl"),
     ("void", "weir_server_config_default", "WeirServerConfig* cfg"),
     ("nuint", "weir_server_size", "WeirServerConfig* cfg"),

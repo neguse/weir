@@ -110,9 +110,6 @@ namespace Weir
         public static extern void* weir_client_conn(void* cl);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        public static extern nuint weir_client_resume_token(void* cl, byte* output, nuint cap);
-
-        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         public static extern void weir_client_close(void* cl);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
@@ -415,9 +412,6 @@ namespace Weir
 
         [LibraryImport(Lib)]
         public static partial void* weir_client_conn(void* cl);
-
-        [LibraryImport(Lib)]
-        public static partial nuint weir_client_resume_token(void* cl, byte* output, nuint cap);
 
         [LibraryImport(Lib)]
         public static partial void weir_client_close(void* cl);

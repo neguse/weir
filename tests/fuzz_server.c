@@ -1,18 +1,34 @@
 /* libFuzzer harness for the server: it and a client are fed a script of datagrams, some genuine
- * (moved between them), most arbitrary. The client changes between two addresses, and someone sends
- * its datagrams on from the one it is not at. Whatever the script, the server sends to no address
- * where the client has not got an answer to one of its datagrams. */
+ * (moved between them), most arbitrary. The client changes between two addresses and starts over
+ * with its token, and someone sends its datagrams on from the address it is not at, and its last
+ * RESPONSE once more from the one it is at. Whatever the script, the server sends to no address
+ * where the client has not got an answer to one of its datagrams, and no two connections have the
+ * same keys. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "../ffi/weir.h"
+#include "../proto/weir_internal.h"
 
 static void *sv_mem, *cl_mem;
 static size_t sv_len, cl_len;
 static weir_server_config scfg;
 static weir_client_config ccfg;
 static uint8_t token[WEIR_TOKEN_SIZE];
+
+/* The key that each connection of this run sends with. */
+static uint8_t keys[2048][32];
+static size_t keys_n;
+
+static void check_key(const weir_conn *c)
+{
+    size_t i;
+    if (keys_n == sizeof keys / sizeof keys[0]) return;
+    weir_conn_keys(c, keys[keys_n], NULL);
+    for (i = 0; i < keys_n; i++)
+        if (memcmp(keys[i], keys[keys_n], 32) == 0) abort();
+    keys_n++;
+}
 
 static void *alloc16(size_t n) { return (void *)(((uintptr_t)malloc(n + 16) + 15u) & ~(uintptr_t)15u); }
 
@@ -22,8 +38,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     weir_client *cl;
     uint64_t now = 1, wall = 1000;
     size_t pos = 0, n, rn, alen;
-    uint8_t out[1200], reply[1200], addr[WEIR_ADDR_MAX], random[16] = {0};
+    uint8_t out[1200], reply[1200], addr[WEIR_ADDR_MAX], salt[WEIR_SALT_SIZE] = {0};
     static const uint8_t caddr[2][4] = {{1, 2, 3, 4}, {5, 6, 7, 8}};
+    uint8_t response[WEIR_RESPONSE_SIZE];
+    size_t response_len = 0;
     int at = 0, from, heard[2] = {0, 0};
     uint32_t client;
     weir_server_event sev[8];
@@ -52,8 +70,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     {
         uint8_t seed[32] = {2};
         sv = weir_server_init(sv_mem, sv_len, &scfg, seed, now);
+        keys_n = 0;
     }
-    cl = weir_client_init(cl_mem, cl_len, &ccfg, token, sizeof token, random, now);
+    cl = weir_client_init(cl_mem, cl_len, &ccfg, token, sizeof token, salt, now);
     while (pos + 2 <= size) {
         uint8_t op = data[pos] & 7;
         size_t len = data[pos + 1];
@@ -63,10 +82,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         case 0:
             weir_server_recv(sv, data + pos, len, caddr[at], 4, now, wall, reply, sizeof reply, &rn);
             break;
-        case 1: /* connect again with the token the server gave out */
-            random[0]++;
-            if (weir_client_resume_token(cl, out, sizeof out) > 0)
-                cl = weir_client_init(cl_mem, cl_len, &ccfg, out, WEIR_TOKEN_SIZE, random, now);
+        case 1: /* start over */
+            salt[0]++;
+            cl = weir_client_init(cl_mem, cl_len, &ccfg, token, sizeof token, salt, now);
             break;
         case 2:
             weir_client_recv(cl, data + pos, len, now);
@@ -74,6 +92,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         case 3: /* genuine exchange, of which the server gets a copy from elsewhere if len is odd */
             from = len & 1 ? !at : at;
             while ((n = weir_client_emit(cl, out, sizeof out, now)) > 0) {
+                if (out[0] == WEIR_HS_RESPONSE) memcpy(response, out, response_len = n);
                 weir_server_recv(sv, out, n, caddr[from], 4, now, wall, reply, sizeof reply, &rn);
                 if (rn == 0 || from != at) continue;
                 weir_client_recv(cl, reply, rn, now);
@@ -99,8 +118,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         case 6: {
             size_t k = weir_server_poll(sv, sev, 8), i;
-            for (i = 0; i < k; i++)
-                if (sev[i].type == WEIR_SV_DISCONNECTED) weir_server_release(sv, sev[i].client);
+            for (i = 0; i < k; i++) {
+                if (sev[i].type == WEIR_SV_CONNECTED) check_key(weir_server_conn(sv, sev[i].client));
+                else weir_server_release(sv, sev[i].client);
+            }
             weir_poll(weir_client_conn(cl), ev, 32);
             if (weir_server_conn(sv, 0)) weir_poll(weir_server_conn(sv, 0), ev, 32);
             break;
@@ -108,7 +129,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         default:
             if (len & 1) weir_client_close(cl);
             else if (len & 2) weir_server_disconnect(sv, len & 4 ? 0 : 1);
-            else at = !at;
+            else if (!(len & 4)) at = !at;
+            else weir_server_recv(sv, response, response_len, caddr[at], 4, now, wall, reply, sizeof reply, &rn);
             break;
         }
         pos += len;

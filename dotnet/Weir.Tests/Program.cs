@@ -178,7 +178,7 @@ unsafe
     var reply = new byte[Mtu];
     uint serverSide = uint.MaxValue;
 
-    void PumpHandshake()
+    void PumpHandshake(Client client)
     {
         int n;
         while ((n = client.Emit(buffer, now)) > 0)
@@ -207,11 +207,10 @@ unsafe
     for (int tick = 0; tick < 500 && client.State == ClientState.Connecting; tick++)
     {
         now += 10_000;
-        PumpHandshake();
+        PumpHandshake(client);
     }
     Check(client.State == ClientState.Connected, $"client state {client.State}");
     Check(serverSide != uint.MaxValue, "server reported the connection");
-    Check(client.ResumeToken.Length == Token.Size, "resume token issued");
     var sconn = server.ConnectionOf(serverSide);
     Check(sconn != null, "server connection exists");
     byte[] up = new byte[32], down = new byte[32], serverUp = new byte[32], serverDown = new byte[32];
@@ -223,7 +222,7 @@ unsafe
     for (int tick = 0; tick < 100 && !(gotEarly && gotWorld); tick++)
     {
         now += 10_000;
-        PumpHandshake();
+        PumpHandshake(client);
         foreach (ref readonly var e in sconn.Poll())
             if (e.Type == EventType.Message && sconn.Payload(e).SequenceEqual("early"u8)) gotEarly = true;
         foreach (ref readonly var e in client.Connection.Poll())
@@ -245,6 +244,13 @@ unsafe
     Check(client.State == ClientState.Closed, $"client state after close {client.State}");
     server.Release(serverSide);
     Check(server.ConnectionOf(serverSide) == null, "slot released");
+    using var again = new Client(ccfg, token, now);
+    for (int tick = 0; tick < 500 && again.State == ClientState.Connecting; tick++)
+    {
+        now += 10_000;
+        PumpHandshake(again);
+    }
+    Check(again.State == ClientState.Connected, "the same token brings the client back");
     Console.WriteLine("dotnet handshake: ok");
 }
 
