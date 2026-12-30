@@ -181,7 +181,7 @@ typedef struct weir_stats {
     uint64_t retransmit_bytes_sent; /* message bytes sent again */
     uint64_t header_bytes_sent;     /* packet headers, frame headers and AEAD tags */
     uint64_t ack_bytes_sent;
-    uint64_t ping_bytes_sent;    /* probes and keepalives */
+    uint64_t ping_bytes_sent;    /* probes, keepalives, and confirmations of a new address */
     uint64_t padding_bytes_sent; /* weir_probe */
     uint64_t bytes_received;
     uint64_t messages_sent;
@@ -193,7 +193,7 @@ typedef struct weir_stats {
     uint32_t pto_count;
     uint32_t queued_bytes;          /* message bytes not yet acknowledged */
     uint32_t keepalive_interval_us; /* the interval in use, after learning */
-    uint32_t rebinds;               /* times the peer reported our address changed */
+    uint32_t rebinds;               /* times the peer saw us at a new address, and asked us to confirm it */
     uint32_t mtu_in_use;            /* largest datagram the path carried, from mtu up to max_mtu */
     uint32_t mtu_probes;            /* probe datagrams sent */
     uint32_t key_updates;           /* key rotations, started here or followed from the peer */
@@ -395,7 +395,7 @@ WEIR_API size_t weir_client_resume_token(const weir_client *cl, uint8_t *out, si
 WEIR_API void weir_client_close(weir_client *cl);
 
 /* ---- server ----
- * One socket, many connections, fixed memory. Handshake replies come back from
+ * One socket, many connections, fixed memory. What answers a datagram comes back from
  * weir_server_recv; data goes out through weir_server_emit. Addresses are opaque bytes
  * the runtime understands (up to WEIR_ADDR_MAX). wall_s is Unix time, for token expiry. */
 enum weir_server_event_type {
@@ -426,7 +426,6 @@ typedef struct weir_server_config {
     uint32_t handshake_timeout_us; /* how long a challenge cookie stays valid */
     uint32_t resume_lifetime_s;    /* validity of the resume token issued on connect */
     uint32_t requests_per_second;  /* connection requests answered per source address */
-    uint32_t rebind_interval_us;   /* least time between source address updates of a client */
 } weir_server_config;
 
 typedef struct weir_server weir_server;
@@ -437,7 +436,9 @@ WEIR_API size_t weir_server_size(const weir_server_config *cfg);
 WEIR_API weir_server *weir_server_init(void *mem, size_t mem_len, const weir_server_config *cfg, const uint8_t *seed,
                                        uint64_t now_us);
 /* Feeds one datagram from addr. When *reply_len comes back nonzero, reply (at least
- * conn.mtu bytes) holds a handshake answer to send to addr. */
+ * conn.mtu bytes) holds an answer to send to addr: a step of the handshake or, when a client's
+ * datagrams start to come from there, a question whether the client is there. Once it has
+ * answered, what weir_server_emit has for the client goes to addr. */
 WEIR_API int weir_server_recv(weir_server *sv, const void *datagram, size_t len, const uint8_t *addr, size_t addr_len,
                               uint64_t now_us, uint64_t wall_s, uint8_t *reply, size_t reply_cap, size_t *reply_len);
 /* Same, with the datagram's ECN codepoint (enum weir_ecn) for the client's rate control. */

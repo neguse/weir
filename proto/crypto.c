@@ -275,8 +275,7 @@ static void aead_tag(const uint8_t *key, const uint8_t *nonce, const uint8_t *aa
     poly_finish(&p, tag);
 }
 
-/* HChaCha20 (draft-irtf-cfrg-xchacha): a 32-byte subkey from key and 16 bytes of nonce. */
-static void hchacha20(const uint8_t *key, const uint8_t *in16, uint8_t *out)
+void weir_hchacha20(const uint8_t *key, const uint8_t *in16, uint8_t *out)
 {
     uint32_t x[16];
     uint32_t i;
@@ -304,7 +303,7 @@ static void hchacha20(const uint8_t *key, const uint8_t *in16, uint8_t *out)
 void weir_key_next(const uint8_t *key, uint8_t *next)
 {
     static const uint8_t label[16] = "weir key update";
-    hchacha20(key, label, next);
+    weir_hchacha20(key, label, next);
 }
 
 /* XChaCha20-Poly1305: 24-byte nonces, safe to draw at random. Used for tokens. */
@@ -312,7 +311,7 @@ void weir_xaead_seal(const uint8_t *key, const uint8_t *nonce24, const uint8_t *
                      const uint8_t *pt, size_t len, uint8_t *ct, uint8_t *tag)
 {
     uint8_t sub[32], nonce[12];
-    hchacha20(key, nonce24, sub);
+    weir_hchacha20(key, nonce24, sub);
     memset(nonce, 0, 4);
     memcpy(nonce + 4, nonce24 + 16, 8);
     weir_chacha20_xor(sub, nonce, 1, pt, len, ct);
@@ -326,7 +325,7 @@ int weir_xaead_open(const uint8_t *key, const uint8_t *nonce24, const uint8_t *a
     uint8_t sub[32], nonce[12], want[16];
     uint32_t diff = 0;
     size_t i;
-    hchacha20(key, nonce24, sub);
+    weir_hchacha20(key, nonce24, sub);
     memset(nonce, 0, 4);
     memcpy(nonce + 4, nonce24 + 16, 8);
     aead_tag(sub, nonce, aad, aad_len, ct, len, want);

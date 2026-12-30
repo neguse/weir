@@ -265,7 +265,6 @@ namespace Weir
         public uint HandshakeTimeoutUs;
         public uint ResumeLifetimeS;
         public uint RequestsPerSecond;
-        public uint RebindIntervalUs;
 
         public void SetServerKey(ReadOnlySpan<byte> key)
         {

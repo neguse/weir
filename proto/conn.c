@@ -36,7 +36,6 @@
 #define WEIR_LOSS_PACKETS 64            /* losses are judged over no fewer: an eighth of less than that is chance */
 #define WEIR_INFLIGHT_MIN_PACKETS 4     /* the budget never holds back a sender with less than this out */
 #define WEIR_MIN_RTT_WINDOW_US 10000000 /* the lowest and the usual rtt are forgotten after this long */
-#define WEIR_REBIND_REPEATS 3           /* packets that carry REBIND after an address change */
 #define WEIR_PMTU_STEP 16               /* the search stops when the range is this narrow */
 #define WEIR_PMTU_RETRY_US 60000000     /* after a black hole, or to look for a larger path, probe again */
 #define WEIR_PMTU_PROBE_PINGS 3         /* a probe is given up after this many losses at one size */
@@ -300,9 +299,12 @@ struct weir_conn {
     uint64_t ka_pn; /* the keepalive awaiting its ack, or WEIR_NO_TIME */
     bool ka_due;
     bool ka_locked; /* learning stopped: a longer interval lost the binding */
-    uint32_t rebind_pending;
-    uint64_t rebind_gen;      /* sent: numbers each address change so repeats are told apart */
-    uint64_t rebind_seen;     /* received: the last generation acted on */
+
+    /* our address changed: the peer sends there once it has back what it told only there */
+    uint8_t path_asked[WEIR_PATH_PROOF];    /* the last PATH_CHALLENGE received */
+    uint8_t path_answered[WEIR_PATH_PROOF]; /* the last PATH_RESPONSE received */
+    bool path_due;                          /* the answer goes out next */
+    uint64_t path_pn;                       /* the last packet with the answer, until its ack; or WEIR_NO_TIME */
 
     /* key rotation: the phase bit says which key sealed a packet */
     uint8_t prev_recv_key[32];
@@ -639,6 +641,7 @@ weir_conn *weir_conn_init(void *mem, size_t mem_len, const weir_config *cfg, uin
     c->last_call_time = now_us;
     c->ka_interval = cfg->keepalive_us;
     c->ka_pn = WEIR_NO_TIME;
+    c->path_pn = WEIR_NO_TIME;
     c->pmtu = cfg->mtu;
     c->pmtu_lo = cfg->mtu;
     c->pmtu_hi = cfg->max_mtu > cfg->mtu ? cfg->max_mtu : cfg->mtu;
@@ -789,7 +792,7 @@ static void ka_answered(weir_conn *c)
     c->ka_interval = umin(c->ka_interval + c->ka_interval / 4, c->cfg.keepalive_max_us);
 }
 
-/* The peer saw our address change: the binding died somewhere inside the last interval. */
+/* The peer saw us at another address: the binding died somewhere inside the last interval. */
 static void ka_rebound(weir_conn *c)
 {
     c->st.rebinds++;
@@ -818,12 +821,6 @@ uint32_t weir_conn_own_credit(const weir_conn *c)
 {
     uint64_t credit = credit_now(c);
     return credit > UINT32_MAX ? UINT32_MAX : (uint32_t)credit;
-}
-
-void weir_conn_note_rebind(weir_conn *c)
-{
-    c->rebind_gen++;
-    c->rebind_pending = WEIR_REBIND_REPEATS;
 }
 
 static void conn_resume(weir_conn *c, uint64_t now)
@@ -2031,6 +2028,7 @@ static int process_ack(weir_conn *c, const uint8_t *body, size_t len, uint64_t n
         if (c->has_acked && s->pn < prev_largest) note_reordering(c, prev_largest - s->pn);
         trace(c, WEIR_TR_ACKED, now, s->pn, s->pn == rd.largest && now > s->time_sent ? now - s->time_sent : 0);
         if (s->pn == c->ka_pn) ka_answered(c);
+        if (s->pn == c->path_pn) c->path_pn = WEIR_NO_TIME;
         if (s->state == PK_MARK_ACKED) packet_resolved(c, s, true);
         else packet_spurious(c, s, now);
         /* every packet, not only the largest: that one overtook the others. The time the peer
@@ -2077,7 +2075,7 @@ static void run_timers(weir_conn *c, uint64_t now)
     if (c->loss_timer != WEIR_NO_TIME && c->loss_timer <= now) detect_lost(c, now);
     if (c->pto_timer != WEIR_NO_TIME && c->pto_timer <= now) {
         c->pto_timer = WEIR_NO_TIME;
-        if (c->outgoing.oldest == WEIR_NONE) {
+        if (c->outgoing.oldest == WEIR_NONE && c->path_pn == WEIR_NO_TIME) {
             forget_inflight(c, now);
         } else {
             c->pto_count++;
@@ -2297,10 +2295,34 @@ static uint32_t lane_next_chunk(weir_conn *c, uint32_t lane_id, uint64_t now)
     return ci == WEIR_NONE || (un != WEIR_NONE && c->chunks[un].serial < c->chunks[ci].serial) ? un : ci;
 }
 
+/* A datagram of one frame that nobody waits for: it is not tracked, and its loss tells nothing. */
+static size_t write_lone(weir_conn *c, uint8_t *out, uint8_t type, const uint8_t *body, size_t len, uint64_t now)
+{
+    uint64_t pn = c->next_pn++;
+    uint32_t pn_len = weir_pn_len(pn, c->has_acked, c->largest_acked);
+    uint8_t nonce[12];
+    size_t hdr = 1u + c->cfg.remote_cid_len + pn_len, pos = hdr;
+    out[0] = (uint8_t)(WEIR_FIRST_SHORT | (c->send_phase ? WEIR_FIRST_KEY_PHASE : 0u) | (pn_len - 1));
+    memcpy(out + 1, c->cfg.remote_cid, c->cfg.remote_cid_len);
+    weir_pn_write(out + hdr - pn_len, pn, pn_len);
+    out[pos++] = type;
+    out[pos++] = (uint8_t)len;
+    if (len > 0) memcpy(out + pos, body, len);
+    pos += len;
+    packet_nonce(nonce, pn);
+    c->crypto.seal(c->crypto.ctx, c->cfg.send_key, nonce, out, hdr, out + hdr, pos - hdr, out + hdr, out + pos);
+    pos += WEIR_TAG;
+    c->st.packets_sent++;
+    c->st.bytes_sent += pos;
+    c->st.header_bytes_sent += pos;
+    trace(c, WEIR_TR_SENT, now, pn, pos);
+    return pos;
+}
+
 size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
 {
     uint8_t *out = (uint8_t *)out_v;
-    bool have_data, held, flow_probe, ack_due, ping_due, room, ack_eliciting = false;
+    bool have_data, held, flow_probe, ack_due, must_send, room, ack_eliciting = false;
     size_t pos, limit, n, hdr;
     uint32_t pn_len, size, blocked = 0;
     uint8_t nonce[12];
@@ -2314,27 +2336,13 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
     if (conn_over(c) || c->room_timer != WEIR_NO_TIME) return 0;
     if (c->close_pending) {
         /* Only CLOSE goes out now; the third one ends the connection. */
-        pn = c->next_pn++;
-        pn_len = weir_pn_len(pn, c->has_acked, c->largest_acked);
-        out[0] = (uint8_t)(WEIR_FIRST_SHORT | (c->send_phase ? WEIR_FIRST_KEY_PHASE : 0u) | (pn_len - 1));
-        memcpy(out + 1, c->cfg.remote_cid, c->cfg.remote_cid_len);
-        hdr = 1u + c->cfg.remote_cid_len;
-        weir_pn_write(out + hdr, pn, pn_len);
-        hdr += pn_len;
-        out[hdr] = WEIR_FR_CLOSE;
-        out[hdr + 1] = 0;
-        packet_nonce(nonce, pn);
-        c->crypto.seal(c->crypto.ctx, c->cfg.send_key, nonce, out, hdr, out + hdr, 2, out + hdr, out + hdr + 2);
+        pos = write_lone(c, out, WEIR_FR_CLOSE, NULL, 0, now);
+        c->last_send_time = now;
         if (--c->close_pending == 0) { /* same end state as a peer close */
             c->peer_closed = true;
             fail_live_messages(c);
         }
-        c->st.packets_sent++;
-        c->st.bytes_sent += hdr + 2 + WEIR_TAG;
-        c->st.header_bytes_sent += hdr + 2 + WEIR_TAG;
-        c->last_send_time = now;
-        trace(c, WEIR_TR_SENT, now, pn, hdr + 2 + WEIR_TAG);
-        return hdr + 2 + WEIR_TAG;
+        return pos;
     }
     have_data = any_ready(c) || c->probe_pending > 0;
     held = any_held(c);
@@ -2395,10 +2403,10 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         paced_out = true;
     }
     if (!have_data && !held && !paced_out && !c->probes_pending) c->round_app_limited = true;
-    ping_due = c->probes_pending || c->ka_due || c->rebind_pending || c->rotate_ping || flow_probe;
-    if (!have_data && !ack_due && !ping_due) return 0;
+    must_send = c->probes_pending || c->ka_due || c->path_due || c->rotate_ping || flow_probe;
+    if (!have_data && !ack_due && !must_send) return 0;
     room = sent_make_room(c, now);
-    if (ping_due && !room) { /* a ping goes all the same, and needs a record: the oldest in flight gives up its own */
+    if (must_send && !room) { /* it needs a record all the same: the oldest packet in flight gives up its own */
         force_lose_oldest(c, now);
         room = sent_make_room(c, now);
     }
@@ -2448,6 +2456,17 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         c->adv_max_data = credit;
         c->flow_due = false;
     }
+    /* ahead of the data, which may fill what is left of every datagram there is */
+    if ((c->path_due || (c->probes_pending && c->path_pn != WEIR_NO_TIME)) && limit - pos >= 2 + WEIR_PATH_PROOF) {
+        out[pos++] = WEIR_FR_PATH_RESPONSE;
+        out[pos++] = WEIR_PATH_PROOF;
+        memcpy(out + pos, c->path_asked, WEIR_PATH_PROOF);
+        pos += WEIR_PATH_PROOF;
+        ping_len = 2 + WEIR_PATH_PROOF;
+        ack_eliciting = true;
+        c->path_due = false;
+        c->path_pn = pn;
+    }
 
     ref_first = c->ref_head;
     while (have_data && !refs_full(c)) {
@@ -2476,7 +2495,8 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         ch->state = CH_INFLIGHT;
         c->lanes[li].inflight++;
         ch->last_pn = pn;
-        if (c->msgs[ch->msg].slot != 0) *slot_ref(c, &c->msgs[ch->msg]) = WEIR_NONE; /* on the wire: no longer replaceable */
+        /* on the wire: no longer replaceable */
+        if (c->msgs[ch->msg].slot != 0) *slot_ref(c, &c->msgs[ch->msg]) = WEIR_NONE;
         c->refs[c->ref_head % c->ref_cap].chunk = ci;
         c->refs[c->ref_head % c->ref_cap].gen = ch->gen;
         c->ref_head++;
@@ -2493,7 +2513,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         if (!ack_eliciting && limit - pos > 2 + 3) {
             out[pos++] = WEIR_FR_PING;
             out[pos++] = 0;
-            ping_len = 2;
+            ping_len += 2;
             ack_eliciting = true;
         }
         pos += write_padding(out + pos, limit - pos, &want);
@@ -2501,15 +2521,6 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         c->probe_pending -= (uint32_t)want;
     }
     hdr = 1u + c->cfg.remote_cid_len + pn_len;
-    if (c->rebind_pending && limit - pos >= 1 + 8) {
-        out[pos++] = WEIR_FR_REBIND;
-        n = weir_varint_size(c->rebind_gen);
-        out[pos++] = (uint8_t)n;
-        pos += weir_varint_write(out + pos, limit - pos, c->rebind_gen);
-        ping_len += (uint32_t)(2 + n);
-        ack_eliciting = true;
-        c->rebind_pending--;
-    }
     /* a probe needs something to acknowledge; a keepalive only needs the datagram to exist;
      * a key rotation needs one acknowledged packet under the new key */
     if (((c->probes_pending || c->rotate_ping) && !ack_eliciting && limit - pos >= 2) || (c->ka_due && pos == hdr)) {
@@ -2580,10 +2591,27 @@ uint64_t weir_next_timeout(const weir_conn *c)
     } else {
         t = WEIR_NO_TIME;
     }
-    if (c->ka_due || c->rebind_pending || c->rotate_ping || c->flow_due) return 0;
+    if (c->ka_due || c->path_due || c->rotate_ping || c->flow_due) return 0;
     t = umin(t, umin(flow_probe_due(c), umin(c->ack_timer, umin(c->loss_timer, c->pto_timer))));
     t = umin(t, umin(ka_timer(c), idle_deadline(c)));
     return t; /* mtu probes ride on traffic: they never wake an idle connection */
+}
+
+size_t weir_conn_path_challenge(weir_conn *c, uint8_t *out, const uint8_t *proof, uint64_t now)
+{
+    return conn_over(c) ? 0 : write_lone(c, out, WEIR_FR_PATH_CHALLENGE, proof, WEIR_PATH_PROOF, now);
+}
+
+bool weir_conn_path_answered(const weir_conn *c, const uint8_t *proof)
+{
+    return memcmp(c->path_answered, proof, WEIR_PATH_PROOF) == 0;
+}
+
+/* What is in flight went to where the peer no longer is. It goes again without the wait that had grown since. */
+void weir_conn_path_moved(weir_conn *c)
+{
+    c->pto_count = 0;
+    set_pto_timer(c);
 }
 
 /* ---- receive side ---- */
@@ -2794,13 +2822,15 @@ int weir_recv_ecn(weir_conn *c, const void *datagram, size_t len, uint64_t now, 
             uint64_t v;
             if (weir_varint_read(p, (size_t)flen, &v) == 0) goto drop;
             if (v > c->peer_max_data) c->peer_max_data = v;
-        } else if (type == WEIR_FR_REBIND) {
-            uint64_t gen;
-            if (weir_varint_read(p, (size_t)flen, &gen) == 0) goto drop;
-            if (gen > c->rebind_seen) {
-                c->rebind_seen = gen;
-                rebound = true;
-            }
+        } else if (type == WEIR_FR_PATH_CHALLENGE) {
+            if (flen != WEIR_PATH_PROOF) goto drop;
+            /* the server asks after each datagram from there, until it has the answer */
+            if (memcmp(c->path_asked, p, WEIR_PATH_PROOF) != 0) rebound = true;
+            memcpy(c->path_asked, p, WEIR_PATH_PROOF);
+            c->path_due = true;
+        } else if (type == WEIR_FR_PATH_RESPONSE) {
+            if (flen != WEIR_PATH_PROOF) goto drop;
+            memcpy(c->path_answered, p, WEIR_PATH_PROOF);
             ack_eliciting = true;
         } else if ((type & WEIR_FR_MSG_MASK) == WEIR_FR_MSG) {
             int r = handle_msg(c, type, p, (size_t)flen);

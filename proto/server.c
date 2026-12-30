@@ -1,18 +1,20 @@
 /* Server side: stateless handshake (cookies carry everything the server needs between
  * CHALLENGE and RESPONSE), a fixed pool of connections looked up by connection id, and
- * source address updates for clients whose NAT rebound. */
+ * moving a client whose NAT rebound to its new address. Whoever sends a datagram can put any
+ * source address on it, so an address gets small answers, one for each datagram, until the client
+ * has sent back what it was told there. */
 #include "weir_internal.h"
 
 #define ALIGN16(x) (((x) + (size_t)15) & ~(size_t)15)
 #define WEIR_REPLAYS 256
 #define WEIR_RATE_BUCKETS 64
+#define WEIR_PATH_EPOCH_SHIFT 24 /* what proves an address changes every 17 s */
 
 enum { SL_FREE = 0, SL_ACTIVE = 1, SL_DONE = 2 };
 
 typedef struct slot {
     weir_conn *conn;
     uint64_t client_id;
-    uint64_t last_rebind;
     uint64_t accepted_at;
     uint32_t gen;
     uint32_t reason;
@@ -38,6 +40,7 @@ typedef struct bucket {
 struct weir_server {
     weir_server_config cfg;
     uint8_t cookie_key[32];
+    uint8_t path_key[32];
     uint8_t drbg_key[32];
     uint64_t drbg_ctr;
     uint64_t cookie_seq;
@@ -65,7 +68,6 @@ void weir_server_config_default(weir_server_config *cfg)
     cfg->handshake_timeout_us = 10000000;
     cfg->resume_lifetime_s = 300;
     cfg->requests_per_second = 10;
-    cfg->rebind_interval_us = 1000000;
 }
 
 static void conn_template(const weir_server_config *cfg, weir_config *out)
@@ -113,6 +115,7 @@ weir_server *weir_server_init(void *mem, size_t mem_len, const weir_server_confi
     sv->cfg = *cfg;
     memcpy(sv->drbg_key, seed, 32);
     server_random(sv, sv->cookie_key, 32);
+    server_random(sv, sv->path_key, 32);
     o = ALIGN16(sizeof(struct weir_server));
     sv->slots = (slot *)((uint8_t *)mem + o);
     o += ALIGN16(sizeof(slot) * cfg->max_clients);
@@ -259,7 +262,6 @@ static size_t accept_client(weir_server *sv, uint64_t client_id, const uint8_t *
     sl->gen = ++sv->gen_counter;
     sl->client_id = client_id;
     sl->accepted_at = now;
-    sl->last_rebind = now;
     sl->addr_len = (uint8_t)addr_len;
     memcpy(sl->addr, addr, addr_len);
     memcpy(sl->user, user, WEIR_USER_DATA);
@@ -344,6 +346,38 @@ static size_t handle_response(weir_server *sv, const uint8_t *d, size_t len, con
                          weir_ld64(plain + 177), weir_ld64(plain + 185), weir_ld32(credit), now, wall_s, reply, cap);
 }
 
+/* What a client is told at addr and nowhere else. The server computes it anew each time and remembers no address it has
+ * asked at: made-up ones would crowd out the real one. */
+static void path_proof(const weir_server *sv, uint32_t client, const uint8_t *addr, size_t addr_len, uint32_t epoch,
+                       uint8_t *proof)
+{
+    uint8_t in[WEIR_ADDR_MAX + 16] = {0}, k[32];
+    size_t i;
+    memcpy(in, addr, addr_len);
+    weir_st32(in + WEIR_ADDR_MAX, (uint32_t)addr_len);
+    slot_cid(&sv->slots[client], client, in + WEIR_ADDR_MAX + 4);
+    weir_st32(in + WEIR_ADDR_MAX + 12, epoch);
+    memcpy(k, sv->path_key, 32);
+    for (i = 0; i < sizeof in; i += 16) weir_hchacha20(k, in + i, k);
+    memcpy(proof, k, WEIR_PATH_PROOF);
+}
+
+/* An authenticated datagram came from an address that is not the client's: its NAT rebound, or someone sends its
+ * datagrams on from elsewhere. Moves the client there if it has shown that it hears what goes there, else writes the
+ * question. The proof changes with time, so that nobody can have data sent to an address they left long ago. */
+static size_t client_elsewhere(weir_server *sv, uint32_t client, const uint8_t *addr, size_t addr_len, uint64_t now,
+                               uint8_t *reply)
+{
+    slot *sl = &sv->slots[client];
+    uint8_t proof[WEIR_PATH_PROOF];
+    path_proof(sv, client, addr, addr_len, (uint32_t)(now >> WEIR_PATH_EPOCH_SHIFT), proof);
+    if (!weir_conn_path_answered(sl->conn, proof)) return weir_conn_path_challenge(sl->conn, reply, proof, now);
+    sl->addr_len = (uint8_t)addr_len;
+    memcpy(sl->addr, addr, addr_len);
+    weir_conn_path_moved(sl->conn);
+    return 0;
+}
+
 int weir_server_recv(weir_server *sv, const void *datagram, size_t len, const uint8_t *addr, size_t addr_len,
                      uint64_t now_us, uint64_t wall_s, uint8_t *reply, size_t reply_cap, size_t *reply_len)
 {
@@ -379,13 +413,8 @@ int weir_server_recv_ecn(weir_server *sv, const void *datagram, size_t len, cons
     if (sl->state != SL_ACTIVE || sl->gen != weir_ld32(d + 5)) return WEIR_E_DROPPED;
     r = weir_recv_ecn(sl->conn, datagram, len, now_us, ecn);
     if (r == WEIR_E_DROPPED) return r;
-    if ((sl->addr_len != addr_len || memcmp(sl->addr, addr, addr_len) != 0) &&
-        now_us >= sl->last_rebind + sv->cfg.rebind_interval_us) {
-        sl->addr_len = (uint8_t)addr_len; /* the NAT rebound: authenticated packets move the client */
-        memcpy(sl->addr, addr, addr_len);
-        sl->last_rebind = now_us;
-        weir_conn_note_rebind(sl->conn); /* so the client learns its binding lifetime */
-    }
+    if (sl->addr_len != addr_len || memcmp(sl->addr, addr, addr_len) != 0)
+        *reply_len = client_elsewhere(sv, index, addr, addr_len, now_us, reply);
     if (weir_conn_closed(sl->conn)) finish_slot(sv, index, WEIR_DC_CLOSED);
     return r;
 }

@@ -170,6 +170,15 @@ static int count_events(weir_conn *c, uint32_t type, weir_event *out, size_t cap
     return count;
 }
 
+/* B asks A for proof that it is where its last datagram came from. */
+static void ask_where(pair *p, const uint8_t *proof, int arrives)
+{
+    uint8_t q[MTU];
+    size_t n = weir_conn_path_challenge(p->b, q, proof, p->now);
+    CHECK(n > 0 && n < 40);
+    if (arrives) CHECK_EQ(weir_recv(p->a, q, n, p->now), WEIR_OK);
+}
+
 static void test_reliable_roundtrip(void)
 {
     pair p;
@@ -683,15 +692,17 @@ static void test_tracking_limits(void)
  * of the message in that one is told all the same. */
 static void test_a_ping_forgets_no_message(void)
 {
-    int rotate, i;
-    for (rotate = 0; rotate < 2; rotate++) {
+    enum { KEEPALIVE, ROTATION, ANSWER, CASES };
+    static const uint8_t proof[WEIR_PATH_PROOF] = {1};
+    int what, i;
+    for (what = 0; what < CASES; what++) {
         pair p;
         weir_config ca, cb;
         uint8_t buf[MTU];
         cfg_for(&ca, 0xC0);
         cfg_for(&cb, 0xC1);
         ca.max_sent_packets = 4;
-        ca.keepalive_us = rotate ? 0 : 10000;
+        ca.keepalive_us = what == KEEPALIVE ? 10000 : 0;
         pair_open_cfg(&p, &ca, &cb);
         CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "u", 1, 1), WEIR_OK);
         run(&p, 2 * p.cfg.max_ack_delay_us);
@@ -700,8 +711,9 @@ static void test_a_ping_forgets_no_message(void)
             CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, "u", 1, 1), WEIR_OK);
             emit_one(p.a, buf, p.now); /* lost */
         }
-        if (rotate) CHECK_EQ(weir_conn_rotate_keys(p.a), WEIR_OK);
-        else p.now += 10000;
+        if (what == KEEPALIVE) p.now += 10000;
+        else if (what == ROTATION) CHECK_EQ(weir_conn_rotate_keys(p.a), WEIR_OK);
+        else ask_where(&p, proof, 1);
         emit_one(p.a, buf, p.now);
         run(&p, 1000000);
         CHECK_EQ(drain(p.a, WEIR_EV_LOST), 4);
@@ -1927,9 +1939,10 @@ static void test_keepalive(void)
 }
 
 /* With a maximum above the interval, every answered keepalive stretches it by a quarter,
- * and a REBIND from the peer pulls it back and stops the growth. */
+ * and a question where we are now pulls it back and stops the growth. */
 static void test_keepalive_learning(void)
 {
+    static const uint8_t proof[WEIR_PATH_PROOF] = {1};
     pair p;
     weir_stats sa;
     pair_open_keepalive(&p, 100000, 1000000, 10000000);
@@ -1938,7 +1951,8 @@ static void test_keepalive_learning(void)
     CHECK(sa.keepalive_interval_us > 300000);
     CHECK(sa.keepalive_interval_us <= 1000000);
     CHECK(sa.packets_sent < 20); /* 30 at the base interval */
-    weir_conn_note_rebind(p.b); /* as the server does when the address changed */
+    ask_where(&p, proof, 1);
+    ask_where(&p, proof, 1); /* still the same change */
     run(&p, 2000000);
     weir_stats_get(p.a, &sa);
     CHECK_EQ(sa.rebinds, 1);
@@ -1949,6 +1963,80 @@ static void test_keepalive_learning(void)
         weir_stats_get(p.a, &sa);
         CHECK_EQ(sa.keepalive_interval_us, after); /* locked */
     }
+    pair_close(&p);
+}
+
+/* The next datagram has the answer, even when every tracked packet is in flight and there is data to fill it. */
+static void test_a_question_is_answered_next(void)
+{
+    static const uint8_t proof[WEIR_PATH_PROOF] = {1, 2, 3, 4, 5, 6, 7, 8};
+    pair p;
+    weir_config ca, cb;
+    uint8_t pk[MTU];
+    int i;
+    cfg_for(&ca, 0xA0);
+    cfg_for(&cb, 0xA1);
+    ca.max_sent_packets = 4;
+    pair_open_cfg(&p, &ca, &cb);
+    for (i = 0; i < 1000; i++) CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "abc", 3, 0), WEIR_OK);
+    for (i = 0; i < 4; i++) emit_one(p.a, pk, p.now); /* lost */
+    CHECK_EQ(weir_emit(p.a, pk, sizeof pk, p.now), 0);
+    ask_where(&p, proof, 1);
+    CHECK_EQ(weir_next_timeout(p.a), 0);
+    CHECK_EQ(weir_recv(p.b, pk, emit_one(p.a, pk, p.now), p.now), WEIR_OK);
+    CHECK(weir_conn_path_answered(p.b, proof));
+    pair_close(&p);
+}
+
+/* The answer goes again until it is acknowledged, from one with nothing else to say too, and then no more. */
+static void test_an_answer_gets_through(void)
+{
+    static const uint8_t proof[WEIR_PATH_PROOF] = {1};
+    pair p;
+    uint8_t pk[MTU];
+    weir_stats before, after;
+    uint64_t start;
+    int i;
+    pair_open(&p);
+    run(&p, 100000);
+    ask_where(&p, proof, 1);
+    start = p.now;
+    for (i = 0; i < 5; i++) {
+        if (weir_next_timeout(p.a) > p.now) p.now = weir_next_timeout(p.a);
+        CHECK(p.now < start + 2000000);
+        emit_one(p.a, pk, p.now); /* lost */
+    }
+    CHECK(!weir_conn_path_answered(p.b, proof));
+    run(&p, 1000000);
+    CHECK(weir_conn_path_answered(p.b, proof));
+    CHECK_EQ(weir_next_timeout(p.a), WEIR_NO_TIME);
+    weir_stats_get(p.a, &before);
+    CHECK_EQ(send1(p.a, WEIR_RELIABLE_ORDERED, "x", 1, 0), WEIR_OK);
+    emit_one(p.a, pk, p.now); /* lost, and probed for */
+    run(&p, 1000000);
+    weir_stats_get(p.a, &after);
+    CHECK(after.pto_count > before.pto_count);
+    CHECK_EQ(after.ping_bytes_sent, before.ping_bytes_sent);
+    pair_close(&p);
+}
+
+/* A question may go where nobody listens: that is no loss, and it waits for no ack. */
+static void test_a_question_is_not_tracked(void)
+{
+    static const uint8_t proof[WEIR_PATH_PROOF] = {1};
+    pair p;
+    weir_stats st;
+    int i;
+    pair_open(&p);
+    for (i = 0; i < 20; i++) {
+        ask_where(&p, proof, 0);
+        CHECK_EQ(send1(p.b, WEIR_UNRELIABLE, "u", 1, 0), WEIR_OK);
+        run(&p, 5000);
+    }
+    ask_where(&p, proof, 0);
+    CHECK_EQ(weir_next_timeout(p.b), WEIR_NO_TIME);
+    weir_stats_get(p.b, &st);
+    CHECK_EQ(st.packets_lost, 0);
     pair_close(&p);
 }
 
@@ -3170,6 +3258,9 @@ int main(void)
     test_late_ack_of_a_part_taken_for_lost();
     test_keepalive();
     test_keepalive_learning();
+    test_a_question_is_answered_next();
+    test_an_answer_gets_through();
+    test_a_question_is_not_tracked();
     test_idle_timeout();
     test_sleep_resume();
     test_pacing();

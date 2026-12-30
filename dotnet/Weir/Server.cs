@@ -4,8 +4,8 @@ using System.Runtime.InteropServices;
 namespace Weir
 {
     /// <summary>
-    /// A server: one socket's worth of connections in fixed memory. Handshake replies come back
-    /// from Receive; data leaves through Emit with its destination address. Not thread-safe.
+    /// A server: one socket's worth of connections in fixed memory. What answers a datagram comes
+    /// back from Receive; data leaves through Emit with its destination address. Not thread-safe.
     /// </summary>
     public sealed unsafe class Server : IDisposable
     {
@@ -66,8 +66,8 @@ namespace Weir
         }
 
         /// <summary>
-        /// Feeds one datagram from addr. When the result's replyLength is nonzero, reply holds a
-        /// handshake answer for addr; reply must hold at least Mtu bytes.
+        /// Feeds one datagram from addr. When the result's replyLength is nonzero, reply holds an
+        /// answer to send to addr; reply must hold at least Mtu bytes.
         /// </summary>
         public Result Receive(ReadOnlySpan<byte> datagram, ReadOnlySpan<byte> addr, ulong nowUs, ulong wallS,
                               Span<byte> reply, out int replyLength)
