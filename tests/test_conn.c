@@ -1374,7 +1374,7 @@ static void test_budget_does_not_depend_on_the_reads(void)
             b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 100);
         }
         CHECK(b.safe_bytes >= 1300 && b.safe_bytes <= 1400); /* 1600 of datagrams, about 85% payload */
-        CHECK(b.probe_bytes >= 80 && b.probe_bytes <= 90);   /* fifty milliseconds of it are the most */
+        CHECK(b.probe_bytes >= 80 && b.probe_bytes <= 180);  /* fifty milliseconds of it, or a tick */
         pair_close(&p);
     }
 }
@@ -1439,21 +1439,71 @@ static void test_budget(void)
     pair_close(&p);
 }
 
-/* What may be in flight covers the time to the next read. Data that leaves meanwhile does not shorten it. */
+/* An offer covers the time to the next read, also in a slow tick, once it is seen to be one. What leaves
+ * meanwhile does not shorten that time. */
 static void test_offer_lasts_until_the_next_read(void)
 {
-    pair p;
-    weir_budget b;
-    uint32_t frame;
-    pair_open_rates(&p, 8000000, 8000000, 8000000); /* 1 MB/s */
-    for (frame = 0; frame < 10; frame++) {
-        run(&p, 50000);
-        drain(p.b, WEIR_EV_MESSAGE);
-        b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 1000);
-        CHECK(b.safe_bytes >= 40000); /* fifty milliseconds of it, about 85% payload */
-        use_up(&p, b.safe_bytes, 1, WEIR_UNRELIABLE, 1000);
+    uint32_t tick_us, i;
+    for (tick_us = 50000; tick_us <= 200000; tick_us += 50000) {
+        pair p;
+        weir_budget b;
+        pair_open_rates(&p, 4000000, 4000000, 4000000); /* 500 KB/s */
+        for (i = 0; i < 10; i++) {
+            run(&p, tick_us);
+            drain(p.b, WEIR_EV_MESSAGE);
+            b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 1000);
+            CHECK(b.safe_bytes >= (i < 3 ? 50000 : tick_us) / 5 * 2); /* 80%: about 85% is payload */
+            use_up(&p, b.safe_bytes, 1, WEIR_UNRELIABLE, 1000);
+        }
+        pair_close(&p);
     }
+}
+
+/* So does what there is to try beyond it. */
+static void test_a_slow_tick_has_its_share_to_try(void)
+{
+    pair p;
+    weir_budget b = {0, 0};
+    uint32_t i;
+    pair_open_rates(&p, 4000000, 4000000, 0); /* 500 KB/s, and a quarter to try */
+    for (i = 0; i < 10; i++) {
+        p.now += 200000;
+        b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 1000);
+    }
+    CHECK(b.probe_bytes >= 20000); /* 80% of 25000 */
     pair_close(&p);
+}
+
+/* What an application that uses up the budget has on its way when nothing has come back for half a second.
+ * Its first frames took slow_us each, the next 16 ms, and the last before the silence pause_us more. */
+static uint32_t unanswered(uint64_t slow_us, uint64_t pause_us)
+{
+    pair p;
+    weir_signals sg;
+    uint8_t buf[MTU];
+    uint32_t i;
+    pair_open_rates(&p, 8000000, 8000000, 8000000); /* 1 MB/s */
+    for (i = 0; i < 180; i++) {
+        use_up(&p, budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 1000).safe_bytes, 1, WEIR_UNRELIABLE, 1000);
+        if (i < 150) run(&p, i < 10 ? slow_us : i < 149 ? 16000 : 16000 + pause_us);
+        else p.now += 16000;
+        while (weir_emit(p.a, buf, sizeof buf, p.now) > 0) {}
+        drain(p.a, WEIR_EV_ACKED);
+        drain(p.b, WEIR_EV_MESSAGE);
+    }
+    weir_signals_get(p.a, &sg);
+    pair_close(&p);
+    return sg.queued_bytes;
+}
+
+/* When the path stalls, the offer closes about as soon after one pause, which is not a slower tick, and
+ * after a slower tick that is over. */
+static void test_the_offer_closes_in_a_stall(void)
+{
+    uint32_t usual = unanswered(16000, 0), more = 50000; /* fifty milliseconds */
+    CHECK(usual >= 16000);
+    CHECK(unanswered(16000, 1000000) <= usual + more);
+    CHECK(unanswered(200000, 0) <= usual + more);
 }
 
 /* What has arrived is taken, and what is acknowledged is forgotten. */
@@ -1513,14 +1563,18 @@ static void test_a_heedless_second_does_not_close_the_budget(void)
 {
     static const uint8_t payload[45000];
     pair p;
+    weir_budget b = {0, 0};
     weir_signals sg;
     uint32_t i;
     pair_open_rates(&p, 1000000, 1000000, 1000000);
     p.now += 50000;
     CHECK(budget_for(p.a, p.now, 0, WEIR_RELIABLE_UNORDERED, sizeof payload).safe_bytes >= sizeof payload);
     CHECK_EQ(send1(p.a, WEIR_RELIABLE_UNORDERED, payload, sizeof payload, 0), WEIR_OK);
-    settle(&p, 1000000);
-    CHECK(budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 1000).safe_bytes > 0);
+    for (i = 0; i < 60; i++) {
+        settle(&p, 16000);
+        b = budget_for(p.a, p.now, 0, WEIR_UNRELIABLE, 1000);
+    }
+    CHECK(b.safe_bytes > 0);
     for (i = 0; i < 150; i++) CHECK_EQ(send1(p.a, WEIR_UNRELIABLE, payload, 1000, 0), WEIR_OK);
     do { /* paced a quarter above the rate, so a quarter of a second of it is too much */
         run(&p, 1000);
@@ -3032,6 +3086,8 @@ int main(void)
     test_budget_does_not_depend_on_the_reads();
     test_budget();
     test_offer_lasts_until_the_next_read();
+    test_a_slow_tick_has_its_share_to_try();
+    test_the_offer_closes_in_a_stall();
     test_what_goes_over_the_budget_is_owed();
     test_long_messages_are_offered_and_owed();
     test_a_heedless_second_does_not_close_the_budget();

@@ -25,6 +25,7 @@
 #define WEIR_CUT_NUM 7 /* overuse: target = rate * 7/8 */
 #define WEIR_GROW_NUM 5 /* clear: target = rate * 5/4 */
 #define WEIR_BUDGET_CAP_US 50000
+#define WEIR_TICK_MAX_US 1000000 /* who reads the budget less often than that has no tick */
 #define WEIR_RATE_SAMPLES 8
 #define WEIR_TREND_SAMPLES 16
 #define WEIR_JUDGE_PACKETS 16           /* late packets in a row, over a round trip, before a queue is believed */
@@ -1594,17 +1595,19 @@ static uint64_t pace_next(const weir_conn *c)
 /* Budget: credit grows with the rates and is spent by what leaves; the application
  * sees payload bytes, so the per-packet overhead comes off, and what it already queued
  * but has not left yet is not offered twice. */
+static uint64_t budget_hold(const weir_conn *c) { return umax(WEIR_BUDGET_CAP_US, c->budget_gap); }
+
 static int64_t budget_cap(const weir_conn *c)
 {
     /* at low rates the window is less than a message: two datagrams can always gather,
      * which is also the burst the pacer lets out (seen on the netem soak at 64 kbps) */
-    return (int64_t)umax(c->rate_safe * WEIR_BUDGET_CAP_US / 1000000, 2 * (uint64_t)c->cfg.mtu);
+    return (int64_t)umax(c->rate_safe * budget_hold(c) / 1000000, 2 * (uint64_t)c->cfg.mtu);
 }
 
 static void budget_refill(weir_conn *c, uint64_t now)
 {
     int64_t cap_safe = budget_cap(c);
-    int64_t cap_probe = (int64_t)(c->rate_probe * WEIR_BUDGET_CAP_US / 1000000);
+    int64_t cap_probe = (int64_t)(c->rate_probe * budget_hold(c) / 1000000);
     if (now > c->budget_last) {
         c->budget_safe += grown(&c->budget_safe_rest, c->rate_safe, now - c->budget_last);
         c->budget_probe += grown(&c->budget_probe_rest, c->rate_probe, now - c->budget_last);
@@ -1662,11 +1665,14 @@ void weir_budget_get(weir_conn *c, uint64_t now_us, const weir_msg *m, size_t le
     if (!out) return;
     out->safe_bytes = out->probe_bytes = 0;
     if (!c || !m || conn_over(c) || c->close_pending) return;
-    gap = umin(now_us > c->budget_read ? now_us - c->budget_read : 0, WEIR_BUDGET_CAP_US);
-    c->budget_read = now_us;
-    c->budget_gap -= umin(c->budget_gap, (gap + 7) / 8); /* by time: some read it more than once a frame */
-    c->budget_gap = umax(c->budget_gap, gap);
     budget_refill(c, now_us);
+    /* One pause is not a slower tick: past fifty milliseconds the gap at most doubles each time. It
+     * shrinks by time, as some read more than once a frame. */
+    gap = umin(umax(2 * c->budget_gap, WEIR_BUDGET_CAP_US), WEIR_TICK_MAX_US);
+    gap = umin(gap, now_us > c->budget_read ? now_us - c->budget_read : 0);
+    c->budget_read = now_us;
+    c->budget_gap -= umin(c->budget_gap, (gap + 7) / 8);
+    c->budget_gap = umax(c->budget_gap, gap);
     if (c->budget_safe >= 0 && c->unsent_bytes == 0) c->budget_long = 0;
     whole = (int64_t)umin(umax(len, 1), UINT32_MAX);
     eff_num = c->max_chunk; /* payload per full packet */

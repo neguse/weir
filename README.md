@@ -119,13 +119,14 @@ weir_budget_get(c, now, &m, len, &b);
 if (b.safe_bytes + b.probe_bytes >= len) weir_send(c, &m, data, len);
 ```
 
-Overhead is already taken off and what is queued but unsent is not offered twice. What goes
-out beyond the offer comes off the next ones, up to fifty milliseconds of the safe rate. The
-offer closes while more is in flight than the safe rate accounts for, so it stops soon after
-the acks do. The transport drops nothing: data beyond the budget queues and leaves in
-`pacing_quantum_us` bursts, at up to a quarter more than safe and probe allow, so that an
-offer is used up before the next. Only an application that keeps to the budget stays within
-`max_rate_bps` on average. Acks, probes and CLOSE are never held.
+Overhead is already taken off and what is queued but unsent is not offered twice. The budget
+holds what the rate lets through in fifty milliseconds, or from one read to the next where
+that usually takes longer, up to a second. What goes out beyond it comes off the next offers,
+up to as much. The offer closes while more is in flight than the safe rate accounts for, so
+it stops soon after the acks do. The transport drops nothing: data beyond the budget queues
+and leaves in `pacing_quantum_us` bursts, at up to a quarter more than safe and probe allow,
+so that an offer is used up before the next. Only an application that keeps to the budget
+stays within `max_rate_bps` on average. Acks, probes and CLOSE are never held.
 
 `weir_send` takes what the budget covers. A message holds its bytes of the send buffer until
 it is acknowledged, or lost if nothing resends it. The budget fills three quarters of
@@ -133,9 +134,9 @@ it is acknowledged, or lost if nothing resends it. The budget fills three quarte
 `reliable_window` of its lane and mode. The rest is for what the application sends whatever
 the budget says, such as state updates.
 
-A message of any length gets its turn. One that is longer than what the rate lets through in
-fifty milliseconds is offered whole once half of that has gathered, and all of it comes off the
-next offers. One that needs more than the shares above is offered when nothing else is there.
+A message of any length gets its turn. One that is longer than what the budget holds is
+offered whole once half of that has gathered, and all of it comes off the next offers. One
+that needs more than the shares above is offered when nothing else is there.
 
 Bulk data over a path that loses packets needs room for the few round trips a resend can
 take: `send_bytes` for the bytes sent meanwhile, and `reliable_window` for the messages,

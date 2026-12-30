@@ -499,10 +499,10 @@ static void test_a_slower_tick_costs_no_budget(void)
 {
     static const path p = {.queue_ms = 200};
     app slow = bulk;
-    result r;
-    slow.frame_us = 50000;
-    r = run("20 frames a second, bulk", &p, &slow);
-    CHECK(r.got_bps >= LINK_BPS * 3 / 4);
+    for (slow.frame_us = 50000; slow.frame_us <= 100000; slow.frame_us *= 2) {
+        result r = run("20 and 10 frames a second, bulk", &p, &slow);
+        CHECK(r.got_bps >= LINK_BPS * 3 / 4);
+    }
 }
 
 static void test_reading_it_again_at_once_changes_nothing(void)
