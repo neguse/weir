@@ -106,6 +106,8 @@ void weir_xaead_seal(const uint8_t *key, const uint8_t *nonce24, const uint8_t *
                      const uint8_t *pt, size_t len, uint8_t *ct, uint8_t *tag);
 int weir_xaead_open(const uint8_t *key, const uint8_t *nonce24, const uint8_t *aad, size_t aad_len, const uint8_t *ct,
                     size_t len, const uint8_t *tag, uint8_t *pt);
+/* Are these 16 bytes the same? It takes as long wherever they differ. */
+bool weir_same16(const uint8_t *a, const uint8_t *b);
 
 /* Little-endian field access for tokens and handshake packets. */
 static inline uint32_t weir_ld32(const uint8_t *p)
@@ -133,7 +135,7 @@ static inline void weir_st64(uint8_t *p, uint64_t v)
  * u64. Then, with what is sealed in brackets:
  *   REQUEST    core of the token | salt 16 | zeros
  *   CHALLENGE  [cookie], for a REQUEST, and for a RESPONSE from an address that its cookie is not for
- *   RESPONSE   cookie | salt 16 | [the client's credit u32] | zeros
+ *   RESPONSE   cookie | salt 16 | [the client's credit u32 | the client's secret 16] | zeros
  *   ACCEPT     [status u8 | the server's version u32 | cid 8 | the server's credit u32], with zeros after a status that
  *              is not 0 but an enum weir_deny_reason
  * The nonce is the sequence number behind a prefix that keeps it apart from the packet numbers of data. */
@@ -168,12 +170,15 @@ static inline void weir_st64(uint8_t *p, uint64_t v)
 #define WEIR_CK_TOKEN 177
 #define WEIR_COOKIE_PLAIN 185
 #define WEIR_ACCEPT_BODY (1 + 4 + WEIR_CID_MAX + 4)
-#define WEIR_CREDIT_BODY 4
+/* What a RESPONSE seals: credit u32 | secret 16 */
+#define WEIR_RS_SECRET 4
+#define WEIR_RESPONSE_BODY (WEIR_RS_SECRET + WEIR_SECRET_SIZE)
 #define WEIR_COOKIE_SIZE (8 + WEIR_COOKIE_PLAIN + 16) /* its number, which is its nonce | sealed */
-#define WEIR_SALT_SIZE 16 /* random bytes, new for each weir_client */
+#define WEIR_SALT_SIZE 16   /* random bytes, new for each try */
+#define WEIR_SECRET_SIZE 16 /* random bytes, new for each weir_client, which shows them whenever it connects */
 
 /* What takes the place of one of the token's keys in a handshake and in the connection that comes of it. A token can be
- * used more than once, by a client that starts over and at a server that does not know of it, so its own keys seal
+ * used more than once, by a client that comes back and at a server that does not know of it, so its own keys seal
  * nothing. With the salt in it, what answered an earlier try does not open. With the cookie in it, every cookie that
  * the server gives out makes a connection with keys of its own. cookie is NULL for what answers a REQUEST. */
 void weir_hs_key(const uint8_t *token_key, const uint8_t *salt, const uint8_t *cookie, uint8_t *out);

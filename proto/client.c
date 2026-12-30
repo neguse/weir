@@ -9,6 +9,7 @@ struct weir_client {
     weir_client_config cfg;
     weir_conn *conn;
     uint8_t token[WEIR_TOKEN_SIZE];
+    uint8_t secret[WEIR_SECRET_SIZE];
     uint8_t salt[WEIR_SALT_SIZE];
     uint8_t cookie[WEIR_COOKIE_SIZE];
     uint8_t c2s[32]; /* the keys of this try, not the token's */
@@ -56,27 +57,37 @@ static void set_keys(weir_client *cl, const uint8_t *cookie)
     weir_conn_set_keys(cl->conn, cl->c2s, cl->s2c);
 }
 
+void weir_client_reconnect(weir_client *cl, const uint8_t *random, uint64_t now_us)
+{
+    size_t off = ALIGN16(sizeof(struct weir_client));
+    weir_config cc;
+    if (!cl || !random) return;
+    memcpy(cl->salt, random, WEIR_SALT_SIZE);
+    conn_config(&cl->cfg, &cc);
+    cl->conn = weir_conn_init((uint8_t *)cl + off, weir_client_size(&cl->cfg) - off, &cc, now_us);
+    set_keys(cl, NULL);
+    cl->state = WEIR_CLIENT_CONNECTING;
+    cl->deny_reason = 0;
+    cl->server_version = 0;
+    cl->have_cookie = false;
+    cl->heard = false;
+    cl->started = now_us;
+    cl->next_send = now_us;
+}
+
 weir_client *weir_client_init(void *mem, size_t mem_len, const weir_client_config *cfg, const uint8_t *token,
                               size_t token_len, const uint8_t *random, uint64_t now_us)
 {
     weir_client *cl;
-    weir_config cc;
-    size_t need = weir_client_size(cfg), off;
+    size_t need = weir_client_size(cfg);
     if (!mem || need == 0 || mem_len < need || !token || token_len != WEIR_TOKEN_SIZE || !random) return NULL;
     if (((uintptr_t)mem & 15u) != 0) return NULL;
     memset(mem, 0, need);
     cl = (weir_client *)mem;
     cl->cfg = *cfg;
     memcpy(cl->token, token, WEIR_TOKEN_SIZE);
-    memcpy(cl->salt, random, WEIR_SALT_SIZE);
-    conn_config(cfg, &cc);
-    off = ALIGN16(sizeof(struct weir_client));
-    cl->conn = weir_conn_init((uint8_t *)mem + off, mem_len - off, &cc, now_us);
-    if (!cl->conn) return NULL;
-    set_keys(cl, NULL);
-    cl->state = WEIR_CLIENT_CONNECTING;
-    cl->started = now_us;
-    cl->next_send = now_us;
+    memcpy(cl->secret, random + WEIR_SALT_SIZE, WEIR_SECRET_SIZE);
+    weir_client_reconnect(cl, random, now_us);
     return cl;
 }
 
@@ -155,10 +166,10 @@ static size_t write_request(weir_client *cl, uint8_t *out, size_t cap)
     return WEIR_REQUEST_SIZE;
 }
 
-/* The tag on our receive credit proves that we hold the token's key. */
+/* The tag proves that we hold the token's key, and the secret that we are the client that connected with it before. */
 static size_t write_response(weir_client *cl, uint8_t *out, size_t cap)
 {
-    uint8_t nonce[12], credit[WEIR_CREDIT_BODY];
+    uint8_t nonce[12], body[WEIR_RESPONSE_BODY];
     size_t pos = WEIR_HS_HEADER + WEIR_COOKIE_SIZE + WEIR_SALT_SIZE;
     if (cap < WEIR_RESPONSE_SIZE) return 0;
     memset(out, 0, WEIR_RESPONSE_SIZE);
@@ -167,10 +178,10 @@ static size_t write_response(weir_client *cl, uint8_t *out, size_t cap)
     weir_st64(out + 5, cl->resp_seq);
     memcpy(out + WEIR_HS_HEADER, cl->cookie, WEIR_COOKIE_SIZE);
     memcpy(out + WEIR_HS_HEADER + WEIR_COOKIE_SIZE, cl->salt, WEIR_SALT_SIZE);
-    weir_st32(credit, weir_conn_own_credit(cl->conn));
+    weir_st32(body, weir_conn_own_credit(cl->conn));
+    memcpy(body + WEIR_RS_SECRET, cl->secret, WEIR_SECRET_SIZE);
     weir_hs_nonce(nonce, WEIR_NONCE_RESPONSE, cl->resp_seq++);
-    weir_crypto_default()->seal(NULL, cl->c2s, nonce, out, pos, credit, sizeof credit, out + pos,
-                                out + pos + sizeof credit);
+    weir_crypto_default()->seal(NULL, cl->c2s, nonce, out, pos, body, sizeof body, out + pos, out + pos + sizeof body);
     return WEIR_RESPONSE_SIZE;
 }
 

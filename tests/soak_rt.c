@@ -172,7 +172,7 @@ int main(int argc, char **argv)
                 printf("client: state=%u after %llu ms, connecting again\n", weir_client_state(cl),
                        (unsigned long long)(now - start) / 1000);
                 weir_rt_random(random, sizeof random);
-                cl = weir_client_init(mem, n, &cfg, token, sizeof token, random, now);
+                weir_client_reconnect(cl, random, now);
             }
             nap_ms(1);
             now = weir_rt_now_us();

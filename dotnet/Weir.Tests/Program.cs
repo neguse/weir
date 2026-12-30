@@ -244,13 +244,18 @@ unsafe
     Check(client.State == ClientState.Closed, $"client state after close {client.State}");
     server.Release(serverSide);
     Check(server.ConnectionOf(serverSide) == null, "slot released");
-    using var again = new Client(ccfg, token, now);
-    for (int tick = 0; tick < 500 && again.State == ClientState.Connecting; tick++)
+    client.Reconnect(now);
+    using var other = new Client(ccfg, token, now);
+    foreach (var c in new[] { client, other })
     {
-        now += 10_000;
-        PumpHandshake(again);
+        for (int tick = 0; tick < 500 && c.State == ClientState.Connecting; tick++)
+        {
+            now += 10_000;
+            PumpHandshake(c);
+        }
     }
-    Check(again.State == ClientState.Connected, "the same token brings the client back");
+    Check(client.State == ClientState.Connected, "a client comes back with its token");
+    Check(other.State == ClientState.Denied && other.DenyReason == DenyReason.Token, "the token is for no other");
     Console.WriteLine("dotnet handshake: ok");
 }
 

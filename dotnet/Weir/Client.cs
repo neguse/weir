@@ -40,14 +40,14 @@ namespace Weir
             return cfg;
         }
 
-        /// <summary>token: from Token.Write, and the same one again to come back after a connection ended.</summary>
+        /// <summary>token: from Token.Write. Once this client has connected with it, it is good for no other.</summary>
         public Client(in WeirClientConfig config, ReadOnlySpan<byte> token, ulong nowUs)
         {
             WeirClientConfig cfg = config;
             nuint size = Native.weir_client_size(&cfg);
             if (size == 0) throw new ArgumentException("invalid configuration", nameof(config));
-            byte* random = stackalloc byte[16];
-            Rt.Random(new Span<byte>(random, 16));
+            byte* random = stackalloc byte[32];
+            Rt.Random(new Span<byte>(random, 32));
             _mem = Mem.AlignedAlloc(size, 16);
             fixed (byte* t = token)
             {
@@ -59,6 +59,18 @@ namespace Weir
                 throw new ArgumentException("weir_client_init failed", nameof(token));
             }
             _connection = new Connection(Native.weir_client_conn(_client));
+        }
+
+        /// <summary>
+        /// Connects again with the same token, whatever became of the last try or connection. Connection stays the same
+        /// object but starts over: poll it dry before.
+        /// </summary>
+        public void Reconnect(ulong nowUs)
+        {
+            ThrowIfDisposed();
+            byte* random = stackalloc byte[16];
+            Rt.Random(new Span<byte>(random, 16));
+            Native.weir_client_reconnect(_client, random, nowUs);
         }
 
         internal void* Handle

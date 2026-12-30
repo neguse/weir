@@ -17,6 +17,7 @@ typedef struct token_use {
     uint64_t cookie; /* the number of the cookie that made the last connection */
     uint64_t until;  /* the token is good until then, even past its expire_s */
     bool revoked;    /* it is not any more, even before its expire_s */
+    uint8_t secret[WEIR_SECRET_SIZE]; /* of the client that made the first connection */
 } token_use;
 
 typedef struct slot {
@@ -236,20 +237,24 @@ static void finish_slot(weir_server *sv, uint32_t i, uint32_t reason, uint64_t n
     push_event(sv, WEIR_SV_DISCONNECTED, i, sl->client_id, reason);
 }
 
-/* A client that holds the token's key and hears what goes to its address: give it a connection and an ACCEPT. A cookie
- * makes one connection, and none once the token has made one with a later cookie: a RESPONSE can come again, from the
- * client or from whoever saw it. cookie is what was sealed in it, but with the connection's keys, not the token's. */
-static size_t accept_client(weir_server *sv, const uint8_t *cookie, uint64_t number, uint32_t credit, uint64_t now,
+/* A client that holds the token's key and hears what goes to its address: give it a connection and an ACCEPT, unless
+ * another client has connected with the token. A token lives as long as its client stays, and whoever came across it in
+ * that time, in a log for one, would take the client's place. A cookie makes one connection, and none once the token
+ * has made one with a later cookie: a RESPONSE can come again, from the client or from whoever saw it. cookie is what
+ * was sealed in it, but with the connection's keys, not the token's, and body is what else the RESPONSE had sealed. */
+static size_t accept_client(weir_server *sv, const uint8_t *cookie, uint64_t number, const uint8_t *body, uint64_t now,
                             uint8_t *reply, size_t cap)
 {
     uint64_t client_id = weir_ld64(cookie), tag = weir_ld64(cookie + WEIR_CK_TOKEN);
     token_use *use = find_token(sv, tag);
     const uint8_t *s2c = cookie + WEIR_CK_S2C, *user = cookie + WEIR_CK_USER, *addr = cookie + WEIR_CK_ADDR;
+    const uint8_t *secret = body + WEIR_RS_SECRET;
     size_t addr_len = cookie[WEIR_CK_ADDR_LEN];
     uint32_t i = find_client(sv, client_id, SL_ACTIVE), free_slot = WEIR_NONE;
     weir_config cc;
     slot *sl;
-    if (use && use->revoked) return write_accept(sv, reply, cap, s2c, WEIR_DENY_TOKEN, 0);
+    if (use && (use->revoked || !weir_same16(use->secret, secret)))
+        return write_accept(sv, reply, cap, s2c, WEIR_DENY_TOKEN, 0);
     if (use && number <= use->cookie) {
         /* our ACCEPT was lost, if this is the cookie that made the connection and that one is still here */
         bool here = number == use->cookie && i != WEIR_NONE && sv->slots[i].token == use;
@@ -274,7 +279,8 @@ static size_t accept_client(weir_server *sv, const uint8_t *cookie, uint64_t num
         return write_accept(sv, reply, cap, s2c, WEIR_DENY_FULL, 0);
     }
     if (!use) use = oldest_token(sv);
-    *use = (token_use){tag, client_id, number, WEIR_NO_TIME, false};
+    *use = (token_use){tag, client_id, number, WEIR_NO_TIME, false, {0}};
+    memcpy(use->secret, secret, WEIR_SECRET_SIZE);
     /* Whoever has a token that the client had before is not to take the connection from it. */
     for (i = 0; i < token_cap(&sv->cfg); i++)
         if (sv->tokens[i].client_id == client_id && sv->tokens[i].tag != tag) sv->tokens[i].revoked = true;
@@ -292,7 +298,7 @@ static size_t accept_client(weir_server *sv, const uint8_t *cookie, uint64_t num
     memcpy(cc.send_key, s2c, 32);
     memcpy(cc.recv_key, cookie + WEIR_CK_C2S, 32);
     sl->conn = weir_conn_init(sv->conn_base + sv->conn_size * free_slot, sv->conn_size, &cc, now);
-    weir_conn_set_peer_credit(sl->conn, credit);
+    weir_conn_set_peer_credit(sl->conn, weir_ld32(body));
     push_event(sv, WEIR_SV_CONNECTED, free_slot, client_id, 0);
     return write_accept(sv, reply, cap, s2c, 0, free_slot);
 }
@@ -352,7 +358,7 @@ static size_t handle_response(weir_server *sv, const uint8_t *d, size_t len, con
                               uint64_t now, uint8_t *reply, size_t cap)
 {
     const uint8_t *cookie = d + WEIR_HS_HEADER, *salt = cookie + WEIR_COOKIE_SIZE, *sealed = salt + WEIR_SALT_SIZE;
-    uint8_t plain[WEIR_COOKIE_PLAIN], keys[64], nonce[12], credit[WEIR_CREDIT_BODY];
+    uint8_t plain[WEIR_COOKIE_PLAIN], keys[64], nonce[12], body[WEIR_RESPONSE_BODY];
     uint64_t issued;
     if (len != WEIR_RESPONSE_SIZE || weir_ld32(d + 1) != sv->cfg.version) return 0;
     weir_hs_nonce(nonce, WEIR_NONCE_COOKIE, weir_ld64(cookie));
@@ -363,10 +369,10 @@ static size_t handle_response(weir_server *sv, const uint8_t *d, size_t len, con
     if (now < issued || now - issued > sv->cfg.handshake_timeout_us) return 0;
     weir_hs_key(plain + WEIR_CK_C2S, salt, cookie, keys);
     weir_hs_key(plain + WEIR_CK_S2C, salt, cookie, keys + 32);
-    /* The client's receive credit. The tag proves that it holds the token's key. */
+    /* The tag proves that the client holds the token's key. */
     weir_hs_nonce(nonce, WEIR_NONCE_RESPONSE, weir_ld64(d + 5));
-    if (weir_crypto_default()->open(NULL, keys, nonce, d, (size_t)(sealed - d), sealed, sizeof credit,
-                                    sealed + sizeof credit, credit) != 0)
+    if (weir_crypto_default()->open(NULL, keys, nonce, d, (size_t)(sealed - d), sealed, sizeof body,
+                                    sealed + sizeof body, body) != 0)
         return 0;
     /* The client's address has changed since the CHALLENGE, or someone sends its RESPONSE on from elsewhere. It has yet
      * to show that it hears what goes there. The new cookie is good for no longer than the one in the RESPONSE. */
@@ -375,7 +381,7 @@ static size_t handle_response(weir_server *sv, const uint8_t *d, size_t len, con
                    ? write_challenge(sv, reply, cap, keys + 32, plain, addr, addr_len)
                    : 0;
     memcpy(plain + WEIR_CK_C2S, keys, sizeof keys);
-    return accept_client(sv, plain, weir_ld64(cookie), weir_ld32(credit), now, reply, cap);
+    return accept_client(sv, plain, weir_ld64(cookie), body, now, reply, cap);
 }
 
 int weir_server_recv(weir_server *sv, const void *datagram, size_t len, const uint8_t *addr, size_t addr_len,

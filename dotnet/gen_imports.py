@@ -29,6 +29,7 @@ FUNCS = [
     ("void", "weir_client_config_default", "WeirClientConfig* cfg"),
     ("nuint", "weir_client_size", "WeirClientConfig* cfg"),
     ("void*", "weir_client_init", "void* mem, nuint memLen, WeirClientConfig* cfg, byte* token, nuint tokenLen, byte* random, ulong nowUs"),
+    ("void", "weir_client_reconnect", "void* cl, byte* random, ulong nowUs"),
     ("int", "weir_client_recv", "void* cl, byte* datagram, nuint len, ulong nowUs"),
     ("nuint", "weir_client_emit", "void* cl, byte* output, nuint cap, ulong nowUs"),
     ("ulong", "weir_client_next_timeout", "void* cl"),

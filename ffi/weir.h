@@ -64,8 +64,8 @@ enum weir_event_type {
     WEIR_EV_MOVED = 7    /* at the client: its address has changed, because it is on another network
                             or its NAT forgot it, and the server goes on sending to the old one. It
                             learns this from the answer to what it sends, if only a keepalive.
-                            Reported once, after which weir_emit sends nothing. The token that made
-                            the connection makes another one */
+                            Reported once, after which weir_emit sends nothing.
+                            weir_client_reconnect makes another connection */
 };
 
 /* All structs are blittable: fixed-width fields, no pointers. */
@@ -350,16 +350,16 @@ enum weir_ecn { WEIR_ECN_NONE = 0, WEIR_ECN_ECT1 = 1, WEIR_ECN_ECT0 = 2, WEIR_EC
 /* ---- connect tokens ----
  * The token issuer (a backend the server trusts) and the server share server_key. A token
  * carries two keys that the connection's are made from; the private part only the server can
- * read. The client hands the whole token to weir_client_init, and the same one again to come
- * back after its connection ended.
+ * read. The client hands the whole token to weir_client_init.
  *
- * A token is good until expire_s, which is Unix time. Once a client has connected with it, it is
- * also good for as long as the server has the connection, and for return_window_s after that
- * ended. It is no longer good once the application has called weir_server_disconnect, or the
- * client has connected with another token. The server knows this of the connections that it has
- * and of the last ones that ended, at least three times max_clients. After a restart, and on
- * another server, expire_s alone decides. So let a token expire soon, and have the issuer write
- * another one for a client that is refused.
+ * A token is good until expire_s, which is Unix time, and for one weir_client: the first that
+ * connects with it. That one can come back with it (weir_client_reconnect) until expire_s, and
+ * past that for as long as the server has its connection and for return_window_s after it ended.
+ * It cannot any more once the application has called weir_server_disconnect, or somebody has
+ * connected with another token for the same client_id. The server knows all this of the
+ * connections that it has and of the last ones that ended, at least three times max_clients. To a
+ * server that has restarted, or to another one, every token is new. So let a token expire soon,
+ * and have the issuer write another one for a client that is refused.
  *
  * random is 88 bytes: two keys and a nonce, drawn by the issuer. Returns WEIR_TOKEN_SIZE, or 0
  * if out is too small. */
@@ -383,7 +383,7 @@ enum weir_client_state {
 enum weir_deny_reason {
     WEIR_DENY_VERSION = 1, /* weir_client_server_version tells what the server runs */
     WEIR_DENY_FULL = 2,
-    WEIR_DENY_TOKEN = 3    /* no longer good: see weir_token_write */
+    WEIR_DENY_TOKEN = 3    /* no longer good, or for another weir_client: see weir_token_write */
 };
 
 typedef struct weir_client_config {
@@ -397,9 +397,14 @@ typedef struct weir_client weir_client;
 
 WEIR_API void weir_client_config_default(weir_client_config *cfg);
 WEIR_API size_t weir_client_size(const weir_client_config *cfg);
-/* random: 16 bytes, drawn anew for each call. The connection's keys are made from them too. */
+/* random: 32 bytes, drawn anew for each call. The connection's keys are made from them too, and
+ * the server knows the client by them when it comes back. */
 WEIR_API weir_client *weir_client_init(void *mem, size_t mem_len, const weir_client_config *cfg, const uint8_t *token,
                                        size_t token_len, const uint8_t *random, uint64_t now_us);
+/* Connects again with the same token, whatever became of the last try or connection. The
+ * weir_conn is where it was, but as weir_client_init left it: events not polled yet are gone, and
+ * so is what was set on it. random: 16 bytes, drawn anew for each call. */
+WEIR_API void weir_client_reconnect(weir_client *cl, const uint8_t *random, uint64_t now_us);
 WEIR_API int weir_client_recv(weir_client *cl, const void *datagram, size_t len, uint64_t now_us);
 WEIR_API size_t weir_client_emit(weir_client *cl, void *out, size_t cap, uint64_t now_us);
 WEIR_API uint64_t weir_client_next_timeout(const weir_client *cl);

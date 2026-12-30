@@ -19,7 +19,7 @@ static void *alloc16(size_t size, void **raw)
 static const uint8_t server_key[32] = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 9, 8, 7, 6, 5, 4,
                                        3, 2, 1, 0, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 9, 8};
 static uint8_t server_random[32] = {42};
-static uint8_t client_random[16]; /* another number in it for each client */
+static uint8_t client_random[32]; /* another number in both halves for each client */
 
 typedef struct world {
     weir_server *sv;
@@ -51,11 +51,18 @@ static void issue_token(uint8_t *tok, uint64_t client_id, uint64_t expire_s, uin
              WEIR_TOKEN_SIZE);
 }
 
+static void client_close_mem(world *w, int i)
+{
+    free(w->cl_raw[i]);
+    w->cl[i] = NULL;
+}
+
 static void client_open_holding(world *w, int i, const uint8_t *tok, uint32_t version, uint32_t recv_bytes)
 {
     weir_client_config cfg;
     size_t n;
     void *mem;
+    if (w->cl[i]) client_close_mem(w, i);
     weir_client_config_default(&cfg);
     cfg.conn.mtu = MTU;
     cfg.conn.peer_timeout_us = 3000000;
@@ -67,6 +74,7 @@ static void client_open_holding(world *w, int i, const uint8_t *tok, uint32_t ve
     CHECK(n > 0);
     mem = alloc16(n, &w->cl_raw[i]);
     weir_st32(client_random, weir_ld32(client_random) + 1);
+    weir_st32(client_random + 28, weir_ld32(client_random));
     w->cl[i] = weir_client_init(mem, n, &cfg, tok, WEIR_TOKEN_SIZE, client_random, w->now);
     CHECK(w->cl[i] != NULL);
     memset(w->addr[i], (uint8_t)(0x10 + i), 4);
@@ -79,10 +87,14 @@ static void client_open(world *w, int i, const uint8_t *tok, uint32_t version)
     client_open_holding(w, i, tok, version, 256u * 1024u);
 }
 
-static void client_close_mem(world *w, int i)
+/* The same client connects again, from where it is. */
+static void client_back(world *w, int i)
 {
-    free(w->cl_raw[i]);
-    w->cl[i] = NULL;
+    weir_st32(client_random, weir_ld32(client_random) + 1);
+    weir_client_reconnect(w->cl[i], client_random, w->now);
+    CHECK_EQ(weir_client_next_timeout(w->cl[i]), w->now);
+    w->bytes_c2s[i] = w->bytes_s2c[i] = 0;
+    w->hs_s2c[i] = 0;
 }
 
 static void world_open_with(world *w, uint32_t max_clients, uint32_t recv_bytes, uint32_t pto_backoff_max)
@@ -310,7 +322,7 @@ static void test_each_connection_has_its_own_keys(void)
         }
 }
 
-/* Who has recorded how a client connected can play it to the next client with that token, to have it seal other data
+/* Who has recorded how a client connected can play it to the client when it connects again, to have it seal other data
  * with the same keys. The client takes none of it. */
 static void test_an_answer_is_for_one_try(void)
 {
@@ -326,8 +338,8 @@ static void test_an_answer_is_for_one_try(void)
         CHECK_EQ(answer_arrives(&w, 0, answer[i], len[i]), WEIR_OK);
     }
     CHECK_EQ(weir_client_state(w.cl[0]), WEIR_CLIENT_CONNECTED);
-    client_open(&w, 1, tok, VERSION);
-    for (i = 0; i < 2; i++) CHECK_EQ(answer_arrives(&w, 1, answer[i], len[i]), WEIR_E_DROPPED);
+    client_back(&w, 0);
+    for (i = 0; i < 2; i++) CHECK_EQ(answer_arrives(&w, 0, answer[i], len[i]), WEIR_E_DROPPED);
     world_close(&w);
 }
 
@@ -412,16 +424,16 @@ static void test_lossy_handshake(void)
         weir_server_event ev = {0, 0, 0, 0, 0};
         world_open(&w, 4);
         issue_token(tok, 2000 + (uint64_t)t, w.wall_s + 30, VERSION, (uint8_t)t);
+        client_open(&w, 0, tok, VERSION);
         for (i = 0; i < 2; i++) {
-            client_open(&w, i, tok, VERSION);
+            if (i > 0) client_back(&w, 0);
             w.drop_type = types[t];
             w.drop_left = 2;
-            CHECK(connect_within(&w, i, 3000000));
+            CHECK(connect_within(&w, 0, 3000000));
             CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1); /* a resent RESPONSE does not connect twice */
             CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "after"), WEIR_OK);
             run(&w, 100000);
-            CHECK(got_text(weir_client_conn(w.cl[i]), "after"));
-            client_close_mem(&w, i);
+            CHECK(got_text(weir_client_conn(w.cl[0]), "after"));
         }
         world_close(&w);
     }
@@ -527,7 +539,6 @@ static void client_leaves(world *w, int i)
     pump(w);
     CHECK_EQ(sv_events(w, WEIR_SV_DISCONNECTED, &ev), 1);
     weir_server_release(w->sv, ev.client);
-    client_close_mem(w, i);
 }
 
 /* Sends the server once more what it got from there before. Nothing comes of it, and nothing comes back. */
@@ -539,6 +550,41 @@ static void again(world *w, const uint8_t *datagram, size_t len, const uint8_t *
     CHECK_EQ(weir_server_recv(w->sv, datagram, len, addr, 4, w->now, w->wall_s, reply, sizeof reply, &rn), WEIR_OK);
     CHECK_EQ(rn, 0);
     CHECK_EQ(weir_server_poll(w->sv, none, 8), 0);
+}
+
+/* Nobody can alter a RESPONSE on its way. Nor can the client send another cookie than it got, to be taken for somebody
+ * else: it has the key that seals the RESPONSE, but not the one that seals the cookie. */
+static void test_an_altered_response_connects_nobody(void)
+{
+    const weir_crypto *cr = weir_crypto_default();
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE], challenge[MTU], response[MTU], cookie[WEIR_COOKIE_SIZE], key[32], nonce[12];
+    uint8_t *sealed = challenge + WEIR_HS_HEADER, *tag = sealed + WEIR_COOKIE_SIZE;
+    size_t n, i;
+    world_open(&w, 4);
+    issue_token(tok, 4901, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    n = ask(&w, 0, challenge);
+    weir_hs_key(tok + WEIR_TOK_S2C, client_random, NULL, key);
+    weir_hs_nonce(nonce, WEIR_NONCE_CHALLENGE, weir_ld64(challenge + 5));
+    CHECK_EQ(cr->open(NULL, key, nonce, challenge, WEIR_HS_HEADER, sealed, sizeof cookie, tag, cookie), 0);
+    for (i = 0; i <= sizeof cookie; i++) { /* the last time as it is */
+        if (i < sizeof cookie) cookie[i] ^= 1;
+        cr->seal(NULL, key, nonce, challenge, WEIR_HS_HEADER, cookie, sizeof cookie, sealed, tag);
+        if (i < sizeof cookie) cookie[i] ^= 1;
+        weir_client_reconnect(w.cl[0], client_random, w.now);
+        CHECK_EQ(answer_arrives(&w, 0, challenge, n), WEIR_OK);
+        CHECK_EQ(weir_client_emit(w.cl[0], response, sizeof response, w.now), WEIR_RESPONSE_SIZE);
+        if (i < sizeof cookie) again(&w, response, WEIR_RESPONSE_SIZE, w.addr[0]);
+    }
+    for (i = 0; i < WEIR_HS_HEADER + WEIR_COOKIE_SIZE + WEIR_SALT_SIZE + WEIR_RESPONSE_BODY + 16; i++) {
+        response[i] ^= 1;
+        again(&w, response, WEIR_RESPONSE_SIZE, w.addr[0]);
+        response[i] ^= 1;
+    }
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, NULL), 1);
+    world_close(&w);
 }
 
 /* However often its address changes, a client has handshake_timeout_us from its first CHALLENGE on. Else one that had a
@@ -566,7 +612,7 @@ static void test_another_address_gives_no_more_time(void)
 }
 
 /* The first data of the connection gets to the client, but the ACCEPT does not, and then the client's address changes.
- * It has begun with those keys and cannot take others, so it fails as soon as it knows. The token is still good. */
+ * It has begun with those keys and cannot take others, so it fails as soon as it knows, and connects again. */
 static void test_the_address_changes_after_the_first_data(void)
 {
     world w;
@@ -587,13 +633,14 @@ static void test_the_address_changes_after_the_first_data(void)
     w.addr[0][3] = 99;
     CHECK(!connect_within(&w, 0, 300000));
     CHECK_EQ(weir_client_state(w.cl[0]), WEIR_CLIENT_FAILED);
-    client_open(&w, 1, tok, VERSION);
-    CHECK(connect_within(&w, 1, 300000));
+    client_back(&w, 0);
+    CHECK(connect_within(&w, 0, 300000));
     world_close(&w);
 }
 
-/* A client that crashed comes back while the server still has its connection, and no slot besides. It gets in once the
- * application has released the old one, with the same token or another. Only others are told the server is full. */
+/* A client comes back while the server still has its connection, and no slot besides: with the token that it has or,
+ * after a crash, with another. It gets in once the application has released the old one. Only others are told that the
+ * server is full. */
 static void test_back_to_a_full_server(void)
 {
     int another;
@@ -605,9 +652,9 @@ static void test_back_to_a_full_server(void)
         issue_token(tok, 4201, w.wall_s + 30, VERSION, 1);
         client_open(&w, 0, tok, VERSION);
         CHECK(connect_within(&w, 0, 1000000));
-        client_close_mem(&w, 0);
-        if (another) issue_token(tok, 4201, w.wall_s + 30, VERSION, 2);
-        client_open(&w, 0, tok, VERSION);
+        issue_token(tok, 4201, w.wall_s + 30, VERSION, 2);
+        if (another) client_open(&w, 0, tok, VERSION);
+        else client_back(&w, 0);
         CHECK(!connect_within(&w, 0, 1000000));
         CHECK_EQ(sv_events(&w, WEIR_SV_DISCONNECTED, &ev), 1);
         CHECK_EQ(ev.reason, WEIR_DC_REPLACED);
@@ -637,7 +684,7 @@ static void test_a_response_connects_once(void)
     memcpy(old, w.response, len = w.response_len);
     client_leaves(&w, 0);
     again(&w, old, len, w.addr[0]);
-    client_open(&w, 0, tok, VERSION);
+    client_back(&w, 0);
     CHECK(connect_within(&w, 0, 1000000));
     CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
     again(&w, old, len, w.addr[0]);
@@ -659,8 +706,9 @@ static void test_a_response_is_remembered(void)
         uint64_t k;
         world_open_holding(&w, 80, 16384);
         for (k = 0; k < (often ? 400 : 4 * 80); k++) {
-            issue_token(tok, often && k > 0 ? 2 : k + 1, w.wall_s + 30, VERSION, 1);
-            client_open(&w, 0, tok, VERSION);
+            issue_token(tok, k + 1, w.wall_s + 30, VERSION, 1);
+            if (often && k > 1) client_back(&w, 0);
+            else client_open(&w, 0, tok, VERSION);
             CHECK(connect_within(&w, 0, 1000000));
             if (k == 0) memcpy(old, w.response, len = w.response_len);
             client_leaves(&w, 0);
@@ -670,8 +718,8 @@ static void test_a_response_is_remembered(void)
     }
 }
 
-/* A client that has lost its connection comes back with the token that it has, as often as it likes. Each time it gets
- * a new connection, which replaces the old one where the server still has that. */
+/* A client comes back with the token that it has as often as it likes, and from wherever it is. Each time it gets a new
+ * connection, which replaces the old one where the server still has that. */
 static void test_a_token_brings_its_client_back(void)
 {
     world w;
@@ -680,10 +728,12 @@ static void test_a_token_brings_its_client_back(void)
     int i, k;
     world_open(&w, 4);
     issue_token(tok, 4001, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
     for (i = 0; i < 3; i++) {
-        client_open(&w, i, tok, VERSION);
-        CHECK(connect_within(&w, i, 1000000));
-        CHECK_EQ(w.hs_s2c[i], 2); /* challenge, accept */
+        if (i > 0) client_back(&w, 0);
+        w.addr[0][3] = (uint8_t)i;
+        CHECK(connect_within(&w, 0, 1000000));
+        CHECK_EQ(w.hs_s2c[0], 2); /* challenge, accept */
         CHECK_EQ(weir_server_poll(w.sv, evs, 8), i == 0 ? 1 : 2);
         if (i > 0) {
             CHECK_EQ(evs[0].type, WEIR_SV_DISCONNECTED);
@@ -698,10 +748,9 @@ static void test_a_token_brings_its_client_back(void)
         CHECK_EQ(ev.client_id, 4001);
         CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "back"), WEIR_OK);
         run(&w, 100000);
-        CHECK(got_text(weir_client_conn(w.cl[i]), "back"));
-        weir_conn_keys(weir_client_conn(w.cl[i]), keys[i], keys[i] + 32);
+        CHECK(got_text(weir_client_conn(w.cl[0]), "back"));
+        weir_conn_keys(weir_client_conn(w.cl[0]), keys[i], keys[i] + 32);
         for (k = 0; k < i; k++) CHECK(memcmp(keys[k], keys[i], 32) != 0);
-        client_close_mem(&w, i); /* the process dies; the server does not know */
     }
     world_close(&w);
 }
@@ -719,21 +768,62 @@ static void test_how_long_a_token_is_good(void)
         client_open(&w, 0, tok, VERSION);
         CHECK(connect_within(&w, 0, 1000000));
         run(&w, 1200000000);
-        client_close_mem(&w, 0);
-        client_open(&w, 0, tok, VERSION);
+        client_back(&w, 0);
         CHECK(connect_within(&w, 0, 1000000));
         CHECK_EQ(sv_events(&w, WEIR_SV_DISCONNECTED, NULL), 1);
         client_leaves(&w, 0);
         run(&w, 299000000);
-        client_open(&w, 0, tok, VERSION);
+        client_back(&w, 0);
         CHECK(connect_within(&w, 0, 1000000));
         client_leaves(&w, 0);
         run(&w, 301000000);
-        client_open(&w, 0, tok, VERSION);
+        client_back(&w, 0);
         CHECK_EQ(connect_within(&w, 0, 1000000), t);
         CHECK_EQ(weir_client_deny_reason(w.cl[0]), t ? 0 : WEIR_DENY_TOKEN);
         world_close(&w);
     }
+}
+
+static bool shows(const uint8_t *d, size_t len, const uint8_t *bytes, size_t n)
+{
+    size_t i;
+    for (i = 0; i + n <= len; i++)
+        if (memcmp(d + i, bytes, n) == 0) return true;
+    return false;
+}
+
+/* A token is for the client that connected with it first. Whoever else has it, from a log for one, is refused: before
+ * expire_s and after, while the client is there and when it has left. The client does not notice, and can come back.
+ * What the server knows it by is not to be seen on the wire. */
+static void test_a_token_is_for_one_client(void)
+{
+    int late, left;
+    for (late = 0; late < 2; late++)
+        for (left = 0; left < 2; left++) {
+            world w;
+            uint8_t tok[WEIR_TOKEN_SIZE];
+            weir_server_event ev, none[8];
+            world_open(&w, 4);
+            issue_token(tok, 4801, w.wall_s + 30, VERSION, 1);
+            client_open(&w, 0, tok, VERSION);
+            CHECK(connect_within(&w, 0, 1000000));
+            CHECK(!shows(w.response, w.response_len, client_random + WEIR_SALT_SIZE, WEIR_SECRET_SIZE));
+            CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+            if (late) run(&w, 60000000);
+            if (left) client_leaves(&w, 0);
+            client_open(&w, 1, tok, VERSION);
+            CHECK(!connect_within(&w, 1, 1000000));
+            CHECK_EQ(weir_client_deny_reason(w.cl[1]), WEIR_DENY_TOKEN);
+            CHECK_EQ(weir_server_poll(w.sv, none, 8), 0);
+            if (!left) {
+                CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "still here"), WEIR_OK);
+                run(&w, 100000);
+                CHECK(got_text(weir_client_conn(w.cl[0]), "still here"));
+            }
+            client_back(&w, 0);
+            CHECK(connect_within(&w, 0, 1000000));
+            world_close(&w);
+        }
 }
 
 /* Whom the application has thrown out stays out, though the token has not expired: when it is back before the server
@@ -752,73 +842,70 @@ static void test_thrown_out_stays_out(void)
         CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
         if (t == 2) {
             size_t n;
-            client_open(&w, 1, tok, VERSION);
-            n = ask(&w, 1, challenge);
-            CHECK_EQ(answer_arrives(&w, 1, challenge, n), WEIR_OK);
+            client_back(&w, 0);
+            n = ask(&w, 0, challenge);
+            CHECK_EQ(answer_arrives(&w, 0, challenge, n), WEIR_OK);
         }
         weir_server_disconnect(w.sv, ev.client);
         if (t == 1) run(&w, 100000);
-        if (t < 2) client_open(&w, 1, tok, VERSION);
-        CHECK(!connect_within(&w, 1, 1000000));
-        CHECK_EQ(weir_client_deny_reason(w.cl[1]), WEIR_DENY_TOKEN);
+        if (t < 2) client_back(&w, 0);
+        CHECK(!connect_within(&w, 0, 1000000));
+        CHECK_EQ(weir_client_deny_reason(w.cl[0]), WEIR_DENY_TOKEN);
         world_close(&w);
     }
 }
 
-/* A client that comes with another token, after a new login for one, makes the one from before worthless, whether the
- * connection of that one has ended or not. Else two devices of one player would throw each other out by turns. */
+/* When somebody has connected with another token for the same client_id, after a new login for one, the client from
+ * before does not come back, whether its connection had ended or not. Else two devices of one player would throw each
+ * other out by turns. */
 static void test_another_token_replaces_the_first(void)
 {
     int ended;
     for (ended = 0; ended < 2; ended++) {
         world w;
-        uint8_t tok[2][WEIR_TOKEN_SIZE];
+        uint8_t tok[WEIR_TOKEN_SIZE];
         int i;
         world_open(&w, 4);
         for (i = 0; i < 2; i++) {
-            issue_token(tok[i], 4701, w.wall_s + 3600, VERSION, (uint8_t)i);
-            client_open(&w, i, tok[i], VERSION);
+            issue_token(tok, 4701, w.wall_s + 3600, VERSION, (uint8_t)i);
+            client_open(&w, i, tok, VERSION);
             CHECK(connect_within(&w, i, 1000000));
             if (ended && i == 0) client_leaves(&w, 0);
         }
         CHECK_EQ(sv_events(&w, WEIR_SV_DISCONNECTED, NULL), !ended);
-        client_open(&w, 2, tok[0], VERSION);
-        CHECK(!connect_within(&w, 2, 1000000));
-        CHECK_EQ(weir_client_deny_reason(w.cl[2]), WEIR_DENY_TOKEN);
+        client_back(&w, 0);
+        CHECK(!connect_within(&w, 0, 1000000));
+        CHECK_EQ(weir_client_deny_reason(w.cl[0]), WEIR_DENY_TOKEN);
         CHECK_EQ(sv_events(&w, WEIR_SV_DISCONNECTED, NULL), 0);
-        client_close_mem(&w, 2);
-        client_open(&w, 2, tok[1], VERSION);
-        CHECK(connect_within(&w, 2, 1000000));
+        client_back(&w, 1);
+        CHECK(connect_within(&w, 1, 1000000));
         world_close(&w);
     }
 }
 
-/* Two clients come with one token, and both have their CHALLENGE. When the one that asked first is the last to answer,
- * nothing comes of it, also where it is at the same address: a program that starts over can get the port it had. */
-static void test_an_older_challenge_connects_nobody(void)
+/* A client has answered a CHALLENGE, connects again and gets a connection. When the answer arrives only then, nothing
+ * comes of it. */
+static void test_a_late_answer_connects_nobody(void)
 {
-    int same;
-    for (same = 0; same < 2; same++) {
-        world w;
-        uint8_t tok[WEIR_TOKEN_SIZE], reply[MTU];
-        weir_server_event ev, none[8];
-        size_t rn;
-        world_open(&w, 4);
-        issue_token(tok, 4401, w.wall_s + 30, VERSION, 1);
-        client_open(&w, 0, tok, VERSION);
-        client_open(&w, 1, tok, VERSION);
-        if (same) memcpy(w.addr[1], w.addr[0], 4);
-        rn = ask(&w, 1, reply);
-        CHECK_EQ(answer_arrives(&w, 1, reply, rn), WEIR_OK);
-        CHECK(connect_within(&w, 0, 1000000));
-        CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
-        CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "yours"), WEIR_OK);
-        run(&w, 100000);
-        CHECK(got_text(weir_client_conn(w.cl[0]), "yours"));
-        CHECK_EQ(weir_client_state(w.cl[1]), WEIR_CLIENT_CONNECTING);
-        CHECK_EQ(weir_server_poll(w.sv, none, 8), 0);
-        world_close(&w);
-    }
+    world w;
+    uint8_t tok[WEIR_TOKEN_SIZE], buf[MTU];
+    weir_server_event ev;
+    size_t n;
+    world_open(&w, 4);
+    issue_token(tok, 4401, w.wall_s + 30, VERSION, 1);
+    client_open(&w, 0, tok, VERSION);
+    n = ask(&w, 0, buf);
+    CHECK_EQ(answer_arrives(&w, 0, buf, n), WEIR_OK);
+    n = weir_client_emit(w.cl[0], buf, sizeof buf, w.now);
+    CHECK_EQ(n, WEIR_RESPONSE_SIZE);
+    client_back(&w, 0);
+    CHECK(connect_within(&w, 0, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    again(&w, buf, n, w.addr[0]);
+    CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "still here"), WEIR_OK);
+    run(&w, 100000);
+    CHECK(got_text(weir_client_conn(w.cl[0]), "still here"));
+    world_close(&w);
 }
 
 static void test_denials(void)
@@ -826,6 +913,7 @@ static void test_denials(void)
     world w;
     uint8_t tok[WEIR_TOKEN_SIZE];
     weir_server_event ev;
+    weir_event got[4];
     world_open(&w, 1);
     /* version */
     issue_token(tok, 3001, w.wall_s + 30, VERSION + 1, 1);
@@ -859,15 +947,23 @@ static void test_denials(void)
     CHECK(connect_within(&w, 0, 1000000));
     issue_token(tok, 3005, w.wall_s + 30, VERSION, 5);
     client_open(&w, 1, tok, VERSION);
+    CHECK_EQ(send_text(weir_client_conn(w.cl[1]), "before"), WEIR_OK);
     CHECK(!connect_within(&w, 1, 1000000));
     CHECK_EQ(weir_client_deny_reason(w.cl[1]), WEIR_DENY_FULL);
-    client_close_mem(&w, 1);
     weir_client_close(w.cl[0]);
     run(&w, 100000);
     CHECK_EQ(sv_events(&w, WEIR_SV_DISCONNECTED, &ev), 1);
     weir_server_release(w.sv, ev.client);
-    client_open(&w, 1, tok, VERSION); /* there is room now, and the token is still good */
+    client_back(&w, 1); /* there is room now, and the token is still good */
+    CHECK_EQ(weir_client_deny_reason(w.cl[1]), 0);
+    CHECK_EQ(weir_client_server_version(w.cl[1]), 0);
+    CHECK_EQ(send_text(weir_client_conn(w.cl[1]), "after"), WEIR_OK);
     CHECK(connect_within(&w, 1, 1000000));
+    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+    run(&w, 100000);
+    CHECK_EQ(weir_poll(weir_server_conn(w.sv, ev.client), got, 4), 1); /* and not what was said before */
+    CHECK_EQ(got[0].type, WEIR_EV_MESSAGE);
+    CHECK_EQ(got[0].length, strlen("after"));
     /* the handshake timeout gives up on a silent server */
     {
         weir_client_config cfg;
@@ -927,7 +1023,7 @@ static void test_a_new_address_ends_the_connection(void)
     int busy;
     for (busy = 0; busy < 2; busy++) {
         world w;
-        uint8_t tok[WEIR_TOKEN_SIZE], before[4];
+        uint8_t before[4];
         weir_server_event ev[4];
         weir_event last;
         uint32_t client = world_open_connected(&w, 5001);
@@ -949,10 +1045,7 @@ static void test_a_new_address_ends_the_connection(void)
         last.type = 0;
         while (weir_poll(weir_client_conn(w.cl[0]), &last, 1) == 1) CHECK(last.type != WEIR_EV_MESSAGE);
         CHECK_EQ(last.type, WEIR_EV_MOVED);
-        client_close_mem(&w, 0);
-        issue_token(tok, 5001, 1700000030, VERSION, 1);
-        client_open(&w, 0, tok, VERSION);
-        w.addr[0][3] = 99;
+        client_back(&w, 0);
         CHECK(connect_within(&w, 0, 1000000));
         CHECK_EQ(weir_server_poll(w.sv, ev, 4), 2);
         CHECK_EQ(ev[0].type, WEIR_SV_DISCONNECTED);
@@ -1105,29 +1198,26 @@ static void test_handshake_credit(void)
     world_close(&w);
 }
 
-/* The server learns what the client can hold on every connection, also when it comes back. */
+/* The server learns what the client can hold whenever it connects: the first time, when it comes back, and when it has
+ * started over with another token and can hold more. */
 static void test_client_credit(void)
 {
+    static const uint32_t holds[3] = {16384, 16384, 32768};
     world w;
     uint8_t tok[WEIR_TOKEN_SIZE];
-    weir_server_event evs[8];
+    weir_server_event ev;
     weir_signals sg;
-    size_t n;
+    int i;
     world_open(&w, 4);
-    issue_token(tok, 9201, w.wall_s + 30, VERSION, 1);
-    client_open_holding(&w, 0, tok, VERSION, 16384);
-    CHECK(connect_within(&w, 0, 1000000));
-    CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &evs[0]), 1);
-    weir_signals_get(weir_server_conn(w.sv, evs[0].client), &sg);
-    CHECK_EQ(sg.credit_bytes, 14336);
-    client_close_mem(&w, 0);
-    client_open_holding(&w, 1, tok, VERSION, 32768); /* as it is now, not as it was */
-    CHECK(connect_within(&w, 1, 1000000));
-    n = weir_server_poll(w.sv, evs, 8);
-    CHECK_EQ(n, 2);
-    CHECK_EQ(evs[1].type, WEIR_SV_CONNECTED);
-    weir_signals_get(weir_server_conn(w.sv, evs[1].client), &sg);
-    CHECK_EQ(sg.credit_bytes, 28672);
+    for (i = 0; i < 3; i++) {
+        issue_token(tok, 9201, w.wall_s + 30, VERSION, (uint8_t)i);
+        if (i == 1) client_back(&w, 0);
+        else client_open_holding(&w, 0, tok, VERSION, holds[i]);
+        CHECK(connect_within(&w, 0, 1000000));
+        CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
+        weir_signals_get(weir_server_conn(w.sv, ev.client), &sg);
+        CHECK_EQ(sg.credit_bytes, holds[i] / 8 * 7);
+    }
     world_close(&w);
 }
 
@@ -1346,6 +1436,7 @@ int main(void)
     test_lossy_handshake();
     test_a_request_alone_connects_nobody();
     test_a_response_from_elsewhere_connects_nobody();
+    test_an_altered_response_connects_nobody();
     test_the_address_changes_on_the_way_in();
     test_another_address_gives_no_more_time();
     test_the_address_changes_after_the_first_data();
@@ -1354,9 +1445,10 @@ int main(void)
     test_a_response_is_remembered();
     test_a_token_brings_its_client_back();
     test_how_long_a_token_is_good();
+    test_a_token_is_for_one_client();
     test_thrown_out_stays_out();
     test_another_token_replaces_the_first();
-    test_an_older_challenge_connects_nobody();
+    test_a_late_answer_connects_nobody();
     test_denials();
     test_a_new_address_ends_the_connection();
     test_a_copied_datagram_ends_nothing();

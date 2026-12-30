@@ -319,20 +319,26 @@ void weir_xaead_seal(const uint8_t *key, const uint8_t *nonce24, const uint8_t *
     memset(sub, 0, sizeof sub);
 }
 
+bool weir_same16(const uint8_t *a, const uint8_t *b)
+{
+    uint32_t i, diff = 0;
+    for (i = 0; i < 16; i++) diff |= (uint32_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
 int weir_xaead_open(const uint8_t *key, const uint8_t *nonce24, const uint8_t *aad, size_t aad_len, const uint8_t *ct,
                     size_t len, const uint8_t *tag, uint8_t *pt)
 {
     uint8_t sub[32], nonce[12], want[16];
-    uint32_t diff = 0;
-    size_t i;
+    bool ok;
     weir_hchacha20(key, nonce24, sub);
     memset(nonce, 0, 4);
     memcpy(nonce + 4, nonce24 + 16, 8);
     aead_tag(sub, nonce, aad, aad_len, ct, len, want);
-    for (i = 0; i < 16; i++) diff |= (uint32_t)(want[i] ^ tag[i]);
-    if (diff == 0) weir_chacha20_xor(sub, nonce, 1, ct, len, pt);
+    ok = weir_same16(want, tag);
+    if (ok) weir_chacha20_xor(sub, nonce, 1, ct, len, pt);
     memset(sub, 0, sizeof sub);
-    return diff == 0 ? 0 : -1;
+    return ok ? 0 : -1;
 }
 
 static void default_seal(void *ctx, const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
@@ -347,12 +353,9 @@ static int default_open(void *ctx, const uint8_t *key, const uint8_t *nonce, con
                         const uint8_t *ct, size_t len, const uint8_t *tag, uint8_t *pt)
 {
     uint8_t want[16];
-    uint32_t diff = 0;
-    size_t i;
     (void)ctx;
     aead_tag(key, nonce, aad, aad_len, ct, len, want);
-    for (i = 0; i < 16; i++) diff |= (uint32_t)(want[i] ^ tag[i]);
-    if (diff != 0) return -1;
+    if (!weir_same16(want, tag)) return -1;
     weir_chacha20_xor(key, nonce, 1, ct, len, pt);
     return 0;
 }
