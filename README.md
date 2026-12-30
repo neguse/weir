@@ -47,10 +47,25 @@ cmake --build build && ctest --test-dir build --output-on-failure
 Options: `WEIR_SANITIZE` (ASan + UBSan), `WEIR_FUZZ` (clang libFuzzer targets
 `fuzz_recv`, `fuzz_server`, `fuzz_ws` and `fuzz_pcap`), `WEIR_DOTNET` (runs
 `dotnet/Weir.Tests` against the shared library), `WEIR_WEBTRANSPORT` (on by default; the
-WebTransport transport is built when pkg-config finds `libngtcp2`, `libngtcp2_crypto_gnutls`,
-`libnghttp3` and `gnutls`, and the test for it is skipped otherwise).
+WebTransport transport is built where the libraries under it are found, and the test for it
+is skipped otherwise).
 The `freestanding` test fails if `proto/` needs any symbol beyond memcpy, memmove,
 memset and memcmp.
+
+WebTransport stands on ngtcp2 (QUIC), nghttp3 (HTTP/3) and a TLS library of your choice.
+Unless told otherwise, the build takes OpenSSL 3.5 or later, where pkg-config finds
+`libngtcp2`, `libngtcp2_crypto_ossl`, `libnghttp3` and `libssl`. To choose yourself, say what
+to link in `WEIR_WT_LIBS`: CMake targets, or libraries whose headers the compiler finds, with
+ngtcp2's helper for that TLS library among them.
+
+```
+set(WEIR_WT_LIBS ngtcp2 ngtcp2_crypto_boringssl nghttp3 ssl crypto)
+add_subdirectory(weir)
+```
+
+BoringSSL, AWS-LC and LibreSSL need no more than that: `rt/wt_tls_openssl.c` is written for
+them as well. For any other, `WEIR_WT_TLS` is the full path of a file of yours that implements
+the few functions in `rt/wt_tls.h`.
 
 ## Wire format
 
@@ -199,8 +214,8 @@ length-framed datagrams for networks where UDP does not pass; the core runs on i
 unchanged, with the head-of-line blocking a stream brings. `weir_rt_ws_connect` /
 `weir_rt_ws_accept` do the same as WebSocket binary frames (ws://, no TLS) for browsers
 and HTTP-only paths. `weir_rt_wt_connect` / `weir_rt_wt_listen` / `weir_rt_wt_accept` carry
-them as HTTP/3 datagrams in a WebTransport session (QUIC and TLS 1.3 from ngtcp2, nghttp3 and
-GnuTLS, built in when pkg-config finds them); the client pins the server certificate's
+them as HTTP/3 datagrams in a WebTransport session (QUIC, HTTP/3 and TLS 1.3 come from outside,
+see [Build and test](#build-and-test)); the client pins the server certificate's
 SHA-256, as a browser's `serverCertificateHashes` does, and `weir_rt_wt_selfsigned` makes a
 development certificate; `tests/wt_browser.sh` opens a session from headless Chrome. On Linux, equal-sized datagrams to one peer in a batch leave as one
 segmented send (UDP GSO), and `weir_rt_uring_open` puts a UDP socket's receives and

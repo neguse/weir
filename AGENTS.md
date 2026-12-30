@@ -12,7 +12,7 @@
 ## レイヤ
 
 - `proto/`: コア。標準ヘッダと `ffi/weir.h` 以外を include しない。`wire.c`（ワイヤ）、`crypto.c`（AEAD）、`conn.c`（接続）、`token.c`・`client.c`・`server.c`（ハンドシェイク）
-- `rt/`: ソケット・時計・乱数。freestanding ではない唯一の層。`proto/` を呼ぶが、`proto/` は `rt/` を知らない。`webtransport.c` だけは外部依存（ngtcp2・nghttp3・GnuTLS）で、pkg-config で見つかった時だけ実体になる
+- `rt/`: ソケット・時計・乱数。freestanding ではない唯一の層。`proto/` を呼ぶが、`proto/` は `rt/` を知らない。`webtransport.c` だけは外部依存（ngtcp2・nghttp3・TLS）で、つなぐものがある時だけ実体になる。どの TLS を使うかはビルドする側が選ぶので、TLS の名前は `wt_tls.h` を実装するファイル（同梱は `wt_tls_openssl.c`）の外に出さない
 - `sync/`: 優先度アキュムレータ。`proto/` と同じ規約の freestanding で、`ffi/weir.h` の結果コード以外は何も知らない
 - `sim/`: 決定論ネットシミュレータ。テスト専用
 - `ffi/`: 公開ヘッダ一枚
@@ -35,7 +35,7 @@ cmake -S . -B build-mingw -G Ninja -DCMAKE_TOOLCHAIN_FILE=<mingw toolchain> -DCM
 
 - 完了条件は 3 つのビルドで ctest 全通過（release は dotnet のループバックと Unity 相当コンパイルを含む）。`weir_recv` に届く経路を触ったら `fuzz_recv`、ハンドシェイクを触ったら `fuzz_server`、WebSocket や pcap-ng の読み戻しを触ったらそれぞれの fuzz も 60 s 通す
 - `rt/` を触ったら mingw-w64 でクロスビルドし wine でテストを回す（toolchain ファイルは `CMAKE_SYSTEM_NAME Windows` と `x86_64-w64-mingw32-gcc` の 2 行）
-- WebTransport のテストは `libngtcp2 libngtcp2_crypto_gnutls libnghttp3 gnutls` が pkg-config で見える環境でだけ実体で走る（なければ test_rt が skipped と出す）。`rt/webtransport.c` を触ったら実体で走る環境で通し、`cmake --build build-release --target wt_echo && tests/wt_browser.sh build-release` で Chrome headless からも開けることを見る
+- WebTransport のテストは、`libngtcp2 libngtcp2_crypto_ossl libnghttp3 libssl` が pkg-config で見えるか、`WEIR_WT_LIBS` を渡した環境でだけ実体で走る（なければ test_rt が skipped と出す）。`rt/webtransport.c` か `rt/wt_tls*` を触ったら実体で走る環境で通し、`cmake --build build-release --target wt_echo && tests/wt_browser.sh build-release` で Chrome headless からも開けることを見る
 - `rt/udp.c` を触ったら FreeBSD でも test_rt を回す（qemu の公式 VM イメージで十分。IPv4 の ECN の cmsg 型が Linux と違う）
 - `dotnet/` を触ったら `tests/unity_player.sh` で Unity の Linux プレイヤー（Mono、`il2cpp` を付ければ IL2CPP）を組んで実行する。Unity は `UNITY` 環境変数か `~/Unity/Hub/Editor/*/Editor/Unity` から探す
 - C# は .NET（LibraryImport）と Unity（DllImport、Marshal）の両方でコンパイルできる形を保つ。C# 9 と netstandard 2.1 に収まらない構文（file-scoped namespace、暗黙 using、NativeMemory）は使わない

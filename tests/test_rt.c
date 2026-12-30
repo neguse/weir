@@ -445,6 +445,17 @@ static void test_wt(void)
         return;
     }
     llen = weir_rt_addr_parse("127.0.0.1:0", laddr, sizeof laddr);
+    {
+        /* what does not fit together is refused here, not when the first client comes: a key of another
+         * kind (RFC 8410 10.3), and a certificate that breaks off after the first */
+        static const char ed25519[] = "-----BEGIN PRIVATE KEY-----\n"
+                                      "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n"
+                                      "-----END PRIVATE KEY-----\n";
+        static char broken[8192];
+        snprintf(broken, sizeof broken, "%s%.*s", cert, (int)strlen(cert) / 2, cert);
+        CHECK(weir_rt_wt_listen(laddr, llen, cert, ed25519, 0) == NULL);
+        CHECK(weir_rt_wt_listen(laddr, llen, broken, key, 0) == NULL);
+    }
     l = weir_rt_wt_listen(laddr, llen, cert, key, 0);
     CHECK(l != NULL);
     slen = weir_rt_wt_listener_addr(l, saddr, sizeof saddr);

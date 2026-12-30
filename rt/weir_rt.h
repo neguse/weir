@@ -116,11 +116,13 @@ WEIR_API int weir_rt_ws_ready(weir_rt *t);
 /* ---- WebTransport ----
  * A WebTransport session over HTTP/3 and QUIC with TLS 1.3, for browsers and paths that
  * only pass HTTPS; each datagram goes as one HTTP/3 datagram. Built on ngtcp2, nghttp3 and
- * GnuTLS when CMake finds them (WEIR_HAVE_WEBTRANSPORT); otherwise every call here says no.
+ * the TLS library the build chose (WEIR_HAVE_WEBTRANSPORT); without them every call here says no.
  * The listener owns one UDP socket that all its sessions share, so close the sessions
  * before the listener. A session's mtu is at most 1100: what fits in a 1200-byte QUIC
  * packet. cert_sha256 pins the server certificate's SHA-256 (what a browser's
  * serverCertificateHashes takes); NULL accepts any certificate, for development only.
+ * weir_rt_wt_listen takes the certificate, those of its issuers after it, and the key as PEM;
+ * it answers NULL if they do not fit together.
  * weir_rt_wt_ready: 1 open, 0 still connecting, -1 failed. */
 WEIR_API weir_rt *weir_rt_wt_connect(const uint8_t *addr, size_t addr_len, const char *host, const char *path,
                                      const uint8_t *cert_sha256, uint32_t mtu);

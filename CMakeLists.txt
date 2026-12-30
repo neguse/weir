@@ -11,7 +11,7 @@ endif()
 option(WEIR_SANITIZE "Build everything with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(WEIR_FUZZ "Build the libFuzzer harness (clang only)" OFF)
 option(WEIR_DOTNET "Run the C# loopback test against the shared library (needs dotnet)" OFF)
-option(WEIR_WEBTRANSPORT "WebTransport transport when pkg-config finds ngtcp2, nghttp3 and GnuTLS" ON)
+option(WEIR_WEBTRANSPORT "WebTransport, where the libraries it stands on are found" ON)
 
 if(MSVC)
   set(WEIR_WARNINGS /W4 /WX)
@@ -76,24 +76,37 @@ if(WIN32)
   target_link_libraries(weir PRIVATE ws2_32 bcrypt)
 endif()
 
-# WebTransport needs QUIC, HTTP/3 and TLS from outside; rt/ carries it only where they
-# are installed. Static users link them too: weir_rt says so, weir_full cannot.
-if(WEIR_WEBTRANSPORT AND NOT CMAKE_CROSSCOMPILING)
+# WebTransport stands on QUIC (ngtcp2), HTTP/3 (nghttp3) and a TLS library, all from outside. Whoever
+# builds may say which: WEIR_WT_LIBS is what to link, targets or libraries whose headers the compiler
+# finds, and WEIR_WT_TLS the file that puts the TLS among them behind rt/wt_tls.h. Unsaid, it is what
+# pkg-config finds, with OpenSSL.
+if(NOT WEIR_WT_TLS)
+  set(WEIR_WT_TLS ${CMAKE_CURRENT_SOURCE_DIR}/rt/wt_tls_openssl.c)
+endif()
+if(WEIR_WEBTRANSPORT AND NOT WEIR_WT_LIBS AND NOT CMAKE_CROSSCOMPILING)
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
-    pkg_check_modules(WEIR_WT IMPORTED_TARGET libngtcp2 libngtcp2_crypto_gnutls libnghttp3 gnutls)
+    pkg_check_modules(WEIR_WT IMPORTED_TARGET libngtcp2 libngtcp2_crypto_ossl libnghttp3 libssl libcrypto)
+  endif()
+  if(WEIR_WT_FOUND)
+    set(WEIR_WT_LIBS PkgConfig::WEIR_WT)
   endif()
 endif()
-if(WEIR_WT_FOUND)
-  message(STATUS "WebTransport: ngtcp2 ${WEIR_WT_libngtcp2_VERSION}, nghttp3 ${WEIR_WT_libnghttp3_VERSION}, gnutls ${WEIR_WT_gnutls_VERSION}")
+if(WEIR_WEBTRANSPORT AND WEIR_WT_LIBS)
+  message(STATUS "WebTransport: on, with ${WEIR_WT_LIBS} and ${WEIR_WT_TLS}")
   foreach(lib weir_rt weir_full weir)
+    target_sources(${lib} PRIVATE ${WEIR_WT_TLS})
     target_compile_definitions(${lib} PRIVATE WEIR_HAVE_WEBTRANSPORT)
-    target_include_directories(${lib} PRIVATE ${WEIR_WT_INCLUDE_DIRS})
+    target_include_directories(${lib} PRIVATE rt)
+    target_link_libraries(${lib} PRIVATE ${WEIR_WT_LIBS})
   endforeach()
-  target_link_libraries(weir_rt PUBLIC PkgConfig::WEIR_WT)
-  target_link_libraries(weir PRIVATE PkgConfig::WEIR_WT)
+  # Linked statically, their names stay inside: an application may have a TLS library of its own.
+  if(UNIX AND NOT APPLE)
+    target_link_options(weir PRIVATE LINKER:--exclude-libs,ALL)
+  endif()
 else()
-  message(STATUS "WebTransport: off (ngtcp2, nghttp3 and gnutls not all found)")
+  message(STATUS "WebTransport: off (WEIR_WT_LIBS is not set, and pkg-config does not find all of libngtcp2, "
+                 "libngtcp2_crypto_ossl, libnghttp3 and libssl)")
 endif()
 
 add_library(weir_sim STATIC sim/sim.c)

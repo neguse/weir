@@ -1,19 +1,15 @@
 /* WebTransport transport: our datagrams as HTTP/3 datagrams inside a QUIC connection, for
- * browsers and paths that only pass HTTPS. QUIC, TLS 1.3 and HTTP/3 come from ngtcp2,
- * GnuTLS and nghttp3; this file only wires them so that one WebTransport session is one
- * weir_rt. Built when the libraries are found (WEIR_HAVE_WEBTRANSPORT); otherwise every
- * entry point says no. The core never sees any of it. */
+ * browsers and paths that only pass HTTPS. QUIC and HTTP/3 come from ngtcp2 and nghttp3,
+ * TLS 1.3 from whichever library is behind wt_tls.h; this file only wires them so that one
+ * WebTransport session is one weir_rt. Built when the libraries are found
+ * (WEIR_HAVE_WEBTRANSPORT); otherwise every entry point says no. The core never sees any of it. */
 #include "rt_internal.h"
 
 #ifdef WEIR_HAVE_WEBTRANSPORT
 
-#include <gnutls/crypto.h>
-#include <gnutls/gnutls.h>
-#include <gnutls/x509.h>
+#include "wt_tls.h"
+
 #include <nghttp3/nghttp3.h>
-#include <ngtcp2/ngtcp2.h>
-#include <ngtcp2/ngtcp2_crypto.h>
-#include <ngtcp2/ngtcp2_crypto_gnutls.h>
 
 #define WT_SESSIONS_MAX 64
 #define WT_CIDS_PER_SESSION 8
@@ -23,9 +19,6 @@
 /* What fits in a 1200-byte QUIC packet next to the short header, the AEAD tag and the
  * DATAGRAM frame header: the largest datagram a session carries. */
 #define WT_MTU_MAX 1100
-#define WT_PRIORITY                                                                                        \
-    "%DISABLE_TLS13_COMPAT_MODE:NORMAL:-VERS-ALL:+VERS-TLS1.3:-CIPHER-ALL:+AES-128-GCM:+CHACHA20-POLY1305:" \
-    "+AES-256-GCM:+AES-128-CCM"
 
 typedef struct weir_rt_wt_listener wt_listener;
 
@@ -35,8 +28,8 @@ typedef struct wt_ep {
     wt_listener *owner; /* server sessions share the listener's socket */
     ngtcp2_conn *qc;
     nghttp3_conn *h3;
-    gnutls_session_t tls;
-    gnutls_certificate_credentials_t cred; /* the client's own; the server's belong to the listener */
+    wt_tls *tls;
+    wt_tls_side *side; /* the client's own; the server's belongs to the listener */
     ngtcp2_crypto_conn_ref ref;
     struct sockaddr_storage local, remote;
     socklen_t local_len, remote_len;
@@ -51,9 +44,7 @@ typedef struct wt_ep {
     bool session_open;
     bool h3_ready;
     bool handed_out; /* server: accept returned it */
-    bool verify_hash;
     bool is_connect; /* server: the request in flight is CONNECT with the webtransport protocol */
-    uint8_t cert_hash[32];
     char host[256];
     char wpath[256];
     char status[4];
@@ -74,7 +65,7 @@ struct weir_rt_wt_listener {
     weir_sock fd;
     bool v6;
     uint32_t mtu;
-    gnutls_certificate_credentials_t cred;
+    wt_tls_side *side;
     uint8_t static_secret[32];
     wt_ep *sessions[WT_SESSIONS_MAX];
     wt_cidmap cids[WT_SESSIONS_MAX * WT_CIDS_PER_SESSION];
@@ -87,10 +78,10 @@ static ngtcp2_tstamp wt_now(void) { return (ngtcp2_tstamp)weir_rt_now_us() * 100
 static void wt_rand(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *ctx)
 {
     (void)ctx;
-    gnutls_rnd(GNUTLS_RND_RANDOM, dest, destlen);
+    (void)weir_rt_random(dest, destlen);
 }
 
-static void h3_rand(uint8_t *dest, size_t destlen) { gnutls_rnd(GNUTLS_RND_RANDOM, dest, destlen); }
+static void h3_rand(uint8_t *dest, size_t destlen) { (void)weir_rt_random(dest, destlen); }
 
 static ngtcp2_conn *get_conn(ngtcp2_crypto_conn_ref *ref) { return ((wt_ep *)ref->user_data)->qc; }
 
@@ -399,9 +390,9 @@ static int q_get_new_connection_id(ngtcp2_conn *conn, ngtcp2_cid *cid, uint8_t *
 {
     wt_ep *ep = (wt_ep *)user_data;
     (void)conn;
-    gnutls_rnd(GNUTLS_RND_RANDOM, cid->data, cidlen);
     cid->datalen = cidlen;
-    if (ngtcp2_crypto_generate_stateless_reset_token(token, ep->static_secret, sizeof ep->static_secret, cid) != 0)
+    if (weir_rt_random(cid->data, cidlen) != 0 ||
+        ngtcp2_crypto_generate_stateless_reset_token(token, ep->static_secret, sizeof ep->static_secret, cid) != 0)
         return NGTCP2_ERR_CALLBACK_FAILURE;
     if (ep->owner) map_cid(ep->owner, cid, ep);
     return 0;
@@ -695,34 +686,18 @@ static void wt_close_impl(weir_rt *t)
     }
     if (ep->h3) nghttp3_conn_del(ep->h3);
     if (ep->qc) ngtcp2_conn_del(ep->qc);
-    if (ep->tls) gnutls_deinit(ep->tls);
-    if (ep->cred) gnutls_certificate_free_credentials(ep->cred);
+    wt_tls_free(ep->tls);
+    wt_tls_side_free(ep->side);
     if (ep->client && t->fd != WEIR_BAD_SOCK) weir_sock_close(t->fd);
     ep->h3 = NULL;
     ep->qc = NULL;
     ep->tls = NULL;
-    ep->cred = NULL;
+    ep->side = NULL;
     ep->owner = NULL;
     t->fd = WEIR_BAD_SOCK;
 }
 
 static const weir_rt_ops wt_ops = {wt_send_impl, wt_recv_impl, NULL, NULL, wt_close_impl};
-
-static int ep_tls_init(wt_ep *ep, gnutls_certificate_credentials_t cred)
-{
-    static const gnutls_datum_t alpn = {(unsigned char *)"h3", 2};
-    unsigned int flags = GNUTLS_ENABLE_EARLY_DATA | GNUTLS_NO_END_OF_EARLY_DATA;
-    flags |= ep->client ? GNUTLS_CLIENT : GNUTLS_SERVER;
-    if (gnutls_init(&ep->tls, flags) != 0) return -1;
-    if ((ep->client ? ngtcp2_crypto_gnutls_configure_client_session(ep->tls)
-                    : ngtcp2_crypto_gnutls_configure_server_session(ep->tls)) != 0)
-        return -1;
-    if (gnutls_priority_set_direct(ep->tls, WT_PRIORITY, NULL) != 0) return -1;
-    gnutls_session_set_ptr(ep->tls, &ep->ref);
-    if (gnutls_credentials_set(ep->tls, GNUTLS_CRD_CERTIFICATE, cred) != 0) return -1;
-    if (gnutls_alpn_set_protocols(ep->tls, &alpn, 1, GNUTLS_ALPN_MANDATORY) != 0) return -1;
-    return 0;
-}
 
 static wt_ep *ep_new(bool client, uint32_t mtu)
 {
@@ -749,21 +724,6 @@ static void ep_set_path(wt_ep *ep)
 
 /* ---- the client ---- */
 
-static int client_verify(gnutls_session_t session)
-{
-    ngtcp2_crypto_conn_ref *ref = (ngtcp2_crypto_conn_ref *)gnutls_session_get_ptr(session);
-    wt_ep *ep = (wt_ep *)ref->user_data;
-    const gnutls_datum_t *certs;
-    unsigned int n = 0;
-    uint8_t hash[32];
-    size_t hl = sizeof hash;
-    if (!ep->verify_hash) return 0; /* the application accepts any certificate (development) */
-    certs = gnutls_certificate_get_peers(session, &n);
-    if (!certs || n == 0) return GNUTLS_E_CERTIFICATE_ERROR;
-    if (gnutls_fingerprint(GNUTLS_DIG_SHA256, &certs[0], hash, &hl) != 0 || hl != 32) return GNUTLS_E_CERTIFICATE_ERROR;
-    return memcmp(hash, ep->cert_hash, 32) == 0 ? 0 : GNUTLS_E_CERTIFICATE_ERROR;
-}
-
 weir_rt *weir_rt_wt_connect(const uint8_t *addr, size_t addr_len, const char *host, const char *path,
                             const uint8_t *cert_sha256, uint32_t mtu)
 {
@@ -783,10 +743,6 @@ weir_rt *weir_rt_wt_connect(const uint8_t *addr, size_t addr_len, const char *ho
     if (!ep) return NULL;
     strcpy(ep->host, host);
     strcpy(ep->wpath, path);
-    if (cert_sha256) {
-        memcpy(ep->cert_hash, cert_sha256, 32);
-        ep->verify_hash = true;
-    }
     ep->t.fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (ep->t.fd == WEIR_BAD_SOCK || !weir_rt_set_nonblocking(ep->t.fd)) goto fail;
     memcpy(&ep->remote, &ss, sl);
@@ -795,23 +751,21 @@ weir_rt *weir_rt_wt_connect(const uint8_t *addr, size_t addr_len, const char *ho
     ep->local_len = sizeof ep->local;
     if (getsockname(ep->t.fd, (struct sockaddr *)&ep->local, &ep->local_len) != 0) goto fail;
     ep_set_path(ep);
-    if (gnutls_certificate_allocate_credentials(&ep->cred) != 0) goto fail;
-    gnutls_certificate_set_verify_function(ep->cred, client_verify);
-    if (ep_tls_init(ep, ep->cred) != 0) goto fail;
-    gnutls_server_name_set(ep->tls, GNUTLS_NAME_DNS, host, strlen(host));
-    gnutls_rnd(GNUTLS_RND_RANDOM, ep->static_secret, sizeof ep->static_secret);
+    if ((ep->side = wt_tls_client(cert_sha256)) == NULL) goto fail;
+    if ((ep->tls = wt_tls_new(ep->side, &ep->ref, ep->host)) == NULL) goto fail;
     q_fill_callbacks(&cb, true);
     ngtcp2_settings_default(&st);
     st.initial_ts = wt_now();
     st.max_tx_udp_payload_size = WT_PKT_MAX;
     q_fill_params(&tp);
     dcid.datalen = 18;
-    gnutls_rnd(GNUTLS_RND_RANDOM, dcid.data, dcid.datalen);
     scid.datalen = WT_CIDLEN;
-    gnutls_rnd(GNUTLS_RND_RANDOM, scid.data, scid.datalen);
+    if (weir_rt_random(dcid.data, dcid.datalen) != 0 || weir_rt_random(scid.data, scid.datalen) != 0 ||
+        weir_rt_random(ep->static_secret, sizeof ep->static_secret) != 0)
+        goto fail;
     if (ngtcp2_conn_client_new(&ep->qc, &dcid, &scid, &ep->path, NGTCP2_PROTO_VER_V1, &cb, &st, &tp, NULL, ep) != 0)
         goto fail;
-    ngtcp2_conn_set_tls_native_handle(ep->qc, ep->tls);
+    if (wt_tls_attach(ep->tls, ep->qc) != 0) goto fail;
     wt_write(ep, wt_now()); /* the Initial goes out now */
     return &ep->t;
 fail:
@@ -838,7 +792,6 @@ weir_rt_wt_listener *weir_rt_wt_listen(const uint8_t *addr, size_t addr_len, con
     wt_listener *l;
     struct sockaddr_storage ss;
     size_t sl;
-    gnutls_datum_t cert, key;
     int zero = 0;
     if (!addr || !cert_pem || !key_pem || weir_rt_platform_init() != 0) return NULL;
     l = (wt_listener *)calloc(1, sizeof *l);
@@ -853,16 +806,10 @@ weir_rt_wt_listener *weir_rt_wt_listen(const uint8_t *addr, size_t addr_len, con
     if (!weir_rt_set_nonblocking(l->fd)) goto fail;
     l->local_len = sizeof l->local;
     if (getsockname(l->fd, (struct sockaddr *)&l->local, &l->local_len) != 0) goto fail;
-    if (gnutls_certificate_allocate_credentials(&l->cred) != 0) goto fail;
-    cert.data = (unsigned char *)cert_pem;
-    cert.size = (unsigned int)strlen(cert_pem);
-    key.data = (unsigned char *)key_pem;
-    key.size = (unsigned int)strlen(key_pem);
-    if (gnutls_certificate_set_x509_key_mem(l->cred, &cert, &key, GNUTLS_X509_FMT_PEM) < 0) goto fail;
-    gnutls_rnd(GNUTLS_RND_RANDOM, l->static_secret, sizeof l->static_secret);
+    if (weir_rt_random(l->static_secret, sizeof l->static_secret) != 0) goto fail;
+    if ((l->side = wt_tls_server(cert_pem, key_pem)) == NULL) goto fail;
     return l;
 fail:
-    if (l->cred) gnutls_certificate_free_credentials(l->cred);
     if (l->fd != WEIR_BAD_SOCK) weir_sock_close(l->fd);
     free(l);
     return NULL;
@@ -885,12 +832,12 @@ static wt_ep *server_new_session(wt_listener *l, const ngtcp2_pkt_hd *hd, const 
     ep->t.fd = l->fd;
     ep->owner = l;
     memcpy(ep->static_secret, l->static_secret, sizeof ep->static_secret);
-    memcpy(&ep->local, &l->local, l->local_len);
+    memcpy(&ep->local, &l->local, (size_t)l->local_len);
     ep->local_len = l->local_len;
-    memcpy(&ep->remote, from, from_len);
+    memcpy(&ep->remote, from, (size_t)from_len);
     ep->remote_len = from_len;
     ep_set_path(ep);
-    if (ep_tls_init(ep, l->cred) != 0) goto fail;
+    if ((ep->tls = wt_tls_new(l->side, &ep->ref, NULL)) == NULL) goto fail;
     q_fill_callbacks(&cb, false);
     ngtcp2_settings_default(&st);
     st.initial_ts = now; /* never later than the Initial that is fed next */
@@ -899,14 +846,14 @@ static wt_ep *server_new_session(wt_listener *l, const ngtcp2_pkt_hd *hd, const 
     tp.original_dcid = hd->dcid;
     tp.original_dcid_present = 1;
     scid.datalen = WT_CIDLEN;
-    gnutls_rnd(GNUTLS_RND_RANDOM, scid.data, scid.datalen);
+    if (weir_rt_random(scid.data, scid.datalen) != 0) goto fail;
     if (ngtcp2_crypto_generate_stateless_reset_token(tp.stateless_reset_token, l->static_secret,
                                                      sizeof l->static_secret, &scid) != 0)
         goto fail;
     tp.stateless_reset_token_present = 1;
     if (ngtcp2_conn_server_new(&ep->qc, &hd->scid, &scid, &ep->path, hd->version, &cb, &st, &tp, NULL, ep) != 0)
         goto fail;
-    ngtcp2_conn_set_tls_native_handle(ep->qc, ep->tls);
+    if (wt_tls_attach(ep->tls, ep->qc) != 0) goto fail;
     map_cid(l, &scid, ep);
     map_cid(l, &hd->dcid, ep); /* the client keeps using its chosen id until it sees ours */
     l->sessions[slot] = ep;
@@ -998,55 +945,19 @@ void weir_rt_wt_listener_close(weir_rt_wt_listener *l)
             free(ep);
         }
     }
-    gnutls_certificate_free_credentials(l->cred);
+    wt_tls_side_free(l->side);
     weir_sock_close(l->fd);
     free(l);
 }
 
-/* A self-signed certificate for development: the client pins its SHA-256. */
 int weir_rt_wt_selfsigned(const char *cn, char *cert_pem, size_t cert_cap, char *key_pem, size_t key_cap,
                           uint8_t *sha256)
 {
-    gnutls_x509_privkey_t key = NULL;
-    gnutls_x509_crt_t crt = NULL;
-    gnutls_datum_t der = {NULL, 0};
-    size_t n;
-    int rc = -1;
-    uint8_t serial[8];
-    time_t now = (time_t)weir_rt_wall_s();
     if (!cn || !cert_pem || !key_pem) return -1;
-    if (gnutls_x509_privkey_init(&key) != 0) return -1;
-    if (gnutls_x509_crt_init(&crt) != 0) goto done;
-    if (gnutls_x509_privkey_generate(key, GNUTLS_PK_ECDSA, GNUTLS_CURVE_TO_BITS(GNUTLS_ECC_CURVE_SECP256R1), 0) != 0)
-        goto done;
-    if (gnutls_x509_crt_set_version(crt, 3) != 0 || gnutls_x509_crt_set_key(crt, key) != 0) goto done;
-    if (gnutls_x509_crt_set_dn_by_oid(crt, GNUTLS_OID_X520_COMMON_NAME, 0, cn, (unsigned int)strlen(cn)) != 0) goto done;
-    if (gnutls_x509_crt_set_subject_alt_name(crt, GNUTLS_SAN_DNSNAME, cn, (unsigned int)strlen(cn), GNUTLS_FSAN_SET) != 0)
-        goto done;
-    gnutls_rnd(GNUTLS_RND_RANDOM, serial, sizeof serial);
-    serial[0] &= 0x7f;
-    if (gnutls_x509_crt_set_serial(crt, serial, sizeof serial) != 0) goto done;
-    if (gnutls_x509_crt_set_activation_time(crt, now - 3600) != 0) goto done;
-    if (gnutls_x509_crt_set_expiration_time(crt, now + 13 * 24 * 3600) != 0) goto done; /* browsers cap at 14 days */
-    if (gnutls_x509_crt_sign2(crt, crt, key, GNUTLS_DIG_SHA256, 0) != 0) goto done;
-    n = cert_cap;
-    if (gnutls_x509_crt_export(crt, GNUTLS_X509_FMT_PEM, cert_pem, &n) != 0) goto done;
-    n = key_cap;
-    if (gnutls_x509_privkey_export(key, GNUTLS_X509_FMT_PEM, key_pem, &n) != 0) goto done;
-    if (sha256) {
-        size_t hl = 32;
-        if (gnutls_x509_crt_export2(crt, GNUTLS_X509_FMT_DER, &der) != 0) goto done;
-        if (gnutls_fingerprint(GNUTLS_DIG_SHA256, &der, sha256, &hl) != 0) goto done;
-    }
-    rc = 0;
-done:
-    gnutls_free(der.data);
-    if (crt) gnutls_x509_crt_deinit(crt);
-    if (key) gnutls_x509_privkey_deinit(key);
-    return rc;
+    return wt_tls_selfsigned(cn, cert_pem, cert_cap, key_pem, key_cap, sha256);
 }
 
-#else /* without ngtcp2 / nghttp3 / GnuTLS there is no WebTransport */
+#else /* without ngtcp2, nghttp3 and a TLS library there is no WebTransport */
 
 weir_rt *weir_rt_wt_connect(const uint8_t *addr, size_t addr_len, const char *host, const char *path,
                             const uint8_t *cert_sha256, uint32_t mtu)
