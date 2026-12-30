@@ -79,7 +79,7 @@ static int udp_send(weir_rt *t, const void *data, size_t len, const uint8_t *add
 #ifndef _WIN32
 /* The received TOS arrives as IP_TOS (int) on Linux and as IP_RECVTOS (one byte) on Apple;
  * IPv6 is IPV6_TCLASS everywhere. */
-uint32_t weir_rt_ecn_of(struct msghdr *msg)
+static uint32_t ecn_of(struct msghdr *msg)
 {
     struct cmsghdr *c;
     for (c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
@@ -130,7 +130,7 @@ int weir_rt_udp_take(weir_sock fd, void *buf, size_t cap, struct sockaddr_storag
         r = recvmsg(fd, &msg, 0);
     } while (r == 0);
     *from_len = msg.msg_namelen;
-    *ecn = r > 0 ? weir_rt_ecn_of(&msg) : WEIR_ECN_NONE;
+    *ecn = r > 0 ? ecn_of(&msg) : WEIR_ECN_NONE;
 #endif
     if (r > 0) return (int)r;
     return weir_rt_would_block(weir_sock_errno()) ? 0 : -1;
@@ -180,7 +180,7 @@ static size_t udp_recv_batch(weir_rt *t, uint8_t *bufs, size_t *lens, uint8_t *a
     for (i = 0; i < (size_t)r; i++) {
         lens[i] = msgs[i].msg_len;
         addr_lens[i] = weir_rt_from_sockaddr((struct sockaddr *)&names[i], addrs + i * WEIR_ADDR_MAX, WEIR_ADDR_MAX);
-        ecns[i] = t->ecn ? weir_rt_ecn_of(&msgs[i].msg_hdr) : WEIR_ECN_NONE;
+        ecns[i] = t->ecn ? ecn_of(&msgs[i].msg_hdr) : WEIR_ECN_NONE;
     }
     return (size_t)r;
 }

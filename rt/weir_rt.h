@@ -66,36 +66,6 @@ WEIR_API size_t weir_rt_recv_batch(weir_rt *t, uint8_t *bufs, size_t *lens, uint
 WEIR_API size_t weir_rt_send_batch(weir_rt *t, const uint8_t *bufs, const size_t *lens, const uint8_t *addrs,
                                    const size_t *addr_lens, uint32_t ecn, size_t count);
 
-/* ---- io_uring (Linux) ----
- * Receives stay posted on a ring and sends are queued to it: a look for what has come costs
- * no system call, a batch costs one. Measure before choosing it: over loopback it is slower than
- * the plain batches above, because each datagram wakes every receive that is posted, and more
- * entries make it worse. Opens on a UDP transport; NULL where the platform or the kernel (before
- * 5.7, or with io_uring switched off) has none, in which case the plain batches still work. The
- * ring's fd is readable when completions wait, those of sends too. Sends are copied, so the
- * caller's buffers are free on return. Close the ring before the transport, which goes on as a
- * plain one; what the ring received and nobody took is lost then. */
-typedef struct weir_rt_uring weir_rt_uring;
-WEIR_API weir_rt_uring *weir_rt_uring_open(weir_rt *udp, uint32_t entries);
-WEIR_API void weir_rt_uring_close(weir_rt_uring *u);
-WEIR_API int weir_rt_uring_fd(const weir_rt_uring *u);
-WEIR_API size_t weir_rt_uring_recv_batch(weir_rt_uring *u, uint8_t *bufs, size_t *lens, uint8_t *addrs,
-                                         size_t *addr_lens, uint32_t *ecns, size_t count);
-WEIR_API size_t weir_rt_uring_send_batch(weir_rt_uring *u, const uint8_t *bufs, const size_t *lens,
-                                         const uint8_t *addrs, const size_t *addr_lens, size_t count);
-
-/* ---- registered I/O (Windows 8+) ----
- * The Windows counterpart of the ring above, and so far only its shape: it opens nowhere, and
- * NULL is always the answer. Windows gives registered I/O to sockets that were made for it, and
- * those refuse the ordinary calls that a weir_rt makes. */
-typedef struct weir_rt_rio weir_rt_rio;
-WEIR_API weir_rt_rio *weir_rt_rio_open(weir_rt *udp, uint32_t entries);
-WEIR_API void weir_rt_rio_close(weir_rt_rio *r);
-WEIR_API size_t weir_rt_rio_recv_batch(weir_rt_rio *r, uint8_t *bufs, size_t *lens, uint8_t *addrs,
-                                       size_t *addr_lens, uint32_t *ecns, size_t count);
-WEIR_API size_t weir_rt_rio_send_batch(weir_rt_rio *r, const uint8_t *bufs, const size_t *lens,
-                                       const uint8_t *addrs, const size_t *addr_lens, size_t count);
-
 /* ---- TCP ----
  * A fallback where UDP does not pass: each datagram goes as a 2-byte big-endian length and
  * its bytes. One stream is one peer; addresses are the peer's, ECN is ignored. */
