@@ -131,7 +131,7 @@ namespace Weir
         public static extern int weir_server_recv_ecn(void* sv, byte* datagram, nuint len, byte* addr, nuint addrLen, uint ecn, ulong nowUs, ulong wallS, byte* reply, nuint replyCap, nuint* replyLen);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        public static extern nuint weir_server_emit(void* sv, byte* output, nuint cap, byte* addr, nuint* addrLen, uint* client, ulong nowUs);
+        public static extern nuint weir_server_emit(void* sv, byte* output, nuint cap, byte* addr, nuint* addrLen, ulong nowUs);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         public static extern ulong weir_server_next_timeout(void* sv);
@@ -438,7 +438,7 @@ namespace Weir
         public static partial int weir_server_recv_ecn(void* sv, byte* datagram, nuint len, byte* addr, nuint addrLen, uint ecn, ulong nowUs, ulong wallS, byte* reply, nuint replyCap, nuint* replyLen);
 
         [LibraryImport(Lib)]
-        public static partial nuint weir_server_emit(void* sv, byte* output, nuint cap, byte* addr, nuint* addrLen, uint* client, ulong nowUs);
+        public static partial nuint weir_server_emit(void* sv, byte* output, nuint cap, byte* addr, nuint* addrLen, ulong nowUs);
 
         [LibraryImport(Lib)]
         public static partial ulong weir_server_next_timeout(void* sv);

@@ -92,20 +92,17 @@ namespace Weir
         }
 
         /// <summary>Next datagram from any connection; addr receives its destination. 0 if none. An empty buffer is for
-        /// want of room, as in Connection.Emit. A client that was replaced is still told so after its Release, when
-        /// client may be the number of another.</summary>
-        public int Emit(Span<byte> buffer, Span<byte> addr, out int addrLength, out uint client, ulong nowUs)
+        /// want of room, as in Connection.Emit.</summary>
+        public int Emit(Span<byte> buffer, Span<byte> addr, out int addrLength, ulong nowUs)
         {
             ThrowIfDisposed();
             if (addr.Length < AddressMax) throw new ArgumentOutOfRangeException(nameof(addr));
             nuint alen, n;
-            uint cl;
             fixed (byte* b = buffer, a = addr)
             {
-                n = Native.weir_server_emit(_server, b, (nuint)buffer.Length, a, &alen, &cl, nowUs);
+                n = Native.weir_server_emit(_server, b, (nuint)buffer.Length, a, &alen, nowUs);
             }
             addrLength = n == 0 ? 0 : (int)alen;
-            client = cl;
             return (int)n;
         }
 

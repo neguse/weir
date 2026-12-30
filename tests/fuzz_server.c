@@ -83,7 +83,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     uint8_t response[WEIR_RESPONSE_SIZE];
     size_t response_len = 0;
     int at = 0, from, back, heard[2] = {0, 0};
-    uint32_t client, tries = 0, who = 1;
+    uint32_t tries = 0, who = 1;
     weir_server_event sev[8];
     if (!sv_mem) {
         uint8_t key[32] = {1}, user[WEIR_USER_DATA] = {3}, token_random[88] = {4};
@@ -153,7 +153,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 weir_client_recv(cl, reply, rn, now);
                 heard[from] = 1;
             }
-            while ((n = weir_server_emit(sv, out, sizeof out, addr, &alen, &client, now)) > 0) {
+            while ((n = weir_server_emit(sv, out, sizeof out, addr, &alen, now)) > 0) {
                 int to = memcmp(addr, caddr[1], 4) == 0;
                 if (!heard[to]) abort();
                 if (to == at || (to == from && back)) weir_client_recv(cl, out, n, now);

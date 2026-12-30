@@ -187,7 +187,7 @@ unsafe
             Check(r == Result.Ok, $"server receive returned {r}");
             if (rn > 0) client.Receive(reply.AsSpan(0, rn), now);
         }
-        while ((n = server.Emit(buffer, addr, out int alen, out uint cl, now)) > 0)
+        while ((n = server.Emit(buffer, addr, out int alen, now)) > 0)
         {
             Check(alen == 4 && addr.AsSpan(0, 4).SequenceEqual(clientAddr), "datagram addressed to the client");
             client.Receive(buffer.AsSpan(0, n), now);

@@ -35,7 +35,6 @@ typedef struct slot {
 /* Tells a client that another connection has taken the place of its own. It is made when that happens and outlives the
  * connection, which the application may release, with all that it has set on it, before this goes out. */
 typedef struct farewell {
-    uint32_t client;
     uint8_t left; /* how many times it is still to go out */
     uint8_t len;
     uint8_t addr_len;
@@ -263,7 +262,6 @@ static void replace(weir_server *sv, uint32_t i, uint8_t *buf, size_t cap, uint6
     farewell f;
     size_t n;
     memset(&f, 0, sizeof f);
-    f.client = i;
     f.addr_len = sl->addr_len;
     memcpy(f.addr, sl->addr, sl->addr_len);
     weir_conn_close(sl->conn);
@@ -461,8 +459,7 @@ int weir_server_recv_ecn(weir_server *sv, const void *datagram, size_t len, cons
     return r;
 }
 
-size_t weir_server_emit(weir_server *sv, void *out, size_t cap, uint8_t *addr, size_t *addr_len, uint32_t *client,
-                        uint64_t now_us)
+size_t weir_server_emit(weir_server *sv, void *out, size_t cap, uint8_t *addr, size_t *addr_len, uint64_t now_us)
 {
     uint32_t k;
     if (!sv || !addr || !addr_len) return 0;
@@ -473,7 +470,6 @@ size_t weir_server_emit(weir_server *sv, void *out, size_t cap, uint8_t *addr, s
             memcpy(out, f->datagram, f->len);
             memcpy(addr, f->addr, f->addr_len);
             *addr_len = f->addr_len;
-            if (client) *client = f->client;
             return f->len;
         }
         sv->fw_at = now_us + WEIR_ROOM_RETRY_US;
@@ -489,7 +485,6 @@ size_t weir_server_emit(weir_server *sv, void *out, size_t cap, uint8_t *addr, s
         sv->cursor = i + 1;
         memcpy(addr, sl->addr, sl->addr_len);
         *addr_len = sl->addr_len;
-        if (client) *client = i;
         return n;
     }
     return 0;

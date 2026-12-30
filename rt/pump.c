@@ -48,7 +48,6 @@ size_t weir_rt_server_pump(weir_server *sv, weir_rt *t, uint64_t now_us, uint64_
     weir_rt_pump *p;
     batch *in, *out;
     size_t received = 0, n, i, rn;
-    uint32_t client;
     if (!sv || !t) return 0;
     p = pump_of(t);
     if (!p) return 0;
@@ -68,14 +67,14 @@ size_t weir_rt_server_pump(weir_server *sv, weir_rt *t, uint64_t now_us, uint64_
         for (; p->end < WEIR_RT_BATCH; p->end++) {
             i = p->end;
             out->lens[i] = weir_server_emit(sv, out->bufs + i * t->mtu, t->mtu, out->addrs[i], &out->addr_lens[i],
-                                            &client, now_us);
+                                            now_us);
             if (out->lens[i] == 0) { /* that was all */
                 send_out(t, p);
                 return received;
             }
         }
     }
-    weir_server_emit(sv, NULL, 0, in->addrs[0], in->addr_lens, &client, now_us); /* no room: the timers alone */
+    weir_server_emit(sv, NULL, 0, in->addrs[0], in->addr_lens, now_us); /* no room: the timers alone */
     return received;
 }
 

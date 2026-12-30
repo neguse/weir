@@ -472,10 +472,9 @@ WEIR_API int weir_server_recv_ecn(weir_server *sv, const void *datagram, size_t 
                                   size_t addr_len, uint32_t ecn, uint64_t now_us, uint64_t wall_s, uint8_t *reply,
                                   size_t reply_cap, size_t *reply_len);
 /* Next datagram from any connection, with its destination. 0 if nothing is due. A cap of 0
- * is for want of room, as in weir_emit. client is the number of the connection. One that was
- * replaced is still told so after weir_server_release, when that number may be another's. */
+ * is for want of room, as in weir_emit. */
 WEIR_API size_t weir_server_emit(weir_server *sv, void *out, size_t cap, uint8_t *addr, size_t *addr_len,
-                                 uint32_t *client, uint64_t now_us);
+                                 uint64_t now_us);
 WEIR_API uint64_t weir_server_next_timeout(const weir_server *sv);
 WEIR_API size_t weir_server_poll(weir_server *sv, weir_server_event *out, size_t cap);
 WEIR_API weir_conn *weir_server_conn(weir_server *sv, uint32_t client);

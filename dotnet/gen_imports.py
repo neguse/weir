@@ -43,7 +43,7 @@ FUNCS = [
     ("void*", "weir_server_init", "void* mem, nuint memLen, WeirServerConfig* cfg, byte* seed, ulong nowUs"),
     ("int", "weir_server_recv", "void* sv, byte* datagram, nuint len, byte* addr, nuint addrLen, ulong nowUs, ulong wallS, byte* reply, nuint replyCap, nuint* replyLen"),
     ("int", "weir_server_recv_ecn", "void* sv, byte* datagram, nuint len, byte* addr, nuint addrLen, uint ecn, ulong nowUs, ulong wallS, byte* reply, nuint replyCap, nuint* replyLen"),
-    ("nuint", "weir_server_emit", "void* sv, byte* output, nuint cap, byte* addr, nuint* addrLen, uint* client, ulong nowUs"),
+    ("nuint", "weir_server_emit", "void* sv, byte* output, nuint cap, byte* addr, nuint* addrLen, ulong nowUs"),
     ("ulong", "weir_server_next_timeout", "void* sv"),
     ("nuint", "weir_server_poll", "void* sv, WeirServerEvent* output, nuint cap"),
     ("void*", "weir_server_conn", "void* sv, uint client"),

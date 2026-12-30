@@ -181,7 +181,6 @@ static void pump(world *w)
 {
     uint8_t buf[MTU], reply[MTU], addr[WEIR_ADDR_MAX];
     size_t n, rn, alen;
-    uint32_t client;
     int i;
     for (i = 0; i < 3; i++) {
         if (!w->cl[i]) continue;
@@ -197,7 +196,7 @@ static void pump(world *w)
             }
         }
     }
-    while ((n = weir_server_emit(w->sv, buf, sizeof buf, addr, &alen, &client, w->now)) > 0) {
+    while ((n = weir_server_emit(w->sv, buf, sizeof buf, addr, &alen, w->now)) > 0) {
         CHECK(alen == 4 && heard_at(w, addr));
         if (dropped(w, buf)) continue;
         for (i = 0; i < 3; i++)
@@ -631,7 +630,6 @@ static void test_the_address_changes_after_the_first_data(void)
     uint8_t tok[WEIR_TOKEN_SIZE], buf[MTU], addr[WEIR_ADDR_MAX];
     weir_server_event ev;
     size_t n, alen;
-    uint32_t client;
     world_open(&w, 4);
     issue_token(tok, 4181, w.wall_s + 30, VERSION, 1);
     client_open(&w, 0, tok, VERSION);
@@ -640,7 +638,7 @@ static void test_the_address_changes_after_the_first_data(void)
     ask(&w, 0, buf);
     CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &ev), 1);
     CHECK_EQ(send_text(weir_server_conn(w.sv, ev.client), "first"), WEIR_OK);
-    n = weir_server_emit(w.sv, buf, sizeof buf, addr, &alen, &client, w.now);
+    n = weir_server_emit(w.sv, buf, sizeof buf, addr, &alen, w.now);
     CHECK_EQ(weir_client_recv(w.cl[0], buf, n, w.now), WEIR_OK);
     w.addr[0][3] = 99;
     CHECK(!connect_within(&w, 0, 300000));
@@ -936,7 +934,7 @@ static void test_a_replaced_client_is_told(void)
         int old = round & 1, next = 1 - old;
         weir_conn_set_trace(weir_server_conn(w.sv, slot), count_call, &calls);
         CHECK_EQ(send_text(weir_server_conn(w.sv, slot), "too late"), WEIR_OK);
-        CHECK(weir_server_emit(w.sv, buf, sizeof buf, addr, &n, NULL, w.now) > 0); /* and lost on the way */
+        CHECK(weir_server_emit(w.sv, buf, sizeof buf, addr, &n, w.now) > 0); /* and lost on the way */
         issue_token(tok, 5201, w.wall_s + 30, VERSION, (uint8_t)(round + 2));
         client_open(&w, next, tok, VERSION);
         connect_at_once(&w, next);
@@ -952,13 +950,11 @@ static void test_a_replaced_client_is_told(void)
         client_open(&w, 2, tok, VERSION);
         connect_at_once(&w, 2);
         CHECK(weir_server_next_timeout(w.sv) <= w.now);
-        CHECK_EQ(weir_server_emit(w.sv, NULL, 0, addr, &n, NULL, w.now), 0);
+        CHECK_EQ(weir_server_emit(w.sv, NULL, 0, addr, &n, w.now), 0);
         CHECK(weir_server_next_timeout(w.sv) > w.now && weir_server_next_timeout(w.sv) < w.now + 10000);
         for (k = 0; k < 2; k++) {
-            uint32_t whose = 99;
-            CHECK(weir_server_emit(w.sv, buf, sizeof buf, addr, &n, &whose, w.now) > 0);
+            CHECK(weir_server_emit(w.sv, buf, sizeof buf, addr, &n, w.now) > 0);
             CHECK(n == 4 && memcmp(addr, w.addr[old], 4) == 0);
-            CHECK_EQ(whose, slot);
         }
         CHECK_EQ(weir_client_state(w.cl[old]), WEIR_CLIENT_CONNECTED);
         pump(&w);
@@ -989,7 +985,7 @@ static void test_only_the_last_replaced_are_told(void)
         CHECK_EQ(sv_events(&w, WEIR_SV_DISCONNECTED, &ev), i > 0);
         if (i > 0) weir_server_release(w.sv, ev.client);
     }
-    while ((len = weir_server_emit(w.sv, buf, sizeof buf, addr, &n, NULL, w.now)) > 0)
+    while ((len = weir_server_emit(w.sv, buf, sizeof buf, addr, &n, w.now)) > 0)
         for (i = 0; i < 3; i++)
             if (memcmp(addr, w.addr[i], 4) == 0 && ++sent[i] == 1) weir_client_recv(w.cl[i], buf, len, w.now);
     for (i = 1; i < 3; i++) {
@@ -1183,7 +1179,7 @@ static void test_a_copied_datagram_ends_nothing(void)
     for (busy = 0; busy < 2; busy++) {
         world w;
         uint8_t buf[MTU], reply[MTU], to[WEIR_ADDR_MAX];
-        uint32_t client = world_open_connected(&w, 5002), who;
+        uint32_t client = world_open_connected(&w, 5002);
         size_t n, rn;
         int i, told = 0, got = 0;
         for (i = 0; i < 500; i++) {
@@ -1198,7 +1194,7 @@ static void test_a_copied_datagram_ends_nothing(void)
                 CHECK_EQ(weir_client_recv(w.cl[0], reply, rn, w.now), WEIR_OK);
                 told++;
             }
-            while ((n = weir_server_emit(w.sv, buf, sizeof buf, to, &rn, &who, w.now)) > 0) {
+            while ((n = weir_server_emit(w.sv, buf, sizeof buf, to, &rn, w.now)) > 0) {
                 CHECK(rn == 4 && memcmp(to, w.addr[0], 4) == 0);
                 CHECK_EQ(weir_client_recv(w.cl[0], buf, n, w.now), WEIR_OK);
             }
@@ -1311,7 +1307,7 @@ static void test_the_fate_of_every_message_is_known(void)
         if (way == MOVED_EARLY) CHECK_EQ(send_text(weir_server_conn(w.sv, sev.client), "first"), WEIR_OK);
         if (way == OUT_EARLY || way == OUT) weir_server_disconnect(w.sv, sev.client);
         if (way == MOVED_EARLY || way == OUT_EARLY)
-            while ((n = weir_server_emit(w.sv, buf, sizeof buf, addr, &alen, NULL, w.now)) > 0)
+            while ((n = weir_server_emit(w.sv, buf, sizeof buf, addr, &alen, w.now)) > 0)
                 weir_client_recv(w.cl[0], buf, n, w.now);
         if (way == MOVED_EARLY || way == MOVED) memset(w.addr[0], 0x77, 4);
         if (way == UNREACHED || way == SILENT)
@@ -1508,7 +1504,6 @@ static void test_server_ecn(void)
     weir_server_event ev = {0, 0, 0, 0, 0};
     weir_signals sg;
     size_t n, rn, alen;
-    uint32_t client;
     uint64_t end;
     world_open(&w, 4);
     issue_token(tok, 9001, w.wall_s + 30, VERSION, 1);
@@ -1524,7 +1519,7 @@ static void test_server_ecn(void)
                                           &rn),
                      WEIR_OK);
         }
-        while ((n = weir_server_emit(w.sv, buf, sizeof buf, addr, &alen, &client, w.now)) > 0)
+        while ((n = weir_server_emit(w.sv, buf, sizeof buf, addr, &alen, w.now)) > 0)
             weir_client_recv(w.cl[0], buf, n, w.now);
         weir_poll(weir_server_conn(w.sv, ev.client), NULL, 0);
     }
