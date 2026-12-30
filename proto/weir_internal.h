@@ -189,6 +189,9 @@ int weir_token_open(const uint8_t *core, const uint8_t *server_key, uint8_t *pla
 void weir_conn_set_keys(weir_conn *c, const uint8_t *send_key, const uint8_t *recv_key);
 void weir_conn_set_remote_cid(weir_conn *c, const uint8_t *cid, uint8_t len);
 bool weir_conn_closed(const weir_conn *c);
+bool weir_conn_polled_dry(const weir_conn *c);
+/* Ends it at once. The peer is not told. */
+void weir_conn_end(weir_conn *c);
 /* A datagram for an address that is not the client's, but that something from the client has come from. */
 size_t weir_conn_tell_moved(weir_conn *c, uint8_t *out, uint64_t now);
 /* Byte credit in the handshake: what the peer buffers, told before anything is sent, and what we advertise first. */

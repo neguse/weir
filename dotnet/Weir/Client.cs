@@ -62,15 +62,16 @@ namespace Weir
         }
 
         /// <summary>
-        /// Connects again with the same token, whatever became of the last try or connection. Connection stays the same
-        /// object but starts over: poll it dry before.
+        /// Connects again with the same token, once the last connection or try is over (Close ends one) and
+        /// Connection.Poll has given all its events. Result.Invalid before that. Connection stays the same object but
+        /// starts over.
         /// </summary>
-        public void Reconnect(ulong nowUs)
+        public Result Reconnect(ulong nowUs)
         {
             ThrowIfDisposed();
             byte* random = stackalloc byte[16];
             Rt.Random(new Span<byte>(random, 16));
-            Native.weir_client_reconnect(_client, random, nowUs);
+            return (Result)Native.weir_client_reconnect(_client, random, nowUs);
         }
 
         internal void* Handle

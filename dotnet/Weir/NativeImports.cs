@@ -89,7 +89,7 @@ namespace Weir
         public static extern void* weir_client_init(void* mem, nuint memLen, WeirClientConfig* cfg, byte* token, nuint tokenLen, byte* random, ulong nowUs);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        public static extern void weir_client_reconnect(void* cl, byte* random, ulong nowUs);
+        public static extern int weir_client_reconnect(void* cl, byte* random, ulong nowUs);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         public static extern int weir_client_recv(void* cl, byte* datagram, nuint len, ulong nowUs);
@@ -396,7 +396,7 @@ namespace Weir
         public static partial void* weir_client_init(void* mem, nuint memLen, WeirClientConfig* cfg, byte* token, nuint tokenLen, byte* random, ulong nowUs);
 
         [LibraryImport(Lib)]
-        public static partial void weir_client_reconnect(void* cl, byte* random, ulong nowUs);
+        public static partial int weir_client_reconnect(void* cl, byte* random, ulong nowUs);
 
         [LibraryImport(Lib)]
         public static partial int weir_client_recv(void* cl, byte* datagram, nuint len, ulong nowUs);

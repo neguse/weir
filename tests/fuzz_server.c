@@ -51,17 +51,22 @@ static void check_connection(const weir_conn *c)
     owner = answers[i].client;
 }
 
-/* Of the messages sent on each slot's connection, those of which nothing was reported yet. */
-static int unreported[2];
+/* Of the messages sent on each slot's connection and on the client's, those of which nothing was reported yet. */
+static int unreported[3];
 
-static void poll_slot(weir_server *sv, uint32_t i)
+static void send_on(weir_conn *c, const weir_msg *m, const uint8_t *data, size_t len, int *left)
+{
+    *left += weir_send(c, m, data, len) == WEIR_OK;
+}
+
+static void poll_dry(weir_conn *c, int *left)
 {
     weir_event ev[32];
     size_t n, k;
-    while ((n = weir_poll(weir_server_conn(sv, i), ev, 32)) > 0)
+    while ((n = weir_poll(c, ev, 32)) > 0)
         for (k = 0; k < n; k++) {
             uint32_t t = ev[k].type;
-            unreported[i] -= t == WEIR_EV_ACKED || t == WEIR_EV_LOST || t == WEIR_EV_EXPIRED;
+            *left -= t == WEIR_EV_ACKED || t == WEIR_EV_LOST || t == WEIR_EV_EXPIRED;
         }
 }
 
@@ -80,7 +85,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     int at = 0, from, back, heard[2] = {0, 0};
     uint32_t client, tries = 0, who = 1;
     weir_server_event sev[8];
-    weir_event ev[32];
     if (!sv_mem) {
         uint8_t key[32] = {1}, user[WEIR_USER_DATA] = {3}, token_random[88] = {4};
         weir_server_config_default(&scfg);
@@ -105,7 +109,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         uint8_t seed[32] = {2};
         sv = weir_server_init(sv_mem, sv_len, &scfg, seed, now);
         keys_n = answers_n = owner = 0;
-        unreported[0] = unreported[1] = 0;
+        memset(unreported, 0, sizeof unreported);
     }
     weir_st32(random + WEIR_SALT_SIZE, who);
     cl = weir_client_init(cl_mem, cl_len, &ccfg, token, sizeof token, random, now);
@@ -123,8 +127,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             if (len & 1) {
                 weir_st32(random + WEIR_SALT_SIZE, ++who);
                 cl = weir_client_init(cl_mem, cl_len, &ccfg, token, sizeof token, random, now);
+                unreported[2] = 0;
             } else {
-                weir_client_reconnect(cl, random, now);
+                if (len & 2) { /* it ends the last one first, and nobody hears */
+                    weir_client_close(cl);
+                    while (weir_client_emit(cl, out, sizeof out, now) > 0) {}
+                    poll_dry(weir_client_conn(cl), &unreported[2]);
+                }
+                if (weir_client_reconnect(cl, random, now) == WEIR_OK ? unreported[2] != 0 : len & 2) abort();
             }
             break;
         case 2:
@@ -158,9 +168,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             uint32_t i;
             memset(&m, 0, sizeof m);
             m.mode = len & 3;
-            weir_send(weir_client_conn(cl), &m, data + pos, len);
-            for (i = 0; i < 2; i++)
-                unreported[i] += weir_send(weir_server_conn(sv, i), &m, data + pos, len) == WEIR_OK;
+            send_on(weir_client_conn(cl), &m, data + pos, len, &unreported[2]);
+            for (i = 0; i < 2; i++) send_on(weir_server_conn(sv, i), &m, data + pos, len, &unreported[i]);
             break;
         }
         case 6: {
@@ -169,14 +178,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 if (sev[i].type == WEIR_SV_CONNECTED) {
                     check_connection(weir_server_conn(sv, sev[i].client));
                 } else {
-                    poll_slot(sv, sev[i].client);
+                    poll_dry(weir_server_conn(sv, sev[i].client), &unreported[sev[i].client]);
                     if (unreported[sev[i].client] != 0) abort();
                     weir_server_release(sv, sev[i].client);
                 }
             }
-            weir_poll(weir_client_conn(cl), ev, 32);
-            poll_slot(sv, 0);
-            poll_slot(sv, 1);
+            for (i = 0; i < 2; i++) poll_dry(weir_server_conn(sv, (uint32_t)i), &unreported[i]);
+            poll_dry(weir_client_conn(cl), &unreported[2]);
+            if (weir_client_state(cl) > WEIR_CLIENT_CONNECTED && unreported[2] != 0) abort();
             break;
         }
         default:

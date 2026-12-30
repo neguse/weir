@@ -933,6 +933,14 @@ static void fail_live_messages(weir_conn *c)
 
 bool weir_conn_closed(const weir_conn *c) { return conn_over(c); }
 
+bool weir_conn_polled_dry(const weir_conn *c) { return c->ev_tail == c->ev_head; }
+
+void weir_conn_end(weir_conn *c)
+{
+    c->peer_closed = true;
+    fail_live_messages(c);
+}
+
 void weir_conn_close(weir_conn *c)
 {
     if (!c || conn_over(c) || c->close_pending) return;
@@ -2334,10 +2342,7 @@ size_t weir_emit(weir_conn *c, void *out_v, size_t cap, uint64_t now)
         /* Only CLOSE goes out now; the third one ends the connection. */
         pos = write_lone(c, out, WEIR_FR_CLOSE, now);
         c->last_send_time = now;
-        if (--c->close_pending == 0) { /* same end state as a peer close */
-            c->peer_closed = true;
-            fail_live_messages(c);
-        }
+        if (--c->close_pending == 0) weir_conn_end(c);
         return pos;
     }
     have_data = any_ready(c) || c->probe_pending > 0;

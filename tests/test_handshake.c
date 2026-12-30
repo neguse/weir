@@ -87,11 +87,22 @@ static void client_open(world *w, int i, const uint8_t *tok, uint32_t version)
     client_open_holding(w, i, tok, version, 256u * 1024u);
 }
 
+/* Client i is through with its last connection or try. The server does not hear of it. */
+static void client_ends(world *w, int i)
+{
+    uint8_t buf[MTU];
+    weir_event ev[16];
+    weir_client_close(w->cl[i]);
+    while (weir_client_emit(w->cl[i], buf, sizeof buf, w->now) > 0) {}
+    while (weir_poll(weir_client_conn(w->cl[i]), ev, 16) > 0) {}
+}
+
 /* The same client connects again, from where it is. */
 static void client_back(world *w, int i)
 {
+    client_ends(w, i);
     weir_st32(client_random, weir_ld32(client_random) + 1);
-    weir_client_reconnect(w->cl[i], client_random, w->now);
+    CHECK_EQ(weir_client_reconnect(w->cl[i], client_random, w->now), WEIR_OK);
     CHECK_EQ(weir_client_next_timeout(w->cl[i]), w->now);
     w->bytes_c2s[i] = w->bytes_s2c[i] = 0;
     w->hs_s2c[i] = 0;
@@ -572,7 +583,8 @@ static void test_an_altered_response_connects_nobody(void)
         if (i < sizeof cookie) cookie[i] ^= 1;
         cr->seal(NULL, key, nonce, challenge, WEIR_HS_HEADER, cookie, sizeof cookie, sealed, tag);
         if (i < sizeof cookie) cookie[i] ^= 1;
-        weir_client_reconnect(w.cl[0], client_random, w.now);
+        client_ends(&w, 0);
+        CHECK_EQ(weir_client_reconnect(w.cl[0], client_random, w.now), WEIR_OK);
         CHECK_EQ(answer_arrives(&w, 0, challenge, n), WEIR_OK);
         CHECK_EQ(weir_client_emit(w.cl[0], response, sizeof response, w.now), WEIR_RESPONSE_SIZE);
         if (i < sizeof cookie) again(&w, response, WEIR_RESPONSE_SIZE, w.addr[0]);
@@ -1263,6 +1275,66 @@ static void test_close_and_timeout(void)
 
 /* The handshake carries each side's buffer credit: a client that floods a server with a
  * small buffer is held by flow control, not refused. */
+/* However a connection ends, or a try for one, the client hears what became of every message that it gave to weir_send,
+ * in any mode, and connects again only then. */
+static void test_the_fate_of_every_message_is_known(void)
+{
+    enum { UNREACHED, REFUSED, GIVEN_UP, MOVED_EARLY, OUT_EARLY, LEFT, OUT, SILENT, MOVED, WAYS };
+    static const uint32_t ends[WAYS] = {WEIR_CLIENT_FAILED, WEIR_CLIENT_DENIED, WEIR_CLIENT_CLOSED,
+                                        WEIR_CLIENT_FAILED, WEIR_CLIENT_CLOSED, WEIR_CLIENT_CLOSED,
+                                        WEIR_CLIENT_CLOSED, WEIR_CLIENT_CLOSED, WEIR_CLIENT_CLOSED};
+    int way;
+    for (way = 0; way < WAYS; way++) {
+        world w;
+        uint8_t tok[WEIR_TOKEN_SIZE], buf[MTU], late[MTU], addr[WEIR_ADDR_MAX];
+        weir_server_event sev = {0, 0, 0, 0, 0};
+        weir_event ev;
+        weir_conn *c;
+        weir_msg m;
+        size_t n, late_len = 0, alen;
+        int lost = 0;
+        memset(&m, 0, sizeof m);
+        world_open(&w, 4);
+        issue_token(tok, 5401, way == REFUSED ? w.wall_s - 1 : w.wall_s + 300, VERSION, 1);
+        client_open(&w, 0, tok, VERSION);
+        c = weir_client_conn(w.cl[0]);
+        if (way == MOVED_EARLY || way == OUT_EARLY) { /* the server has made the connection, and the ACCEPT is late */
+            n = ask(&w, 0, buf);
+            CHECK_EQ(answer_arrives(&w, 0, buf, n), WEIR_OK);
+            late_len = ask(&w, 0, late);
+        }
+        if (way >= LEFT) CHECK(connect_within(&w, 0, 1000000));
+        CHECK_EQ(sv_events(&w, WEIR_SV_CONNECTED, &sev), way >= MOVED_EARLY);
+        for (m.mode = 0; m.mode < 4; m.mode++) CHECK_EQ(weir_send(c, &m, "?", 1), WEIR_OK);
+        CHECK_EQ(weir_client_reconnect(w.cl[0], client_random, w.now), WEIR_E_INVALID);
+        if (way == GIVEN_UP || way == LEFT) weir_client_close(w.cl[0]);
+        if (way == MOVED_EARLY) CHECK_EQ(send_text(weir_server_conn(w.sv, sev.client), "first"), WEIR_OK);
+        if (way == OUT_EARLY || way == OUT) weir_server_disconnect(w.sv, sev.client);
+        if (way == MOVED_EARLY || way == OUT_EARLY)
+            while ((n = weir_server_emit(w.sv, buf, sizeof buf, addr, &alen, NULL, w.now)) > 0)
+                weir_client_recv(w.cl[0], buf, n, w.now);
+        if (way == MOVED_EARLY || way == MOVED) memset(w.addr[0], 0x77, 4);
+        if (way == UNREACHED || way == SILENT)
+            while (weir_client_state(w.cl[0]) <= WEIR_CLIENT_CONNECTED && w.now < 60000000) {
+                w.now += 10000;
+                weir_client_emit(w.cl[0], buf, sizeof buf, w.now);
+            }
+        else if (way != GIVEN_UP && way != OUT_EARLY) run(&w, 500000);
+        if (late_len > 0) CHECK_EQ(weir_client_recv(w.cl[0], late, late_len, w.now), WEIR_E_DROPPED);
+        CHECK_EQ(weir_client_state(w.cl[0]), ends[way]);
+        CHECK_EQ(weir_client_emit(w.cl[0], buf, sizeof buf, w.now + 1000000), 0);
+        CHECK_EQ(weir_client_next_timeout(w.cl[0]), UINT64_MAX);
+        CHECK_EQ(send_text(c, "late"), WEIR_E_CLOSED);
+        while (weir_client_reconnect(w.cl[0], client_random, w.now) != WEIR_OK && lost < 9) {
+            CHECK_EQ(weir_poll(c, &ev, 1), 1);
+            lost += ev.type == WEIR_EV_LOST;
+        }
+        CHECK_EQ(lost, 4);
+        CHECK_EQ(weir_client_state(w.cl[0]), WEIR_CLIENT_CONNECTING);
+        world_close(&w);
+    }
+}
+
 static void test_handshake_credit(void)
 {
     world w;
@@ -1560,6 +1632,7 @@ int main(void)
     test_a_new_address_ends_the_connection();
     test_a_copied_datagram_ends_nothing();
     test_close_and_timeout();
+    test_the_fate_of_every_message_is_known();
     test_server_ecn();
     test_handshake_credit();
     test_client_credit();

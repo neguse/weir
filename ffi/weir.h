@@ -39,13 +39,13 @@ enum weir_mode {
 
 enum weir_result {
     WEIR_OK = 0,
-    WEIR_E_INVALID = -1, /* bad argument */
+    WEIR_E_INVALID = -1, /* bad argument, or too early for the call */
     WEIR_E_TOOBIG = -2,  /* message exceeds the limit for its mode, needs more than all of send_bytes or
                             max_chunks, or is reliable and longer than the peer can ever hold: see recv_bytes */
     WEIR_E_NOSPACE = -3, /* send: buffers or the reliable window are full, retry after acks or polls;
                             recv: no room for the datagram, it is not acknowledged and the peer resends */
     WEIR_E_DROPPED = -4, /* datagram not accepted: malformed, duplicate, or not ours */
-    WEIR_E_CLOSED = -5   /* the connection reported WEIR_EV_TIMEOUT and no longer sends */
+    WEIR_E_CLOSED = -5   /* the connection is over, or about to be, and takes no more messages */
 };
 
 enum weir_event_type {
@@ -53,8 +53,9 @@ enum weir_event_type {
     WEIR_EV_ACKED = 2,   /* the message carrying tag reached the peer */
     WEIR_EV_LOST = 3,    /* an unreliable message carrying tag was declared lost; nothing is resent.
                             A late ack can still prove it arrived (weir_stats.packets_lost_spurious).
-                            Also every unacknowledged message, any mode, when the connection ends, and a
-                            reliable one queued before connecting that the peer turns out unable to hold */
+                            Also every unacknowledged message, any mode, when the connection ends or
+                            never comes about, and a reliable one queued before connecting that the peer
+                            turns out unable to hold */
     WEIR_EV_TIMEOUT = 4, /* nothing from the peer for peer_timeout_us while data was outstanding;
                             reported once, after which weir_emit sends nothing */
     WEIR_EV_EXPIRED = 5, /* an unreliable message was never sent: its deadline passed or a newer
@@ -405,10 +406,11 @@ WEIR_API size_t weir_client_size(const weir_client_config *cfg);
  * the server knows the client by them when it comes back. */
 WEIR_API weir_client *weir_client_init(void *mem, size_t mem_len, const weir_client_config *cfg, const uint8_t *token,
                                        size_t token_len, const uint8_t *random, uint64_t now_us);
-/* Connects again with the same token, whatever became of the last try or connection. The
- * weir_conn is where it was, but as weir_client_init left it: events not polled yet are gone, and
- * so is what was set on it. random: 16 bytes, drawn anew for each call. */
-WEIR_API void weir_client_reconnect(weir_client *cl, const uint8_t *random, uint64_t now_us);
+/* Connects again with the same token, once the last connection or try is over (weir_client_close
+ * ends one) and weir_poll has given all its events. WEIR_E_INVALID before that. The weir_conn is
+ * where it was, but as weir_client_init left it: what was set on it is gone. random: 16 bytes,
+ * drawn anew for each call. */
+WEIR_API int weir_client_reconnect(weir_client *cl, const uint8_t *random, uint64_t now_us);
 WEIR_API int weir_client_recv(weir_client *cl, const void *datagram, size_t len, uint64_t now_us);
 WEIR_API size_t weir_client_emit(weir_client *cl, void *out, size_t cap, uint64_t now_us);
 WEIR_API uint64_t weir_client_next_timeout(const weir_client *cl);

@@ -57,11 +57,10 @@ static void set_keys(weir_client *cl, const uint8_t *cookie)
     weir_conn_set_keys(cl->conn, cl->c2s, cl->s2c);
 }
 
-void weir_client_reconnect(weir_client *cl, const uint8_t *random, uint64_t now_us)
+static void begin(weir_client *cl, const uint8_t *random, uint64_t now_us)
 {
     size_t off = ALIGN16(sizeof(struct weir_client));
     weir_config cc;
-    if (!cl || !random) return;
     memcpy(cl->salt, random, WEIR_SALT_SIZE);
     conn_config(&cl->cfg, &cc);
     cl->conn = weir_conn_init((uint8_t *)cl + off, weir_client_size(&cl->cfg) - off, &cc, now_us);
@@ -87,14 +86,23 @@ weir_client *weir_client_init(void *mem, size_t mem_len, const weir_client_confi
     cl->cfg = *cfg;
     memcpy(cl->token, token, WEIR_TOKEN_SIZE);
     memcpy(cl->secret, random + WEIR_SALT_SIZE, WEIR_SECRET_SIZE);
-    weir_client_reconnect(cl, random, now_us);
+    begin(cl, random, now_us);
     return cl;
 }
 
+int weir_client_reconnect(weir_client *cl, const uint8_t *random, uint64_t now_us)
+{
+    if (!cl || !random || !weir_conn_closed(cl->conn) || !weir_conn_polled_dry(cl->conn)) return WEIR_E_INVALID;
+    begin(cl, random, now_us);
+    return WEIR_OK;
+}
+
+/* There will be no connection. */
 static void client_fail(weir_client *cl, uint32_t state, uint32_t reason)
 {
     cl->state = state;
     cl->deny_reason = reason;
+    weir_conn_end(cl->conn);
 }
 
 /* The first cookie comes for a REQUEST. Another answer to one does not open after that: the server may have made the
@@ -145,7 +153,7 @@ int weir_client_recv(weir_client *cl, const void *datagram, size_t len, uint64_t
     if ((d[0] & WEIR_FIRST_LONG_MASK) == WEIR_FIRST_LONG) {
         /* the version in the header is authenticated with the packet; a server on another
          * version says so in a sealed ACCEPT, so it is not filtered here */
-        if (len < WEIR_HS_HEADER || cl->state != WEIR_CLIENT_CONNECTING) return WEIR_E_DROPPED;
+        if (len < WEIR_HS_HEADER || weir_client_state(cl) != WEIR_CLIENT_CONNECTING) return WEIR_E_DROPPED;
         if (d[0] == WEIR_HS_CHALLENGE) return handle_challenge(cl, d, len);
         if (d[0] == WEIR_HS_ACCEPT) return handle_accept(cl, d, len);
         return WEIR_E_DROPPED;
@@ -187,14 +195,10 @@ static size_t write_response(weir_client *cl, uint8_t *out, size_t cap)
 
 size_t weir_client_emit(weir_client *cl, void *out, size_t cap, uint64_t now_us)
 {
+    uint32_t state = weir_client_state(cl);
     size_t n;
-    if (!cl) return 0;
-    if (cl->state == WEIR_CLIENT_CONNECTED) {
-        n = weir_emit(cl->conn, out, cap, now_us);
-        if (weir_conn_closed(cl->conn)) cl->state = WEIR_CLIENT_CLOSED;
-        return n;
-    }
-    if (cl->state != WEIR_CLIENT_CONNECTING) return 0;
+    if (state == WEIR_CLIENT_CONNECTED) return weir_emit(cl->conn, out, cap, now_us);
+    if (state != WEIR_CLIENT_CONNECTING) return 0;
     if (now_us >= cl->started + cl->cfg.handshake_timeout_us) {
         client_fail(cl, WEIR_CLIENT_FAILED, 0);
         return 0;
@@ -208,16 +212,15 @@ size_t weir_client_emit(weir_client *cl, void *out, size_t cap, uint64_t now_us)
 
 uint64_t weir_client_next_timeout(const weir_client *cl)
 {
-    if (!cl) return WEIR_NO_TIME;
-    if (cl->state == WEIR_CLIENT_CONNECTED) return weir_next_timeout(cl->conn);
-    if (cl->state != WEIR_CLIENT_CONNECTING) return WEIR_NO_TIME;
-    return cl->next_send;
+    uint32_t state = weir_client_state(cl);
+    if (state == WEIR_CLIENT_CONNECTED) return weir_next_timeout(cl->conn);
+    return state == WEIR_CLIENT_CONNECTING ? cl->next_send : WEIR_NO_TIME;
 }
 
 uint32_t weir_client_state(const weir_client *cl)
 {
     if (!cl) return WEIR_CLIENT_FAILED;
-    if (cl->state == WEIR_CLIENT_CONNECTED && weir_conn_closed(cl->conn)) return WEIR_CLIENT_CLOSED;
+    if (cl->state <= WEIR_CLIENT_CONNECTED && weir_conn_closed(cl->conn)) return WEIR_CLIENT_CLOSED;
     return cl->state;
 }
 
@@ -229,7 +232,7 @@ weir_conn *weir_client_conn(weir_client *cl) { return cl ? cl->conn : NULL; }
 
 void weir_client_close(weir_client *cl)
 {
-    if (!cl) return;
-    if (cl->state == WEIR_CLIENT_CONNECTED) weir_conn_close(cl->conn);
-    else if (cl->state == WEIR_CLIENT_CONNECTING) cl->state = WEIR_CLIENT_CLOSED;
+    uint32_t state = weir_client_state(cl);
+    if (state == WEIR_CLIENT_CONNECTED) weir_conn_close(cl->conn);
+    else if (state == WEIR_CLIENT_CONNECTING) client_fail(cl, WEIR_CLIENT_CLOSED, 0);
 }

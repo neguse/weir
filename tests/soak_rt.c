@@ -77,8 +77,11 @@ int main(int argc, char **argv)
             weir_rt_server_pump(sv, t, now, weir_rt_wall_s());
             m = weir_server_poll(sv, ev, 8);
             for (k = 0; k < m; k++) {
+                weir_event last[64]; /* what became of the messages that were on their way */
                 printf("server: client %u %s\n", ev[k].client, ev[k].type == WEIR_SV_CONNECTED ? "connected" : "gone");
-                if (ev[k].type == WEIR_SV_DISCONNECTED) weir_server_release(sv, ev[k].client);
+                if (ev[k].type != WEIR_SV_DISCONNECTED) continue;
+                while (weir_poll(weir_server_conn(sv, ev[k].client), last, 64) > 0) {}
+                weir_server_release(sv, ev[k].client);
             }
             for (client = 0; client < cfg.max_clients; client++) {
                 weir_conn *c = weir_server_conn(sv, client);
@@ -168,11 +171,11 @@ int main(int argc, char **argv)
                 fprintf(stderr, "denied, reason %u\n", weir_client_deny_reason(cl));
                 return 1;
             }
-            if (weir_client_state(cl) > WEIR_CLIENT_CONNECTED) { /* over, for a new address or else: come back */
+            if (weir_client_state(cl) > WEIR_CLIENT_CONNECTED && m < 64) { /* over, and polled dry: come back */
                 printf("client: state=%u after %llu ms, connecting again\n", weir_client_state(cl),
                        (unsigned long long)(now - start) / 1000);
                 weir_rt_random(random, sizeof random);
-                weir_client_reconnect(cl, random, now);
+                if (weir_client_reconnect(cl, random, now) != WEIR_OK) return 1;
             }
             nap_ms(1);
             now = weir_rt_now_us();

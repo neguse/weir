@@ -244,7 +244,9 @@ unsafe
     Check(client.State == ClientState.Closed, $"client state after close {client.State}");
     server.Release(serverSide);
     Check(server.ConnectionOf(serverSide) == null, "slot released");
-    client.Reconnect(now);
+    client.Connection.Poll();
+    Check(client.Reconnect(now) == Result.Ok, "over and polled dry, it can come back");
+    Check(client.Reconnect(now) == Result.Invalid, "and now it is trying");
     using var other = new Client(ccfg, token, now);
     foreach (var c in new[] { client, other })
     {
