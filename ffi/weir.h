@@ -352,6 +352,10 @@ enum weir_ecn { WEIR_ECN_NONE = 0, WEIR_ECN_ECT1 = 1, WEIR_ECN_ECT0 = 2, WEIR_EC
  * carries two keys that the connection's are made from; the private part only the server can
  * read. The client hands the whole token to weir_client_init.
  *
+ * Keep a token secret: hand it to the client over HTTPS, and write it to no log. Whoever has it
+ * can connect with it before the client does. Whoever also has what the client and the server
+ * have sent each other, from the start, can read that and come back in the client's place.
+ *
  * A token is good until expire_s, which is Unix time, and for one weir_client: the first that
  * connects with it. That one can come back with it (weir_client_reconnect) until expire_s, and
  * past that for as long as the server has its connection and for return_window_s after it ended.
