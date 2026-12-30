@@ -71,7 +71,7 @@ namespace Weir
         public static extern int weir_probe(void* c, uint bytes);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        public static extern void weir_conn_set_trace(void* c, delegate* unmanaged[Cdecl]<void*, uint, ulong, ulong, ulong, void> fn, void* ctx);
+        public static extern void weir_conn_set_trace(void* c, void* fn, void* ctx);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         public static extern nuint weir_token_write(byte* output, nuint cap, byte* serverKey, uint version, ulong expireS, ulong clientId, byte* userData, byte* random);
@@ -375,7 +375,7 @@ namespace Weir
         public static partial int weir_probe(void* c, uint bytes);
 
         [LibraryImport(Lib)]
-        public static partial void weir_conn_set_trace(void* c, delegate* unmanaged[Cdecl]<void*, uint, ulong, ulong, ulong, void> fn, void* ctx);
+        public static partial void weir_conn_set_trace(void* c, void* fn, void* ctx);
 
         [LibraryImport(Lib)]
         public static partial nuint weir_token_write(byte* output, nuint cap, byte* serverKey, uint version, ulong expireS, ulong clientId, byte* userData, byte* random);

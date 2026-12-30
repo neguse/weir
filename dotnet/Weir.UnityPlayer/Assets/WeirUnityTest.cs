@@ -1,15 +1,23 @@
 using System;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using UnityEngine;
 using Weir;
 
 // The C# wrapper inside a real Unity player: a server and a client over UDP on the
-// loopback, a WebTransport session when the library has one, and the sync helper.
-// Writes WEIR_UNITY_OK or the failures to the player log and quits with the count.
-public static class WeirUnityTest
+// loopback, with a trace hook, a WebTransport session when the library has one, and the
+// sync helper. Writes WEIR_UNITY_OK or the failures to the player log and quits with the count.
+public static unsafe class WeirUnityTest
 {
     static int failures;
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate void TraceFn(void* ctx, uint kind, ulong nowUs, ulong a, ulong b);
+    static readonly TraceFn onTrace = OnTrace;
+
+    [AOT.MonoPInvokeCallback(typeof(TraceFn))]
+    static void OnTrace(void* ctx, uint kind, ulong nowUs, ulong a, ulong b) => ++*(int*)ctx;
 
     static void Check(bool cond, string what)
     {
@@ -61,6 +69,9 @@ public static class WeirUnityTest
         ccfg.Version = 5;
         ccfg.RetryIntervalUs = 50000;
         using var client = new Client(ccfg, token, Rt.NowUs);
+        int traced = 0;
+        client.Connection.SetTrace((delegate* unmanaged[Cdecl]<void*, uint, ulong, ulong, ulong, void>)
+                                   Marshal.GetFunctionPointerForDelegate(onTrace), &traced);
         ulong start = Rt.NowUs;
         uint slot = uint.MaxValue;
         while (Rt.NowUs < start + 5000000 && client.State == ClientState.Connecting)
@@ -88,6 +99,7 @@ public static class WeirUnityTest
             Thread.Sleep(1);
         }
         Check(got, "message crossed the sockets");
+        Check(traced > 0, "the trace hook is called");
         Debug.Log("unity sockets: ok");
     }
 

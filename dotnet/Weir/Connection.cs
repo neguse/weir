@@ -172,13 +172,15 @@ namespace Weir
         }
 
         /// <summary>
-        /// Installs a trace hook. The function must be an [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        /// static method (also MonoPInvokeCallback under Unity); it runs inside native calls and must not call back in.
+        /// Installs a trace hook, a static method; it runs inside native calls and must not call back in. On .NET pass
+        /// the address of one marked [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]. The class
+        /// library of Unity has no such attribute: mark it [AOT.MonoPInvokeCallback] there, and pass what
+        /// Marshal.GetFunctionPointerForDelegate gives for a delegate to it that you keep.
         /// </summary>
         public void SetTrace(delegate* unmanaged[Cdecl]<void*, uint, ulong, ulong, ulong, void> fn, void* ctx)
         {
             ThrowIfDisposed();
-            Native.weir_conn_set_trace(_conn, fn, ctx);
+            Native.weir_conn_set_trace(_conn, (void*)fn, ctx);
         }
 
         /// <summary>Builds the next datagram into buffer. Returns 0 when there is nothing to send. An empty buffer is for

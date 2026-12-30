@@ -23,7 +23,7 @@ FUNCS = [
     ("void", "weir_signals_get", "void* c, WeirSignals* output"),
     ("void", "weir_set_rate_bounds", "void* c, ulong minBps, ulong maxBps"),
     ("int", "weir_probe", "void* c, uint bytes"),
-    ("void", "weir_conn_set_trace", "void* c, delegate* unmanaged[Cdecl]<void*, uint, ulong, ulong, ulong, void> fn, void* ctx"),
+    ("void", "weir_conn_set_trace", "void* c, void* fn, void* ctx"), # IL2CPP throws when a parameter is a function pointer type
     ("nuint", "weir_token_write", "byte* output, nuint cap, byte* serverKey, uint version, ulong expireS, ulong clientId, byte* userData, byte* random"),
     ("void", "weir_client_config_default", "WeirClientConfig* cfg"),
     ("nuint", "weir_client_size", "WeirClientConfig* cfg"),

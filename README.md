@@ -32,10 +32,9 @@ The C# sources in `dotnet/Weir` compile in Unity 2021.2 or later without changes
 `dotnet/gen_imports.py`, which also emits the `LibraryImport` form for .NET) and memory
 comes from `Marshal`. Desktop players load the shared library `weir` from `Plugins/`;
 iOS, tvOS, visionOS and WebGL players link `libweir_full.a` statically through
-`__Internal`. Trace hooks must be `[UnmanagedCallersOnly]` static methods, which IL2CPP
-supports as of that version. `dotnet/Weir.UnityPlayer` is a check project: `tests/unity_player.sh`
-copies the wrapper and the shared library into it, builds a Linux player with the local
-editor (Mono, or IL2CPP with `il2cpp`) and runs it headless; both passed with Unity 6000.3.1f1.
+`__Internal`. `dotnet/Weir.UnityPlayer` is a check project: `tests/unity_player.sh` copies
+the wrapper and the shared library into it, builds a Linux player with the local editor
+(Mono, or IL2CPP with `il2cpp`) and runs it headless; both passed with Unity 6000.3.1f1.
 
 `tests/soak.sh` runs a server and a client over real sockets in a network namespace with
 netem profiles (WiFi, LTE, a congested link, heavy loss); it needs root and is not a

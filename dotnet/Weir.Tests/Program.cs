@@ -1,6 +1,8 @@
 // Loopback test of the C# wrapper: two connections exchange datagrams directly through
 // a deterministic drop pattern; reliable ordered messages must all arrive in order and
 // every tagged unreliable message must be reported acked or lost exactly once.
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Weir;
 
 const int Mtu = 1200;
@@ -138,6 +140,17 @@ Console.WriteLine($"dotnet loopback: ordered={nextExpected}/{Ordered} unreliable
     Check(c.Send(DeliveryMode.Unreliable, new byte[10], 0) == Result.Ok, "send without room");
     Check(c.Emit(Span<byte>.Empty, now) == 0 && c.NextTimeoutUs == now + 1000, "an empty buffer says there is no room");
     Check(c.Emit(buffer, now) > 0, "what found no room is still there");
+}
+// The trace hook: native code calls a static method.
+unsafe
+{
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    static void OnTrace(void* ctx, uint kind, ulong nowUs, ulong a, ulong b) => ++*(int*)ctx;
+    int traced = 0;
+    using var c = new Connection(ConfigFor(0xA0), now);
+    c.SetTrace(&OnTrace, &traced);
+    Check(c.Send(DeliveryMode.Unreliable, new byte[10], 0) == Result.Ok && c.Emit(buffer, now) > 0, "a datagram to trace");
+    Check(traced > 0, "the trace hook is called");
 }
 // Handshake: a server and a client in one process, datagrams handed over directly.
 {
